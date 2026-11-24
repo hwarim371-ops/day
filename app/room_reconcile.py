@@ -127,7 +127,9 @@ def plan_changes(rooms, snapshot, rules, bindings, *, manual=False, split=False,
     inactive_new = []
     # A healthy, twice-confirmed listing can shrink; never empty or rapidly drain a DB.
     baseline = len(rooms) + len(inactive)
-    if (automatic and snapshot.get("listingStable") is True and missing
+    unverified_stays = any(c.get("stayEvidence") and c.get("availabilityState") == "unknown"
+                           for c in groups["room"])
+    if (automatic and snapshot.get("listingStable") is True and missing and not unverified_stays
             and not added and not groups["review"] and len(matched) >= 2
             and len(eligible) == len(groups["room"])
             and (len(remaining_inactive) + len(missing)) / max(baseline, 1) <= .25):

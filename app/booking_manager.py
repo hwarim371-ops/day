@@ -39,7 +39,13 @@ from room_reconcile import exact_bindings, plan_changes, catalog_signature
 from booking_pricing import nightly_max, only_price_changed
 from booking_business import POLICY, assess, valid_counts
 
-VERSION = "2.11.1"
+VERSION = "2.11.2"
+AUTO_REVIEW_COMPANIES = 8
+AUTO_REVIEW_SECONDS = 180
+
+
+def access_blocked(error):
+    return any(word in str(error) for word in ("접근 제한", "접근을 제한", "접근이 제한"))
 
 
 class Manager:
@@ -167,7 +173,9 @@ class Manager:
         try:
             with core.collection_run_lock(self.store.folder):
                 if kind in {"collect", "scan"}:
-                    self._inspect(kind, selected, checkin)
+                    self._inspect(kind, selected, checkin,
+                                  auto_review=kind == "collect" and
+                                  (payload.get("all") is True or payload.get("auto_review") is True))
                 else:
                     self._discover(kind, checkin, payload)
             with self.lock:
@@ -181,6 +189,10 @@ class Manager:
                              + f", 임시 보관 {counts.get('inactive', 0)}개, 자동 복원 {counts.get('restored', 0)}개")
                 if kind == "collect":
                     self.log(self.job["message"] + f" · 표시 최고가 반영 {len(self.job.get('price_updates', []))}항목")
+                    review = self.job.get("auto_review")
+                    if review:
+                        self.log(self.job["message"] + f" · 자동 재점검 {review['attempted']}개"
+                                 + f", 정상 복구 {review['recovered']}개, 남은 확인 {self.job['issues']}개")
         except Exception as exc:
             with self.lock:
                 self.job["state"] = "failed"
@@ -317,13 +329,45 @@ class Manager:
             "excluded": [{"title": c["title"], "reason": c["reason"]} for c in categories["excluded"]],
             "parser_version": PARSER_VERSION, "manual": manual}
 
-    def _inspect(self, kind, entries, checkin):
+    def _review_queue(self, entries, processed, enabled):
+        for entry in entries:
+            yield entry, False
+        if not enabled or self.stop.is_set():
+            return
+        pending = {key for key, ok in processed.items() if not ok}
+        if not pending:
+            return
+        summary = {"pending": len(pending), "attempted": 0, "recovered": 0}
+        self.job["auto_review"] = summary
+        self.log(f"자동 재점검 시작 · 확인 필요 {len(pending)}개만 다시 확인")
+        # Resolve against the current DB; the first pass may have adjusted names
+        # or temporarily set aside a verified withdrawn unit.
+        groups = {}
+        for entry in self.store.entries()[0]:
+            key = entry_key(entry)
+            if key in pending and key not in self.store.meta["archived"]:
+                groups.setdefault(entry.company_id, []).append(entry)
+        deadline = time.monotonic() + AUTO_REVIEW_SECONDS
+        for index, members in enumerate(groups.values()):
+            if self.stop.is_set():
+                break
+            if index >= AUTO_REVIEW_COMPANIES or time.monotonic() >= deadline:
+                self.log("자동 재점검 한도 도달 · 남은 항목은 확인 필요로 유지")
+                break
+            for entry in members:
+                if self.stop.is_set():
+                    return
+                yield entry, True
+
+    def _inspect(self, kind, entries, checkin, *, auto_review=False):
         words = core.normalize_words(core.DEFAULT_STATUS_WORDS)
         _, rev = self.store.entries()
         wb = None
         collected_normal = []
-        attempted_keys = []
-        results = []
+        attempted_keys = set()
+        results = {}
+        processed = {}
+        review_snapshots = {}
         previous_catalogs = copy.deepcopy(self.data["catalogs"])
         confirmed, reported_companies = {}, set()
         self.log(f"객실 변경 자동 판별 v{VERSION} · 객실명/비객실 구분 · 변경 업체만 1회 재확인")
@@ -339,22 +383,43 @@ class Manager:
                 configure = getattr(collector, "configure_stays", None)
                 if configure:
                     configure(previous_catalogs, {e.company_id: self.rules(e.company_id) for e in entries})
-                for e in entries:
+                for e, reviewing in self._review_queue(entries, processed, auto_review):
                     if self.stop.is_set():
                         break
                     key = entry_key(e)
+                    if reviewing:
+                        self.job["auto_review"]["attempted"] += 1
+                        self.log(f"{e.sheet_title}: 자동 재점검 · 기존 객실 목록으로 예약 상태 다시 확인")
                     try:
-                        url, snapshot = collector.get_snapshot(e.company_id)
+                        if reviewing:
+                            if e.company_id not in review_snapshots:
+                                reread = getattr(collector, "recheck_snapshot", None)
+                                reread = reread or getattr(collector, "refresh_snapshot", None)
+                                if reread is None:
+                                    raise RuntimeError("새로 조회할 수 없는 수집기")
+                                try:
+                                    review_snapshots[e.company_id] = reread(e.company_id)
+                                except Exception as exc:
+                                    review_snapshots[e.company_id] = exc
+                            current = review_snapshots[e.company_id]
+                            if isinstance(current, Exception):
+                                raise current
+                            url, snapshot = current
+                            if snapshot.get("listingStable") is not True:
+                                raise RuntimeError("예약 목록이 끝까지 확인되지 않음")
+                            if self.stop.is_set():
+                                break
+                        else:
+                            url, snapshot = collector.get_snapshot(e.company_id)
                         previous = previous_catalogs.get(e.company_id, {}).get("snapshot", {})
-                        e, snapshot, changes = self._reconcile_entry(e, snapshot, previous, collector, confirmed, kind)
+                        e, snapshot, changes = self._reconcile_entry(
+                            e, snapshot, previous, collector, confirmed, "scan" if reviewing else kind)
                         rev = self.store.entries()[1]
                         if e.company_id not in reported_companies:
                             self.job["auto_changes"]["excluded"] += len(partition(snapshot, self.rules(e.company_id))["excluded"])
                             reported_companies.add(e.company_id)
                             for unit in snapshot.get("staySummary", []):
                                 self.log(f"{e.major} / {unit['title']}: 숙박상품 {unit['products']}개 → 실물 1개 · {unit['detail']}")
-                        with self.lock:
-                            self.data["catalogs"][e.company_id] = {"snapshot": {"roomCards": snapshot.get("roomCards", []), "strictRoomCards": True}, "checked_at": now()}
                         proposal = self._proposal(e, snapshot, rev)
                         proposal["diagnosis"] = changes
                         snapshot = self.entry_snapshot(e, snapshot)
@@ -388,11 +453,24 @@ class Manager:
                                 other_keys, other_snapshot.get("roomAliases"))[0] for k in other_keys]
                             if set(matched_ids) & {item_key(c) for c in other_cards if c is not None}:
                                 result.status = "분류 간 동일 상품 중복: 객실 배정 확인 필요"
-                        if kind == "collect" and result.matched_count > 0 and "중복" not in result.status:
+                        if reviewing and result.status != "정상" and self.data["results"].get(key, {}).get("matched", 0) > result.matched_count:
+                            self.log(f"{e.sheet_title}: 재점검에서 확인한 객실이 더 적어 기존 점검 내역 유지")
+                            continue
+                        if (kind == "collect" and result.matched_count > 0 and "중복" not in result.status
+                                and (not reviewing or result.status == "정상")):
                             e = self._refresh_price(e, collector)
                             result.entry = e
                             proposal["revision"] = rev = self.store.entries()[1]
+                        if wb is not None and result.status == "정상":
+                            core.write_result_row(wb, result, checkin)
+                            ws = wb[e.sheet_title]
+                            for row in range(2, ws.max_row + 1):
+                                if core.same_day(ws.cell(row, 1).value, checkin):
+                                    amount = exact_price(e.price)
+                                    ws.cell(row, 6).value = result.reserved_count * amount if amount is not None else None
+                            collected_normal.append(key)
                         with self.lock:
+                            self.data["catalogs"][e.company_id] = {"snapshot": {"roomCards": snapshot.get("roomCards", []), "strictRoomCards": True}, "checked_at": now()}
                             self.data["proposals"][key] = proposal
                             if kind == "collect":
                                 self.data["results"][key] = {"status": result.status, "reserved": result.reserved_count,
@@ -405,25 +483,27 @@ class Manager:
                                     "diagnosis": changes,
                                     "stay_units": [dict(title=c["title"], state=c["availabilityState"],
                                         evidence=c["stayEvidence"]) for c in matches if c and c.get("stayEvidence")]}
-                                attempted_keys.append(key)
-                            self.job["completed"] += 1
-                            self.job["normal" if result.status == "정상" else "issues"] += 1
-                        if wb is not None and result.status == "정상":
-                            core.write_result_row(wb, result, checkin)
-                            collected_normal.append(key)
-                            ws = wb[e.sheet_title]
-                            for row in range(2, ws.max_row + 1):
-                                if core.same_day(ws.cell(row, 1).value, checkin):
-                                    amount = exact_price(e.price)
-                                    ws.cell(row, 6).value = result.reserved_count * amount if amount is not None else None
-                        results.append(result)
-                        self.log(f"{self.job['completed']}/{len(entries)} {e.major} / {e.sheet_title}: 마감 {result.reserved_count}/{result.saved_total}, 매칭 {result.matched_count}/{len(e.rooms)} · {result.status}")
+                                attempted_keys.add(key)
+                            ok = result.status == "정상"
+                            processed[key] = ok
+                            if reviewing and ok:
+                                self.job["auto_review"]["recovered"] += 1
+                            self._set_collection_counts(processed)
+                        results[key] = result
+                        label = "자동 재점검" if reviewing else f"{self.job['completed']}/{len(entries)}"
+                        self.log(f"{label} {e.major} / {e.sheet_title}: 마감 {result.reserved_count}/{result.saved_total}, 매칭 {result.matched_count}/{len(e.rooms)} · {result.status}")
                         if changes["summary"] != "객실 구성 동일":
                             self.log(f"{e.sheet_title}: {changes['summary']}")
                     except Exception as exc:
+                        if reviewing:
+                            self.log(f"{e.sheet_title}: 자동 재점검 실패 · 기존 점검 내역 유지 ({exc})")
+                            if access_blocked(exc):
+                                self.log("네이버 접근 제한 · 재점검을 중단하고 이미 확인한 결과를 저장합니다.")
+                                break
+                            continue
                         with self.lock:
-                            self.job["completed"] += 1
-                            self.job["issues"] += 1
+                            processed[key] = False
+                            self._set_collection_counts(processed)
                             self.data["proposals"][key] = {"key": key, "revision": rev, "error": str(exc), "changed": True,
                                 "proposed": e.rooms, "before": e.rooms, "split": False, "safe": False, "added": [], "removed": [], "checked_at": now()}
                             if kind == "collect":
@@ -431,9 +511,9 @@ class Manager:
                                     "matched": 0, "missing": len(e.rooms), "db_count": len(e.rooms),
                                     "checked_at": now(), "date": checkin.isoformat(), "fingerprint": fingerprint(e),
                                     "parser_version": PARSER_VERSION, "rules_revision": self.rules_revision(e.company_id)}
-                                attempted_keys.append(key)
+                                attempted_keys.add(key)
                         self.log(e.sheet_title + ": " + str(exc))
-                        if "접근 제한" in str(exc) or "접근을 제한" in str(exc):
+                        if access_blocked(exc):
                             raise
                     finally:
                         self.persist()
@@ -452,11 +532,15 @@ class Manager:
                 for key in attempted_keys:
                     self.data["proposals"][key]["revision"] = self.store.entries()[1]
                 if results and kind == "collect":
-                    core.write_run_log(self.store.backup / ("booking_run_" + self.job["id"] + ".csv"), results)
+                    core.write_run_log(self.store.backup / ("booking_run_" + self.job["id"] + ".csv"), list(results.values()))
                 self.store.save_meta()
             finally:
                 if wb:
                     wb.close()
+
+    def _set_collection_counts(self, processed):
+        normal = sum(processed.values())
+        self.job.update(completed=len(processed), normal=normal, issues=len(processed) - normal)
 
     def _refresh_price(self, entry, collector):
         key = entry_key(entry)

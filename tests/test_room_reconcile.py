@@ -20,6 +20,15 @@ def snapshot(*items, stable=True):
 
 
 class Changes(unittest.TestCase):
+    def test_unconfirmed_stay_blocks_automatic_inventory_shrink(self):
+        names = ["A-1", "A-2", "A-3", "A-4"]
+        unknown = {**card("A-3", "3"), "availabilityState": "unknown",
+                   "stayEvidence": [{"nights": 2, "state": "unknown"}]}
+        plan = plan_changes(names, snapshot(card("A-1", "1"), card("A-2", "2"), unknown),
+                            {}, {}, automatic=True)
+        self.assertEqual(plan["rooms"], names)
+        self.assertEqual(plan["inactive_new"], [])
+
     def test_promotion_on_a_real_room_is_not_coupon(self):
         for name in ["여름특가 A-1", "[쿠폰 할인] 글램핑 1", "이벤트 카라반 2호", "당일특가 A-1"]:
             self.assertEqual(classify(card(name))[0], "room")

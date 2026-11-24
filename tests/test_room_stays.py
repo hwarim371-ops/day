@@ -44,6 +44,28 @@ def combined(one="closed", two="closed", **extra):
 
 
 class StayUnits(unittest.TestCase):
+    def test_review_checks_more_withdrawn_alternatives_but_requires_dates(self):
+        ordinary = [product(unit=i) for i in range(1, 8)]
+        known = ordinary + [product(unit=i, nights=2) for i in range(1, 8)]
+        collector = core.BrowserCollector(DAY, WORDS, False, 25, lambda _: None)
+        company = "1038800159"
+        collector.configure_stays({company: {"snapshot": {"roomCards": known}}}, {})
+        with patch.object(collector, "_read_snapshot", side_effect=[view(ordinary), view(ordinary, 2),
+                                                                    view(ordinary), view(ordinary, 2),
+                                                                    view(ordinary, day=DAY + timedelta(days=1)),
+                                                                    view(ordinary, 2)]) as read, \
+                patch.object(collector, "_confirm_unlisted", return_value={"redirectUrl": "storefront"}) as proof:
+            _, first = collector.get_snapshot(company)
+            self.assertEqual(proof.call_count, 4)
+            self.assertTrue(any(c["availabilityState"] == "unknown" for c in first["roomCards"]))
+            _, after = collector.recheck_snapshot(company)
+            self.assertEqual(proof.call_count, 11)
+            self.assertTrue(all(c["availabilityState"] == "closed" for c in after["roomCards"]))
+            with self.assertRaisesRegex(RuntimeError, "날짜"):
+                collector.recheck_snapshot(company)
+            self.assertEqual(read.call_count, 6)
+            self.assertFalse(collector._reviewing)
+
     def test_alternative_availability_is_one_physical_unit(self):
         for one, two, expected in [("closed", "closed", "closed"),
                                    ("closed", "available", "available"),

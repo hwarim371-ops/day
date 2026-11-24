@@ -20,7 +20,7 @@ from urllib.parse import urlencode, urlsplit
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from room_classifier import filtered_snapshot, item_key, partition
-from room_stays import BOOKING_ITEM, MAX_NIGHTS, combine_stays, required_stays, unit_title
+from room_stays import BOOKING_ITEM, MAX_NIGHTS, combine_stays, required_stays, unit_title, verified_dates
 
 
 APP_TITLE = "네이버 객실 예약현황 자동화 Upgrade"
@@ -1047,6 +1047,7 @@ class BrowserCollector:
         self._price_snapshots: dict[str, dict] = {}
         self._known_catalogs = {}
         self._room_rules = {}
+        self._reviewing = False
 
     def configure_stays(self, catalogs, rules):
         self._known_catalogs = catalogs
@@ -1111,14 +1112,18 @@ class BrowserCollector:
                         raise
                     views[nights] = {"roomCards": [], "listingStable": False}
                     self.progress(f"{company_id}: {nights}박 조회 실패 · 미확인 유지")
-            remaining = 4
+            remaining = 16 if self._reviewing else 4
+            deadline = time.monotonic() + 60 if self._reviewing else None
+            verified_absences = 0
             def confirm(product, siblings, nights):
-                nonlocal remaining
-                if remaining <= 0:
+                nonlocal remaining, verified_absences
+                if remaining <= 0 or (deadline is not None and time.monotonic() >= deadline):
                     return None
                 remaining -= 1
                 try:
-                    return self._confirm_unlisted(company_id, product, siblings, nights)
+                    proof = self._confirm_unlisted(company_id, product, siblings, nights)
+                    verified_absences += bool(proof)
+                    return proof
                 except Exception as exc:
                     if "접근 제한" in str(exc):
                         raise
@@ -1126,6 +1131,11 @@ class BrowserCollector:
                     return None
             snapshot = combine_stays(snapshot, views, self.checkin, self.status_words, known,
                                      self._room_rules.get(company_id), confirm)
+            if self._reviewing:
+                unknown = sum(e["state"] == "unknown" for c in snapshot["roomCards"]
+                              for e in c.get("stayEvidence", ()))
+                self.progress(f"{company_id}: 연박 상품 교차 확인 · 판매목록 미게시 확인 {verified_absences}개"
+                              f" · 숙박기간 상태 미확인 {unknown}개")
         self._snapshots[company_id] = snapshot
         return url, snapshot
 
@@ -1189,6 +1199,17 @@ class BrowserCollector:
     def refresh_snapshot(self, company_id: str) -> tuple[str, dict]:
         self._snapshots.pop(company_id, None)
         return self.get_snapshot(company_id)
+
+    def recheck_snapshot(self, company_id: str) -> tuple[str, dict]:
+        self._price_snapshots.pop(company_id, None)
+        self._reviewing = True
+        try:
+            url, snapshot = self.refresh_snapshot(company_id)
+            if not verified_dates(snapshot, self.checkin, 1):
+                raise RuntimeError("재점검 화면의 체크인·체크아웃이 요청 날짜와 다릅니다.")
+            return url, snapshot
+        finally:
+            self._reviewing = False
 
     def _scroll_to_bottom(self) -> bool:
         if not self._page:
