@@ -69,6 +69,41 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(a["revenue"],100000)
         self.assertLess(a["weekday_rate"],1)
 
+    def test_verified_weekday_sellout_stays_full_despite_legacy_pattern(self):
+        rows = history(weekday=10)
+        current = {**rows[-1], "occupancy_evidence": "verified"}
+        a = assess(rows, current)
+        self.assertEqual(a["weekday_rate"], 1)
+        self.assertEqual(a["occupancy_evidence"], "verified")
+        self.assertEqual(a["reason"], "unchanged")
+        self.assertFalse(a["assumed_closed"])
+        self.assertEqual((a["rate"], a["reserved"], a["total"], a["revenue"]), (1, 10, 10, 100000))
+
+    def test_explicit_closure_and_unknown_do_not_enter_weighted_sample(self):
+        current = {"date": "2026-11-15", "reserved": 3, "total": 10, "revenue": 30000,
+                   "occupancy_evidence": "verified"}
+        closed = {**current, "date": "2026-11-12", "reserved": 10, "occupancy_evidence": "closed"}
+        unknown = {**current, "date": "2026-11-13", "reserved": 10, "occupancy_evidence": "unknown"}
+        previous = {**current, "date": closed["date"]}
+        points = annotate_history([previous, closed, unknown, current])
+        self.assertEqual([row["date"] for row in points], [closed["date"], unknown["date"], current["date"]])
+        for point, reason in zip(points, ("observed_closed", "observation_unknown")):
+            self.assertEqual(point["business_adjustment"]["reason"], reason)
+            self.assertFalse(point["business_adjustment"]["assumed_closed"])
+            for field in ("rate", "revenue", "reserved", "total"):
+                self.assertIsNone(point[field])
+                self.assertIsNone(point["business_adjustment"][field])
+        a = points[-1]["business_adjustment"]
+        self.assertEqual((a["weekday_days"], a["weekend_days"]), (1, 0))
+        self.assertEqual(a["weekday_rate"], .3)
+        self.assertIsNone(a["weekend_rate"])
+
+    def test_unknown_retry_does_not_replace_existing_dated_observation(self):
+        current = {**history()[-1], "occupancy_evidence": "verified"}
+        point, = annotate_history([current, {**current, "occupancy_evidence": "unknown"}])
+        self.assertEqual(point["occupancy_evidence"], "verified")
+        self.assertEqual(point["business_adjustment"]["rate"], .8)
+
     def test_rounded_100_percent_is_not_exactly_full(self):
         rows = history(weekday=10)
         for row in rows:
@@ -256,6 +291,31 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(exported[entry.sheet_title].cell(last,6).value,80000)
             self.assertEqual(exported[entry.sheet_title].cell(last,8).value,80000)
             self.assertEqual(exported[entry.sheet_title].cell(last,9).value,'보정 없음')
+        finally:
+            exported.close()
+
+    def test_export_preserves_observation_evidence_beside_legacy_report_fields(self):
+        entry = self.manager.store.entries()[0][0]
+        key = entry_key(entry)
+        day = date(2026, 11, 15)
+        wb = load_workbook(self.manager.store.result)
+        ws = wb[entry.sheet_title]
+        ws.delete_rows(1, ws.max_row)
+        ws.append(["일자", "예약", "전체", "비율", "금액", "추정매출",
+                   "보정가동률", "보정매출", "사유", "관측근거"])
+        ws.append([day, None, None, None, None, None, 1, 100000, "이전 보고서", "closed"])
+        wb.save(self.manager.store.result)
+        wb.close()
+        histories = {key: annotate_history([{"date": day.isoformat(), "occupancy_evidence": "closed"}])}
+        exported = load_workbook(io.BytesIO(workbook_bytes(self.manager.store.result, self.manager.state(), histories)))
+        try:
+            ws = exported[entry.sheet_title]
+            self.assertEqual(ws["G1"].value, "보정 가동률")
+            self.assertIsNone(ws["G2"].value)
+            self.assertIsNone(ws["H2"].value)
+            self.assertEqual(ws["I2"].value, "미영업 확인")
+            self.assertEqual((ws["J1"].value, ws["J2"].value), ("관측근거", "closed"))
+            self.assertEqual(ws["K1"].value, "평일 평균(28일)")
         finally:
             exported.close()
 

@@ -180,7 +180,9 @@ class Store:
                 rows = [{"date": v["date_text"], "reserved": v["reserved"], "total": v["total"],
                      "rate": v["reserved"] / v["total"] if v["total"] else None,
                      "price": v["price"], "revenue": (v["reserved"] * exact_price(v["price"]))
-                     if exact_price(v["price"]) is not None else None} for v in items]
+                     if v["reserved"] is not None and exact_price(v["price"]) is not None else None,
+                     **{field: v[field] for field in ("occupancy_evidence", "observation_reason", "raw_observation")
+                        if field in v}} for v in items]
                 histories[entry_key(entry)] = annotate_history(rows)
             self.history_cache = (stamp, histories)
             return copy.deepcopy(histories)
@@ -202,11 +204,20 @@ class Store:
                         number = lambda col: int(row.get(col) or 0)
                         raw_date = parse_qs(urlparse(row.get("URL", "")).query).get("checkin", [""])[0]
                         checkin = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:]}" if re.fullmatch(r"\d{8}", raw_date) else ""
-                        latest[key] = {"status": row.get("상태", "기록 없음"), "reserved": number("예약객실수"),
-                            "matched": number("화면매칭객실수"), "total": number("저장총객실수"),
+                        evidence = row.get(core.OCCUPANCY_EVIDENCE_HEADER)
+                        has_counts = evidence not in {"closed", "unknown"}
+                        latest[key] = {"status": row.get("상태", "기록 없음"),
+                            "reserved": number("예약객실수") if has_counts else None,
+                            "matched": number("화면매칭객실수"), "total": number("저장총객실수") if has_counts else None,
                             "db_count": number("DB객실수"), "missing": number("누락객실수"),
                             "checked_at": datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds"),
-                            "legacy": True, "date": checkin, "fingerprint": ""}
+                            "legacy": True, "date": checkin, "fingerprint": "",
+                            **({"occupancy_evidence": evidence} if evidence else {})}
+                        if evidence == "unknown":
+                            latest[key]["observation_reason"] = core.occupancy_observation_reason(latest[key]["status"])
+                        if row.get("마감관측총객실수"):
+                            latest[key]["raw_observation"] = {"closed": number("마감관측객실수"),
+                                "total": number("마감관측총객실수"), "confirmed_sold": number("확인매진객실수")}
             except (ValueError, OSError, UnicodeError):
                 continue
         return latest

@@ -1164,8 +1164,21 @@ dialog::backdrop {
   display: block;
   width: 100%;
   height: 120px;
-  margin-bottom: 12px;
+  touch-action: pan-y;
 }
+.chart-legend, .chart-output {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  margin: 4px 0 12px;
+}
+.chart-legend p { margin: 2px 0; }
+.chart-line { display:inline-block; width:20px; margin:0 5px 3px 0; border-top:2px dashed; }
+.chart-line-legacy { border-color:#13734d; }
+.chart-line-gap { border-top-style:dotted; border-color:#a2ada8; }
+.chart-observation-note { display:block; margin-top:2px; color:var(--muted); }
+.chart:focus-visible, .trend-charts canvas:focus-visible { outline:2px solid var(--green); outline-offset:2px; }
 .warning-note {
   padding: 10px 12px;
   background: var(--amber-soft);
@@ -1660,7 +1673,7 @@ dialog::backdrop {
 .business-table .camp-name { display:block; border:0; background:none; text-align:left; padding:0; white-space:normal; color:var(--ink); height:auto; }
 .business-table .camp-name:hover strong { color:var(--green); text-decoration:underline; }
 .trend-toolbar { display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; }
-.trend-charts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px; padding:22px 0; }
+.trend-charts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px; padding:22px 0 8px; }
 .trend-charts section { min-width:0; }
 .trend-charts h3 { font-size:14px; margin:0 0 10px; }
 .trend-charts canvas { display:block; width:100%; height:190px; touch-action:pan-y; }

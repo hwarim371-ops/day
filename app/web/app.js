@@ -196,16 +196,29 @@ function normal(e) {
     !e.changed && !e.proposal?.changed
   );
 }
+function confirmedClosure(e) {
+  return e.result?.status === "휴장 확인" && e.result.occupancy_evidence === "closed";
+}
+function rawAvailabilityOnly(e) {
+  const r = e.result;
+  return r?.occupancy_evidence === "unknown" && r.raw_observation && r.missing === 0
+    && r.status === "예약마감 관측 · 실제 매진 미확인";
+}
 function status(e) {
   if (e.archived) return ["삭제됨", ""];
   if (pendingCollection(e)) return ["저장 완료 · 재수집 대기", "warn"];
   if (e.result?.status.startsWith("오류")) return ["수집 접속 오류", "error"];
-  if (e.result?.missing > 0 && !e.result.superseded) return [`객실 ${e.result.missing}개 미확인`, "warn"];
+  if (e.result?.missing > 0 && !e.result.superseded && !confirmedClosure(e)) return [`객실 ${e.result.missing}개 미확인`, "warn"];
   if (e.proposal?.changed)
     return [e.proposal.error ? "점검 오류" : "변경 후보", "warn"];
   if (!e.result) return ["미수집", ""];
   if (e.result.status.startsWith("오류")) return ["접속 오류", "error"];
+  if (confirmedClosure(e) && !e.changed && !e.result.stale) {
+    return e.result.date === $("#checkin").value ? ["휴장 확인", ""] : ["휴장 확인 · 이전 날짜", ""];
+  }
+  if (rawAvailabilityOnly(e) && !e.changed && !e.result.stale) return [e.result.status, "warn"];
   if (e.result.status !== "정상") return ["확인 필요", "warn"];
+  if (e.result.stale && e.result.parser_stale_only === true) return ["판독 기준 갱신 · 재수집 예정", ""];
   if (e.result.legacy) return ["이전 기록", ""];
   if (e.result.stale) return ["DB 재확인", "warn"];
   if (e.result.date !== $("#checkin").value) return ["이전 날짜", ""];
@@ -215,11 +228,11 @@ function pendingCollection(e) {
   return e.pending_collection ?? (!!e.changed && (!e.result || !!e.result.superseded));
 }
 function needsAttention(e) {
-  return (
+  return !!(
     e.changed ||
     e.proposal?.changed ||
     (e.result &&
-      (e.result.status !== "정상" || (e.result.stale && !e.result.legacy)))
+      ((e.result.status !== "정상" && !confirmedClosure(e) && !rawAvailabilityOnly(e)) || (e.result.stale && !e.result.legacy && e.result.parser_stale_only !== true)))
   );
 }
 function badge(e) {
@@ -259,6 +272,18 @@ function money(v) {
   return v === null || v === undefined
     ? "-"
     : Number(v).toLocaleString("ko-KR") + "원";
+}
+function formatOccupancy(rate) {
+  if (!Number.isFinite(rate) || rate < 0 || rate > 1) return "-";
+  const percentage = (rate * 100).toFixed(1);
+  if (rate < 1 && percentage === "100.0") return "100% 미만";
+  if (rate > 0 && percentage === "0.0") return "0.1% 미만";
+  return percentage + "%";
+}
+function occupancyText(rate, evidence) {
+  const percentage = formatOccupancy(rate);
+  if (percentage === "-" || evidence !== "legacy") return percentage;
+  return `${rate === 1 ? "전체 마감 표시" : percentage} · 예약 근거 미확인`;
 }
 function showView(next) {
   view = next;
@@ -372,7 +397,7 @@ function render() {
   $("#collectAll").disabled = data.busy;
   $("#stop").classList.toggle("hidden", !data.busy);
   $("#jobLabel").textContent = data.busy
-    ? kinds[data.job.kind] || "작업 중"
+    ? jobTitle(data.job)
     : "활동 로그";
   $("#jobMessage").textContent = data.job.message;
   $("#progress").max = Math.max(data.job.total, 1);
@@ -394,12 +419,29 @@ function render() {
   if (view === "history") renderJobs();
   icons();
 }
+function occupancyEvidence(record) {
+  if (!record) return "unknown";
+  if (record.occupancy_evidence === undefined) return "legacy";
+  return ["verified", "closed"].includes(record.occupancy_evidence) ? record.occupancy_evidence : "unknown";
+}
+function rawObservationText(raw) {
+  if (!Number.isInteger(raw?.closed) || !Number.isInteger(raw.total) || raw.total <= 0 || raw.closed < 0 || raw.closed > raw.total) return "";
+  return `마감 관측 ${raw.closed}/${raw.total} · 실제 매진 미확인`;
+}
+function observationReason(record) {
+  return typeof record?.observation_reason === "string" ? record.observation_reason.trim() : "";
+}
 function businessValue(e, mode = "adjusted") {
   const r = e.result;
-  const valid = normal(e) && !e.archived && Number.isInteger(r.total) && r.total > 0
+  const evidence = occupancyEvidence(r);
+  const valid = (evidence === "verified" || evidence === "legacy") && normal(e) && !e.archived && Number.isInteger(r.total) && r.total > 0
     && r.total === e.rooms.length && Number.isInteger(r.reserved) && r.reserved >= 0 && r.reserved <= r.total;
+  const currentResult = r?.date === $("#checkin").value && !r.stale && !e.archived && !e.changed && !e.proposal?.changed;
+  const confirmedClosed = evidence === "closed" && currentResult;
   const priced = valid && Number.isFinite(e.price_amount) && e.price_amount >= 0;
-  const raw = {valid, reserved: valid ? r.reserved : 0, total: valid ? r.total : 0,
+  const raw = {valid, evidence, confirmedClosed, rawObservation:currentResult ? r.raw_observation : null,
+    observation_reason:currentResult ? observationReason(r) : "",
+    reserved: valid ? r.reserved : 0, total: valid ? r.total : 0,
     rate: valid ? r.reserved / r.total : null, revenue: priced ? r.reserved * e.price_amount : null};
   return operatingValue(raw, valid ? e.business_adjustment : null, r?.date, mode);
 }
@@ -412,14 +454,24 @@ function operatingValue(raw, adjustment, date, mode) {
     ...(mode === "adjusted" && closed ? {reserved:0, total:0, rate:null, revenue:0} : {})};
 }
 function operatingLabel(value) {
+  if (value.confirmedClosed) return "영업 제외 확인";
+  if (value.evidence === "unknown") return observationReason(value) || "예약 확인 근거 부족";
   if (!value.valid) return "집계 제외";
   if (!value.assumption) return "보정 자료 갱신 대기";
-  return ({weekday_average_full:"평일 미영업 추정 · 평일 평균 100%",
+  return ({weekday_average_full:"평일 미영업 추정",
     insufficient:"평균 비교 자료 부족", weekend:"금·토 주말", unchanged:"보정 없음"})[value.assumption.reason] || "보정 없음";
 }
+function occupancyValueText(value) {
+  if (value.confirmedClosed) return "영업 제외 확인";
+  if (value.closed) return "미영업 추정";
+  if (value.evidence === "unknown") return rawObservationText(value.rawObservation) || "-";
+  return occupancyText(value.rate, value.evidence);
+}
 function historyValue(h, mode) {
-  return {...h, ...operatingValue({valid:true, reserved:h.reserved, total:h.total, rate:h.rate, revenue:h.revenue},
-    h.business_adjustment, h.date, mode), rawReserved:h.reserved, rawTotal:h.total};
+  const evidence = occupancyEvidence(h), valid = evidence === "verified" || evidence === "legacy";
+  return {...h, ...operatingValue({valid, evidence, confirmedClosed:evidence === "closed", rawObservation:h.raw_observation, reserved:h.reserved,
+    total:h.total, rate:h.rate, revenue:h.revenue}, valid ? h.business_adjustment : null, h.date, mode),
+    rawReserved:h.reserved, rawTotal:h.total};
 }
 const expandedCompanies = new Set();
 function companies(entries) {
@@ -440,8 +492,12 @@ function rollup(values) {
   const valid = values.filter(v => v.valid), priced = valid.filter(v => v.revenue != null);
   const sum = (rows, field) => rows.reduce((n,v) => n + v[field], 0);
   const total = sum(valid, "total"), reserved = sum(valid, "reserved");
+  const verified = valid.filter(v => v.evidence === "verified").length;
+  const closedCount = values.filter(v => v.confirmedClosed).length;
   return {valid:valid.length > 0, observed:valid.length, priced:priced.length, total, reserved,
     rate:total ? reserved/total : null, revenue:priced.length ? sum(priced,"revenue") : null,
+    evidence:valid.length ? (verified === valid.length ? "verified" : "legacy") : (closedCount ? "closed" : "unknown"),
+    verified, closedCount, confirmedClosed:closedCount > 0 && closedCount === values.length,
     closed:valid.length > 0 && valid.every(v => v.closed)};
 }
 function companyLabel(group) {
@@ -459,7 +515,7 @@ function unitDetail(e, value) {
   return e.rooms.map((room,i) => {
     const sold = checked && (e.result.reserved === e.rooms.length || booked.has(room));
     const amount = !checked ? null : value.closed || !sold ? 0 : e.price_amount;
-    return `<tr class="unit-row"><td>　　${esc(room)}</td><td>${!checked ? "미확인" : value.closed ? "미영업 추정" : sold ? "예약 마감" : "마감 아님"}</td><td></td><td>${money(e.price_amount)}</td><td>${money(amount)}</td><td>${e.rooms.length === 1 ? "개별 단가" : "분류 기준단가"}</td><td><button class="icon-button" data-unit-price="${e.key}" data-unit-index="${i}" title="이 동의 단가 수정" aria-label="${esc(room)} 단가 수정" ${data.busy ? "disabled" : ""}>${icon("pencil")}</button></td></tr>`;
+    return `<tr class="unit-row"><td>　　${esc(room)}</td><td>${value.confirmedClosed ? "영업 제외 확인" : !checked ? "미확인" : value.closed ? "미영업 추정" : sold ? "예약 마감" : "마감 아님"}</td><td></td><td>${money(e.price_amount)}</td><td>${money(amount)}</td><td>${e.rooms.length === 1 ? "개별 단가" : "분류 기준단가"}</td><td><button class="icon-button" data-unit-price="${e.key}" data-unit-index="${i}" title="이 동의 단가 수정" aria-label="${esc(room)} 단가 수정" ${data.busy ? "disabled" : ""}>${icon("pencil")}</button></td></tr>`;
   }).join("");
 }
 function renderSummary() {
@@ -473,19 +529,24 @@ function renderSummary() {
   const values = entries.map(e => businessValue(e, businessMode)), valid = values.filter(v => v.valid);
   const priced = valid.filter(v => v.revenue !== null), total = valid.reduce((n,v)=>n+v.total,0);
   const reserved = valid.reduce((n,v)=>n+v.reserved,0), revenue = priced.reduce((n,v)=>n+v.revenue,0);
+  const rateEvidence = valid.some(v=>v.evidence === "legacy") ? "legacy" : "verified";
   const closed = valid.filter(v=>v.closed).length, rawPriced = valid.filter(v=>v.rawRevenue !== null);
   const rawRevenue = rawPriced.reduce((n,v)=>n+v.rawRevenue,0);
-  $("#businessMetrics").innerHTML = `<div><span>${businessMode === "adjusted" ? "보정 가동률 · 영업일 기준" : "원본 가동률 · 마감 기준"}</span><strong>${total ? (100 * reserved / total).toFixed(1) + "%" : "-"}</strong><small>집계 ${reserved} / ${total}객실 · 미영업 추정 ${closed}항목 제외</small></div><div><span>${businessMode === "adjusted" ? "보정 예상매출" : "원본 예상매출"}</span><strong>${priced.length ? money(revenue) : "-"}</strong><small>원본 ${rawPriced.length ? money(rawRevenue) : "-"} · 미확인 금액은 합산 제외</small></div><div><span>정상 수집 항목</span><strong>${valid.length} / ${entries.length}</strong><small>평균 비교 자료 부족 ${valid.filter(v=>v.assumption?.reason === "insufficient").length} · 미확인 제외 ${entries.length - valid.length}</small></div>`;
+  $("#businessMetrics").innerHTML = `<div><span>${businessMode === "adjusted" ? "보정 가동률 · 영업일 기준" : "원본 가동률 · 마감 기준"}</span><strong>${occupancyText(total ? reserved / total : null, rateEvidence)}</strong><small>집계 ${reserved} / ${total}객실 · 분류 기록 ${valid.length}/${entries.length} · 미영업 추정 ${closed}항목 제외</small></div><div><span>${businessMode === "adjusted" ? "보정 예상매출" : "원본 예상매출"}</span><strong>${priced.length ? money(revenue) : "-"}</strong><small>원본 ${rawPriced.length ? money(rawRevenue) : "-"} · 미확인 금액은 합산 제외</small></div><div><span>정상 수집 항목</span><strong>${valid.length} / ${entries.length}</strong><small>평균 비교 자료 부족 ${valid.filter(v=>v.assumption?.reason === "insufficient").length} · 미확인 제외 ${entries.length - valid.length}</small></div>`;
   $("#summaryCoverage").textContent = `${$("#checkin").value} · 업체 ${groups.length}곳 · 객실 분류 ${entries.length}개`;
   $("#businessRows").innerHTML = groups.map(([id,g]) => {
-    const open = expandedCompanies.has(id), v = rollup(g.map(e=>businessValue(e,businessMode)));
-    const coverage = !v.observed ? "미수집·미확인" : v.observed < g.length || v.priced < g.length ? "부분 집계" : "집계 완료";
-    const header = `<tr class="company-row"><td><button class="camp-name" data-company-toggle="${esc(id)}" aria-expanded="${open}"><strong>${icon(open ? "chevron-down" : "chevron-right")} ${esc(companyLabel(g))}</strong><small>${esc(id)} · ${g.length}개 분류</small></button></td><td>${v.observed ? v.reserved+" / "+v.total : "-"}</td><td>${v.rate == null ? (v.closed ? "미영업 추정" : "-") : (100*v.rate).toFixed(1)+"%"}</td><td></td><td>${money(v.revenue)}</td><td>${coverage}<small>수집 ${v.observed}/${g.length} · 금액 ${v.priced}/${g.length}</small></td><td><button class="icon-button" data-company-trend="${esc(id)}" title="업체 전체 추이" aria-label="${esc(companyLabel(g))} 전체 추이">${icon("chart-no-axes-combined")}</button></td></tr>`;
+    const open = expandedCompanies.has(id), groupValues = g.map(entry => businessValue(entry,businessMode));
+    const v = rollup(groupValues);
+    const coverage = v.confirmedClosed ? "영업 제외 확인"
+      : !v.observed ? "미수집·미확인"
+      : v.observed < g.length || v.priced < g.length ? "부분 집계" : "집계 완료";
+    const rate = occupancyValueText(g.length === 1 ? groupValues[0] : v);
+    const header = `<tr class="company-row"><td><button class="camp-name" data-company-toggle="${esc(id)}" aria-expanded="${open}"><strong>${icon(open ? "chevron-down" : "chevron-right")} ${esc(companyLabel(g))}</strong><small>${esc(id)} · ${g.length}개 분류</small></button></td><td>${v.observed ? v.reserved+" / "+v.total : "-"}</td><td>${rate}${v.rate !== null && v.observed < g.length ? `<small>부분 집계 ${v.observed}/${g.length}분류</small>` : ""}</td><td></td><td>${money(v.revenue)}</td><td>${coverage}<small>수집 ${v.observed}/${g.length} · 금액 ${v.priced}/${g.length}</small></td><td><button class="icon-button" data-company-trend="${esc(id)}" title="업체 전체 추이" aria-label="${esc(companyLabel(g))} 전체 추이">${icon("chart-no-axes-combined")}</button></td></tr>`;
     if (!open) return header;
-    return header + g.map(e => {
-    const value = businessValue(e, businessMode);
-    return `<tr><td><strong>${esc(e.major)}</strong><small>${esc(e.sheet_title)}</small></td><td>${value.valid ? `${e.result.reserved} / ${e.rooms.length}` : `- / ${e.rooms.length}`}</td><td>${value.closed ? "미영업 추정" : value.rate === null ? "-" : (value.rate * 100).toFixed(1) + "%"}</td><td>${money(e.price_amount)}</td><td>${value.revenue === null ? (value.valid ? "금액 미입력" : "집계 제외") : money(value.revenue)}</td><td>${badge(e)}<small class="operating-reason">${esc(operatingLabel(value))}</small></td><td><button class="icon-button" data-summary-edit="${e.key}" title="객실·금액 수정" aria-label="${esc(e.sheet_title)} 수정">${icon("pencil")}</button><button class="icon-button" data-summary-history="${e.key}" title="누적 현황" aria-label="${esc(e.sheet_title)} 누적 현황">${icon("chart-no-axes-combined")}</button><button class="icon-button" data-summary-collect="${e.key}" title="이 항목 재수집" aria-label="${esc(e.sheet_title)} 재수집" ${data.busy ? "disabled" : ""}>${icon("refresh-cw")}</button></td></tr>`;
-  }).map((row,i)=>row + (g[i].rooms.length === 1 && g[i].rooms[0] === g[i].sheet_title ? "" : unitDetail(g[i], businessValue(g[i],businessMode)))).join("");
+    return header + g.map((e,i) => {
+    const value = groupValues[i];
+    return `<tr><td><strong>${esc(e.major)}</strong><small>${esc(e.sheet_title)}</small></td><td>${value.valid ? `${e.result.reserved} / ${e.rooms.length}` : `- / ${e.rooms.length}`}</td><td>${occupancyValueText(value)}</td><td>${money(e.price_amount)}</td><td>${value.revenue === null ? (value.valid ? "금액 미입력" : "집계 제외") : money(value.revenue)}</td><td>${badge(e)}<small class="operating-reason">${esc(operatingLabel(value))}</small></td><td><button class="icon-button" data-summary-edit="${e.key}" title="객실·금액 수정" aria-label="${esc(e.sheet_title)} 수정">${icon("pencil")}</button><button class="icon-button" data-summary-history="${e.key}" title="누적 현황" aria-label="${esc(e.sheet_title)} 누적 현황">${icon("chart-no-axes-combined")}</button><button class="icon-button" data-summary-collect="${e.key}" title="이 항목 재수집" aria-label="${esc(e.sheet_title)} 재수집" ${data.busy ? "disabled" : ""}>${icon("refresh-cw")}</button></td></tr>`;
+  }).map((row,i)=>row + (g[i].rooms.length === 1 && g[i].rooms[0] === g[i].sheet_title ? "" : unitDetail(g[i], groupValues[i]))).join("");
   }).join("") || `<tr><td colspan="7">${empty(query ? "검색 결과가 없습니다" : "야영장을 추가해 주세요", "tent-tree")}</td></tr>`;
   $$("[data-summary-edit]").forEach(button => {
     const key = button.dataset.summaryEdit, entry = entries.find(e => e.key === key);
@@ -494,25 +555,60 @@ function renderSummary() {
     button.parentElement.insertAdjacentHTML("beforeend", `<button class="icon-button" data-summary-copy="${key}" title="복사하여 추가" aria-label="${esc(entry.sheet_title)} 복사" ${data.busy ? "disabled" : ""}>${icon("copy-plus")}</button><button class="icon-button danger" data-summary-delete="${key}" title="목록에서 삭제" aria-label="${esc(entry.sheet_title)} 삭제" ${data.busy ? "disabled" : ""}>${icon("trash-2")}</button>`);
   });
 }
+const historyDay = 86400000;
+const chartLegend = '<div class="chart-legend"><p>● 확인값 · ◇ 부분 집계 · △ 기존 마감 기록 · ○ 보정 추정</p><p><span class="chart-line chart-line-legacy"></span>기존 마감 기록 추이 · <span class="chart-line chart-line-gap"></span>미수집 구간 연결선 · 수치 없음</p><p>음영은 기록 또는 확인값 없음</p></div>';
+const redrawHistoryChart = new WeakMap();
+function historyStamp(date) {
+  if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+  const stamp = Date.parse(date + "T00:00:00Z");
+  return Number.isFinite(stamp) && new Date(stamp).toISOString().slice(0, 10) === date ? stamp : null;
+}
 function cleanHistory(history) {
   const days = new Map();
   for (const h of history) {
-    const date = String(h.date || "").slice(0, 10), stamp = Date.parse(date + "T00:00:00Z");
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(stamp) || new Date(stamp).toISOString().slice(0, 10) !== date) continue;
-    if (!Number.isInteger(h.total) || h.total <= 0 || !Number.isInteger(h.reserved) || h.reserved < 0 || h.reserved > h.total) continue;
+    const date = String(h?.date || "").slice(0, 10), stamp = historyStamp(date);
+    if (stamp === null) continue;
+    const evidence = occupancyEvidence(h);
+    const validCounts = Number.isInteger(h.total) && h.total > 0 && Number.isInteger(h.reserved) && h.reserved >= 0 && h.reserved <= h.total;
+    if (evidence === "closed" || evidence === "unknown" || !validCounts) {
+      if (evidence === "closed" || !days.has(date)) {
+        days.set(date, {...h, date, stamp, occupancy_evidence:evidence === "closed" ? "closed" : "unknown",
+          total:null, reserved:null, rate:null, revenue:null});
+      }
+      continue;
+    }
     days.set(date, {...h, date, stamp, rate: h.reserved / h.total, revenue: Number.isFinite(h.revenue) && h.revenue >= 0 ? h.revenue : null});
   }
   return [...days.values()].sort((a, b) => a.stamp - b.stamp);
 }
 function groupHistory(series, mode) {
   const dates = new Map();
-  for (const history of series) for (const h of history) {
-    if (!dates.has(h.date)) dates.set(h.date, []);
-    dates.get(h.date).push(historyValue(h, mode));
-  }
-  return [...dates].sort(([a],[b])=>a.localeCompare(b)).map(([date,rows])=>({
-    ...rollup(rows), date, stamp:rows[0].stamp, rawTotal:rows.reduce((n,r)=>n+r.rawTotal,0),
-    rawReserved:rows.reduce((n,r)=>n+r.rawReserved,0), expected:series.length}));
+  series.forEach((history, index) => {
+    for (const h of history) {
+      if (!dates.has(h.date)) dates.set(h.date, []);
+      dates.get(h.date).push({...historyValue(h, mode), categoryIndex:index});
+    }
+  });
+  return [...dates].sort(([a],[b])=>a.localeCompare(b)).map(([date,rows]) => {
+    const cohort = field => JSON.stringify(rows.filter(row => row.valid && Number.isFinite(row[field]))
+      .map(row => [row.categoryIndex,row.total,row.evidence]));
+    const unknown = rows.filter(row => row.evidence === "unknown");
+    return {...rollup(rows), date, stamp:rows[0].stamp, rawTotal:rows.reduce((n,r)=>n+r.rawTotal,0),
+      rawReserved:rows.reduce((n,r)=>n+r.rawReserved,0), expected:series.length,
+      estimateApplied:rows.some(row => row.closed), rateCohort:cohort("rate"), revenueCohort:cohort("revenue"),
+      unknownCount:unknown.length, observationReasons:[...new Set(unknown.map(observationReason).filter(Boolean))]};
+  });
+}
+function historyWindow(history, days, endDate) {
+  const end = historyStamp(endDate) ?? history.at(-1)?.stamp;
+  if (end === undefined) return null;
+  const records = history.filter(point => point.stamp <= end);
+  const start = days ? end - (days - 1) * historyDay : records[0]?.stamp ?? end;
+  return {start, end, points:records.filter(point => point.stamp >= start)};
+}
+function historyPeriod({start, end}) {
+  const date = stamp => new Date(stamp).toISOString().slice(0, 10);
+  return start === end ? date(end) : `${date(start)} ~ ${date(end)}`;
 }
 function editUnitPrice(e, i) {
   const room = e.rooms[i], revision = data.revision, split = e.rooms.length > 1;
@@ -543,7 +639,7 @@ function editUnitPrice(e, i) {
 async function openTrend(key, group = null) {
   const entry = data.entries.find(e => e.key === key);
   if (!entry) return;
-  const request = {key, entry, group, days:90, history:[], mode:businessMode};
+  const request = {key, entry, group, days:90, endDate:$("#checkin").value, history:[], mode:businessMode};
   activeTrend = request;
   openDialog(`${group ? companyLabel(group)+" · 업체 전체" : companyName([entry])} · 누적 추이`, '<div id="trendLoading" role="status">누적 자료 불러오는 중</div>', [["닫기", () => $("#dialog").close()]]);
   try {
@@ -554,11 +650,11 @@ async function openTrend(key, group = null) {
     if (!request.history.length) {
       $("#dialogBody").innerHTML = empty("저장된 정상 수집 자료가 없습니다", "chart-no-axes-combined"); icons(); return;
     }
-    $("#dialogBody").innerHTML = `<div class="trend-toolbar"><div class="review-filters" role="group" aria-label="추이 기간">${[7,30,90,0].map(days=>`<button data-trend-days="${days}" aria-pressed="${days === 90}">${days ? days + "일" : "전체"}</button>`).join("")}</div><span id="trendPeriod" class="muted"></span></div><div id="trendMetrics" class="business-metrics"></div><div class="trend-charts"><section><h3>가동률 추이</h3><canvas id="trendRate" aria-label="날짜별 가동률 그래프"></canvas><output id="trendRateValue"></output></section><section><h3>예상 매출 추이</h3><canvas id="trendRevenue" aria-label="날짜별 예상 매출 그래프"></canvas><output id="trendRevenueValue"></output></section></div><div class="trend-table-scroll"><table class="history-table"><thead><tr><th>체크인 날짜</th><th>마감 / 전체</th><th>가동률</th><th>기준 금액</th><th>예상 매출</th></tr></thead><tbody id="trendRows"></tbody></table></div><p class="history-disclaimer">체크인 날짜별 마지막 정상 수집 기록입니다. 같은 날짜의 재수집은 중복 합산하지 않습니다. 마감 기준 추정치이며 실제 매출과 다를 수 있습니다. 수집하지 않은 날짜와 미입력 금액은 0으로 채우지 않습니다.</p>`;
+    $("#dialogBody").innerHTML = `<div class="trend-toolbar"><div class="review-filters" role="group" aria-label="추이 기간">${[7,30,90,0].map(days=>`<button data-trend-days="${days}" aria-pressed="${days === 90}">${days ? days + "일" : "전체"}</button>`).join("")}</div><span id="trendPeriod" class="muted"></span></div><div id="trendMetrics" class="business-metrics"></div><div class="trend-charts"><section><h3>가동률 추이</h3><canvas id="trendRate" tabindex="0" aria-label="날짜별 가동률 그래프. 방향키로 날짜 선택" aria-describedby="trendRateValue"></canvas><output id="trendRateValue"></output></section><section><h3>예상 매출 추이</h3><canvas id="trendRevenue" tabindex="0" aria-label="날짜별 예상 매출 그래프. 방향키로 날짜 선택" aria-describedby="trendRevenueValue"></canvas><output id="trendRevenueValue"></output></section></div>${chartLegend}<div class="trend-table-scroll"><table class="history-table"><thead><tr><th>체크인 날짜</th><th>마감 / 전체</th><th>가동률</th><th>기준 금액</th><th>예상 매출</th></tr></thead><tbody id="trendRows"></tbody></table></div><p class="history-disclaimer">체크인 날짜별 마지막 정상 수집 기록입니다. 같은 날짜의 재수집은 중복 합산하지 않습니다. 마감 기준 추정치이며 실제 매출과 다를 수 있습니다. 수집하지 않은 날짜와 미입력 금액은 0으로 채우지 않습니다.</p>`;
     $(".trend-toolbar").insertAdjacentHTML("afterbegin", `<div class="review-filters" role="group" aria-label="추이 계산 기준"><button data-trend-mode="adjusted">보정</button><button data-trend-mode="raw">원본</button></div>`);
     $(".trend-table-scroll thead tr").insertAdjacentHTML("beforeend", "<th>영업 보정 사유</th>");
     if (group) $(".trend-table-scroll thead tr").innerHTML = "<th>체크인 날짜</th><th>마감 / 영업 객실</th><th>가동률</th><th>수집 분류</th><th>예상 매출</th><th>금액 확인 분류</th>";
-    $("#dialogBody .history-disclaimer").textContent = "일~목 평일, 금·토 주말. 최근 28일 평일 평균이 정확히 100%이고 주말 평균은 100% 미만일 때만 평일 미영업을 가정합니다. 평일 10일·주말 4일 이상 필요하며, 하루 만실이나 단순 평균 차이로는 보정하지 않습니다. 실제 휴무·결제매출 확정이 아니며 원본 기록은 보존합니다.";
+    $("#dialogBody .history-disclaimer").textContent = "일~목 평일, 금·토 주말. 영업 보정은 최근 28일의 평일·주말 마감 패턴을 참고한 추정입니다. 예약 근거가 없는 기존 마감 기록은 별도로 표시합니다. 차트와 표는 체크인 날짜별 마지막 수집 자료를 사용합니다.";
     $$("[data-trend-mode]").forEach(button => button.onclick = () => { request.mode = button.dataset.trendMode; renderTrend(); });
     $$("[data-trend-days]").forEach(button => button.onclick = () => { request.days = Number(button.dataset.trendDays); renderTrend(); });
     renderTrend(); icons();
@@ -568,60 +664,220 @@ async function openTrend(key, group = null) {
 }
 function renderTrend() {
   if (!activeTrend || !$("#trendRows")) return;
-  const {days,group} = activeTrend;
-  const history = group ? groupHistory(activeTrend.series,activeTrend.mode) : activeTrend.history;
-  const end = history.at(-1).stamp;
-  const points = history.filter(h => !days || h.stamp >= end - (days - 1) * 86400000).map(h=>group ? h : historyValue(h, activeTrend.mode));
-  const total = points.reduce((n,h)=>n+h.total,0), reserved = points.reduce((n,h)=>n+h.reserved,0);
-  const priced = points.filter(h=>h.revenue !== null), revenue = priced.reduce((n,h)=>n+h.revenue,0);
-  $("#trendPeriod").textContent = `${points[0].date} ~ ${points.at(-1).date}`;
+  const {days,group,mode,endDate} = activeTrend;
+  const history = group ? groupHistory(activeTrend.series,mode) : activeTrend.history;
+  const range = historyWindow(history,days,endDate);
+  if (!range) return;
+  if (!group) range.points = range.points.map(h => historyValue(h,mode));
+  const {points,start,end} = range;
+  const recorded = points.filter(point => point.valid);
+  const total = recorded.reduce((n,h) => n + h.total,0), reserved = recorded.reduce((n,h) => n + h.reserved,0);
+  const priced = recorded.filter(h => h.revenue !== null), revenue = priced.reduce((n,h) => n + h.revenue,0);
+  const rateEvidence = recorded.some(h => h.evidence === "legacy") ? "legacy" : "verified";
+  const partialDays = group ? recorded.filter(h => h.observed < h.expected).length : 0;
+  $("#trendPeriod").textContent = `${historyPeriod(range)} · 집계 자료 ${recorded.length}/${(end - start) / historyDay + 1}일`;
   $$("[data-trend-days]").forEach(button => button.setAttribute("aria-pressed", String(Number(button.dataset.trendDays) === days)));
-  $$("[data-trend-mode]").forEach(button=>button.setAttribute("aria-pressed", String(button.dataset.trendMode === activeTrend.mode)));
-  const last = points.at(-1), a = last.assumption, pct = v => v == null ? "-" : (v*100).toFixed(1)+"%";
-  $("#trendMetrics").innerHTML = `<div><span>${activeTrend.mode === "adjusted" ? "보정 가동률 · 영업일" : "원본 가동률"}</span><strong>${total ? (100 * reserved / total).toFixed(1)+"%" : "-"}</strong><small>미영업 추정 ${points.filter(h=>h.closed).length}일 제외</small></div><div><span>${activeTrend.mode === "adjusted" ? "보정" : "원본"} 예상매출 합계</span><strong>${priced.length ? money(revenue) : "-"}</strong><small>확인된 ${priced.length}/${points.length}일 · 미수집일 제외</small></div><div><span>최근 28일 비교 · ${esc(last.date)}</span><strong>평일 ${pct(a?.weekday_rate)}</strong><small>주말 ${pct(a?.weekend_rate)} · 표본 ${a?.weekday_days ?? 0} / ${a?.weekend_days ?? 0}일</small></div>`;
-  $("#trendRows").innerHTML = points.slice().reverse().map(h=>`<tr><td>${esc(h.date)}</td><td>${h.rawReserved} / ${h.rawTotal}</td><td>${h.closed ? "미영업 추정" : pct(h.rate)}</td><td>${esc(h.price || "-")}</td><td>${money(h.revenue)}</td><td>${esc(operatingLabel(h))}</td></tr>`).join("");
-  drawTrendChart($("#trendRate"), $("#trendRateValue"), points, "rate", "#13734d");
-  if (group) {
-    $("#trendMetrics").lastElementChild.innerHTML = `<span>최근일 분류 집계</span><strong>${last.observed} / ${group.length}</strong><small>현재 관리 중인 분류 기준 · 부족한 날은 부분 합계</small>`;
-    $("#trendRows").innerHTML = points.slice().reverse().map(h=>`<tr><td>${esc(h.date)}</td><td>${h.reserved} / ${h.total}</td><td>${h.closed ? "미영업 추정" : pct(h.rate)}</td><td>${h.observed} / ${h.expected}</td><td>${money(h.revenue)}</td><td>${h.priced} / ${h.expected}</td></tr>`).join("");
-  }
-  drawTrendChart($("#trendRevenue"), $("#trendRevenueValue"), points, "revenue", "#2563a6");
+  $$("[data-trend-mode]").forEach(button => button.setAttribute("aria-pressed", String(button.dataset.trendMode === mode)));
+  const last = points.at(-1), adjustment = last?.assumption;
+  const latest = !last ? '<div><span>선택 기간</span><strong>기록 없음</strong></div>'
+    : group ? `<div><span>최근일 분류 기록 · ${esc(last.date)}</span><strong>${last.observed} / ${last.expected}</strong><small>현재 관리 분류 기준 · 예약 근거 확인 ${last.verified}/${last.expected} · 영업 제외 확인 ${last.closedCount}분류</small></div>`
+    : `<div><span>최근 28일 마감 기록 · ${esc(last.date)}</span><strong>평일 ${occupancyText(adjustment?.weekday_rate,last.evidence)}</strong><small>주말 ${occupancyText(adjustment?.weekend_rate,last.evidence)} · 표본 ${adjustment?.weekday_days ?? 0} / ${adjustment?.weekend_days ?? 0}일</small></div>`;
+  $("#trendMetrics").innerHTML =
+    `<div><span>${mode === "adjusted" ? "보정 가동률 · 영업일" : "원본 가동률"}</span><strong>${occupancyText(total ? reserved / total : null,rateEvidence)}</strong><small>집계 ${reserved}/${total}객실 · 미영업 추정 ${recorded.filter(h => h.closed).length}일 제외${group ? ` · 부분 집계 ${partialDays}일` : ""}</small></div>` +
+    `<div><span>${mode === "adjusted" ? "보정" : "원본"} 예상매출 합계</span><strong>${priced.length ? money(revenue) : "-"}</strong><small>금액 기록 ${priced.length}/${recorded.length}일${group && priced.some(h => h.priced < h.expected) ? " · 부분 합계 포함" : ""}</small></div>` + latest;
+  $("#trendRows").innerHTML = points.slice().reverse().map(h => {
+    const rate = occupancyValueText(h);
+    if (group) {
+      const counts = h.valid ? `${h.reserved} / ${h.total}` : "-";
+      const coverage = `${h.observed} / ${h.expected}${h.evidence === "legacy" ? ` · 근거 확인 ${h.verified}` : ""}`;
+      const missingReason = h.unknownCount ? `<small class="chart-observation-note">수집했으나 미확인 ${h.unknownCount}분류${h.observationReasons.length ? " · " + esc(h.observationReasons.join(" · ")) : ""}</small>` : "";
+      return `<tr><td>${esc(h.date)}</td><td>${counts}</td><td>${rate}</td><td>${coverage}${missingReason}</td><td>${money(h.revenue)}</td><td>${h.priced} / ${h.expected}</td></tr>`;
+    }
+    const counts = h.valid ? `${h.rawReserved} / ${h.rawTotal}` : "-";
+    return `<tr><td>${esc(h.date)}</td><td>${counts}</td><td>${rate}</td><td>${esc(h.price ?? "-")}</td><td>${money(h.revenue)}</td><td>${esc(operatingLabel(h))}</td></tr>`;
+  }).join("") || '<tr><td colspan="6">선택 기간에 기록이 없습니다.</td></tr>';
+  drawTrendChart($("#trendRate"),$("#trendRateValue"),range,"rate","#13734d");
+  drawTrendChart($("#trendRevenue"),$("#trendRevenueValue"),range,"revenue","#2563a6");
 }
-function drawTrendChart(canvas, output, points, field, color) {
-  const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = 190;
-  canvas.width = Math.max(1, w * dpr); canvas.height = h * dpr;
-  const c = canvas.getContext("2d"); c.scale(dpr,dpr);
-  const valid = points.filter(p => p[field] !== null);
-  const max = field === "rate" ? 1 : Math.max(1,...valid.map(p=>p[field]));
-  const left = 52, right = Math.max(left + 1,w - 12), top = 18, bottom = 156;
-  const first = points[0].stamp, last = points.at(-1).stamp;
-  const x = p => first === last ? (left+right)/2 : left+(right-left)*(p.stamp-first)/(last-first);
-  const y = p => bottom-(bottom-top)*p[field]/max;
-  c.font = "11px Malgun Gothic"; c.lineWidth = 1;
-  for (let step=0;step<=4;step++) {
-    const value=max*step/4, py=bottom-(bottom-top)*step/4;
-    c.strokeStyle="#e2e7e7"; c.beginPath(); c.moveTo(left,py); c.lineTo(right,py); c.stroke();
-    c.fillStyle="#6d777a"; c.textAlign="right";
-    c.fillText(field === "rate" ? Math.round(value*100)+"%" : value >= 10000 ? (value/10000).toFixed(1)+"만" : Math.round(value).toLocaleString(),left-7,py+4);
+function trendPointKind(point, field) {
+  const value = point[field];
+  if (point.confirmedClosed || point.evidence === "unknown" || !Number.isFinite(value) || value < 0 || (field === "rate" && value > 1)) return null;
+  if (point.closed || point.estimateApplied) return "estimate";
+  const count = field === "rate" ? point.observed : point.priced;
+  if (point.expected && count < point.expected) return "partial";
+  if (point.evidence === "legacy") return "legacy";
+  return "verified";
+}
+function trendSeries(range, field) {
+  const values = [], segments = [], guides = [], gaps = [];
+  const cohort = point => point.expected ? point[field + "Cohort"] : point.total;
+  let previous = null, nextDay = range.start;
+  for (const point of range.points) {
+    const kind = trendPointKind(point, field);
+    if (!kind) { previous = null; continue; }
+    const sample = {point, kind};
+    if (point.stamp > nextDay) gaps.push([nextDay, point.stamp - historyDay]);
+    const scope = cohort(point);
+    if (previous?.kind === kind && kind !== "estimate" && point.evidence === previous.point.evidence &&
+        scope !== undefined && scope === cohort(previous.point)) {
+      const elapsed = point.stamp - previous.point.stamp;
+      const style = point.evidence === "legacy" ? "legacy" : kind;
+      if (elapsed === historyDay) segments.push([previous.point, point, style]);
+      else if (elapsed > historyDay && kind !== "partial" && !point.unknownCount && !previous.point.unknownCount) {
+        guides.push([previous.point, point]);
+      }
+    }
+    values.push(sample);
+    previous = sample;
+    nextDay = point.stamp + historyDay;
   }
-  c.strokeStyle=color; c.fillStyle=color; c.lineWidth=2;
-  let previous=null;
-  for (const point of points) {
-    if (point[field] === null) {previous=null; continue;}
-    if (previous && point.stamp-previous.stamp === 86400000) {c.beginPath();c.moveTo(x(previous),y(previous));c.lineTo(x(point),y(point));c.stroke();}
-    c.beginPath();c.arc(x(point),y(point),3,0,Math.PI*2);c.fill();previous=point;
+  if (nextDay <= range.end) gaps.push([nextDay, range.end]);
+  return {values, segments, guides, gaps};
+}
+function trendPointLabel(point, stamp, field) {
+  const date = new Date(stamp).toISOString().slice(0, 10);
+  if (!point) return `${date} · 정상 수집 기록 없음`;
+  if (point.confirmedClosed) return `${date} · 영업 제외 확인`;
+  const value = trendPointKind(point, field)
+    ? (field === "rate" ? occupancyText(point.rate, point.evidence) : money(point.revenue))
+    : (field === "rate" ? "가동률 확인값 없음" : "예상 매출 확인값 없음");
+  const details = [value];
+  if (field === "rate" && point.total > 0) details.push(`마감 ${point.reserved}/${point.total}객실`);
+  if (point.expected) {
+    const count = field === "rate" ? point.observed : point.priced;
+    details.push(`${count < point.expected ? "부분 집계" : "분류 기록"} ${count}/${point.expected}분류`);
+    if (point.evidence === "legacy") details.push(`예약 근거 확인 ${point.verified}/${point.expected}분류`);
+    if (point.closedCount) details.push(`영업 제외 확인 ${point.closedCount}분류`);
+    if (point.unknownCount) details.push(`수집했으나 미확인 ${point.unknownCount}분류`, ...point.observationReasons);
   }
-  c.fillStyle="#6d777a"; c.textAlign="left"; c.fillText(points[0].date.slice(5),left,181);
-  c.textAlign="right"; c.fillText(points.at(-1).date.slice(5),right,181);
-  if (!valid.length) {c.textAlign="center"; c.fillText("집계 가능한 값 없음",(left+right)/2,80);}
-  const label = p => `${p.date} · ${field === "rate" ? (p.rate === null ? "집계 제외" : (p.rate*100).toFixed(1)+"%") : money(p.revenue)}${p.closed ? " · 평일 미영업 추정" : ""}`;
-  output.textContent = label(points.at(-1));
-  canvas.onpointermove = event => {
-    const px=event.clientX-canvas.getBoundingClientRect().left;
-    const nearest=points.reduce((best,p)=>Math.abs(x(p)-px)<Math.abs(x(best)-px)?p:best,points[0]);
-    output.textContent=label(nearest);
+  if (field === "revenue" && point.evidence === "legacy" && Number.isFinite(point.revenue)) {
+    details.push("기존 마감 근거");
+  }
+  if (point.closed) details.push("평일 미영업 추정");
+  else if (point.estimateApplied) details.push("미영업 추정 포함");
+  else if (point.evidence === "unknown" && !point.expected) {
+    const counts = rawObservationText(point.rawObservation), reason = observationReason(point);
+    details.push(...new Set([counts,reason].filter(Boolean)));
+    if (!counts && !reason) details.push("예약 확인 근거 부족");
+  }
+  return date + " · " + details.join(" · ");
+}
+function drawTrendChart(canvas, output, range, field, color, compact = false) {
+  const {start,end,points} = range;
+  const {values,segments,guides,gaps} = trendSeries(range, field);
+  const records = new Map(points.map(point => [point.stamp,point]));
+  const latest = values.at(-1)?.point || points.at(-1);
+  const defaultLabel = latest ? trendPointLabel(latest,latest.stamp,field) : `${historyPeriod(range)} · 정상 수집 기록 없음`;
+  let selectedDay = latest?.stamp ?? end;
+  const showValue = stamp => {
+    selectedDay = Math.min(end,Math.max(start,stamp));
+    output.textContent = trendPointLabel(records.get(selectedDay),selectedDay,field);
   };
-  canvas.onpointerleave = () => output.textContent=label(points.at(-1));
+  const paint = () => {
+    const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = compact ? 120 : 190;
+    if (!w) return;
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    const c = canvas.getContext("2d");
+    c.scale(dpr,dpr);
+    const max = field === "rate" ? 1 : values.reduce((limit,sample) => Math.max(limit,sample.point[field]),4);
+    const left = field === "rate" ? 42 : 52, right = Math.max(left + 1,w - 12);
+    const top = 14, bottom = h - 29, center = (left + right) / 2;
+    const x = stamp => start === end ? center : left + (right - left) * (stamp - start) / (end - start);
+    const y = point => bottom - (bottom - top) * point[field] / max;
+
+    c.fillStyle = "#f0f3f1";
+    for (const [from,to] of gaps) {
+      const edge = start === end ? left : Math.max(left,x(from - historyDay / 2));
+      const farEdge = start === end ? right : Math.min(right,x(to + historyDay / 2));
+      c.fillRect(edge,top,farEdge - edge,bottom - top);
+    }
+    c.font = "11px Malgun Gothic";
+    c.lineWidth = 1;
+    const ticks = compact ? 2 : 4;
+    for (let step = 0; step <= ticks; step++) {
+      const value = max * step / ticks, py = bottom - (bottom - top) * step / ticks;
+      c.strokeStyle = "#dfe6e3";
+      c.beginPath();
+      c.moveTo(left,py);
+      c.lineTo(right,py);
+      c.stroke();
+      c.fillStyle = "#687472";
+      c.textAlign = "right";
+      c.fillText(field === "rate" ? Math.round(value * 100) + "%" :
+        value >= 10000 ? (value / 10000).toFixed(1) + "만" : Math.round(value).toLocaleString("ko-KR"), left - 6,py + 4);
+    }
+
+    const drawConnection = (previous,point) => {
+      c.beginPath();
+      c.moveTo(x(previous.stamp),y(previous));
+      c.lineTo(x(point.stamp),y(point));
+      c.stroke();
+    };
+    c.strokeStyle = "#a2ada8";
+    c.lineWidth = 1.25;
+    c.setLineDash([2,5]);
+    for (const [previous,point] of guides) drawConnection(previous,point);
+    c.strokeStyle = color;
+    for (const [previous,point,style] of segments) {
+      c.lineWidth = style === "verified" ? 2 : 1.5;
+      c.setLineDash(style === "legacy" ? [6,3] : style === "partial" ? [3,2] : []);
+      drawConnection(previous,point);
+    }
+    c.setLineDash([]);
+    c.lineWidth = 2;
+    for (const {point,kind} of values) {
+      const px = x(point.stamp), py = y(point), r = kind === "verified" ? 4 : 4.8;
+      c.beginPath();
+      if (kind === "verified" || kind === "estimate") c.arc(px,py,r,0,Math.PI * 2);
+      else {
+        c.moveTo(px,py - r);
+        c.lineTo(px + r,kind === "partial" ? py : py + r);
+        if (kind === "partial") c.lineTo(px,py + r);
+        c.lineTo(px - r,kind === "partial" ? py : py + r);
+        c.closePath();
+      }
+      c.fillStyle = kind === "verified" ? color : "#ffffff";
+      c.fill();
+      if (kind !== "verified") c.stroke();
+    }
+    c.fillStyle = "#687472";
+    const firstDate = new Date(start).toISOString().slice(0,10), lastDate = new Date(end).toISOString().slice(0,10);
+    const fullDate = firstDate.slice(0,4) !== lastDate.slice(0,4);
+    const dateLabel = value => fullDate ? value : value.slice(5);
+    if (start === end) {
+      c.textAlign = "center";
+      c.fillText(dateLabel(firstDate),center,h - 7);
+    } else {
+      c.textAlign = "left";
+      c.fillText(dateLabel(firstDate),left,h - 7);
+      c.textAlign = "right";
+      c.fillText(dateLabel(lastDate),right,h - 7);
+    }
+    if (!values.length) {
+      c.textAlign = "center";
+      c.fillText(points.length ? "집계 가능한 값 없음" : "정상 수집 기록 없음",center, (top + bottom) / 2);
+    }
+
+    const showDate = event => {
+      const px = event.clientX - canvas.getBoundingClientRect().left;
+      const fraction = Math.min(1,Math.max(0,(px - left) / (right - left)));
+      const stamp = start + Math.round(fraction * (end - start) / historyDay) * historyDay;
+      showValue(stamp);
+    };
+    canvas.onpointermove = showDate;
+    canvas.onpointerdown = showDate;
+    canvas.onpointerleave = () => {output.textContent = defaultLabel;};
+  };
+  canvas.onkeydown = event => {
+    const target = {ArrowLeft:selectedDay-historyDay, ArrowRight:selectedDay+historyDay, Home:start, End:end};
+    if (!Object.hasOwn(target,event.key)) return;
+    event.preventDefault();
+    showValue(target[event.key]);
+  };
+  output.textContent = defaultLabel;
+  redrawHistoryChart.set(canvas,paint);
+  paint();
 }
 function renderCatalog() {
   const entries = visibleEntries();
@@ -741,19 +997,21 @@ async function loadHistory(key) {
     const history = cleanHistory(rawHistory || []).map(h=>historyValue(h, businessMode));
     if (key !== activeKey || inspectorTab !== "history") return;
     $("#inspectorContent").innerHTML = history.length
-      ? `<canvas id="historyChart" class="chart" aria-label="가동률 추이"></canvas><div class="room-diff"><table class="history-table"><thead><tr><th>체크인</th><th>원본 마감/전체</th><th>${businessMode === "adjusted" ? "보정" : "원본"} 가동률</th><th>예상매출</th></tr></thead><tbody>${history
+      ? `<p id="historyChartPeriod" class="chart-legend"></p><canvas id="historyChart" class="chart" tabindex="0" aria-label="가동률 추이. 방향키로 날짜 선택" aria-describedby="historyChartValue"></canvas><output id="historyChartValue" class="chart-output"></output>${chartLegend}<div class="room-diff"><table class="history-table"><thead><tr><th>체크인</th><th>원본 마감/전체</th><th>${businessMode === "adjusted" ? "보정" : "원본"} 가동률</th><th>예상매출</th></tr></thead><tbody>${history
           .slice()
           .reverse()
           .map(
             (h) =>
-              `<tr><td>${esc(h.date.slice(5))}</td><td>${h.rawReserved}/${h.rawTotal}</td><td>${h.closed ? "미영업 추정" : h.rate === null ? "-" : Math.round(h.rate * 100) + "%"}</td><td>${money(h.revenue)}</td></tr>`,
+              `<tr><td>${esc(h.date)}</td><td>${h.valid ? `${h.rawReserved}/${h.rawTotal}` : "-"}</td><td>${occupancyValueText(h)}${h.evidence === "unknown" ? `<small class="chart-observation-note">${esc(operatingLabel(h))}</small>` : ""}</td><td>${money(h.revenue)}</td></tr>`,
           )
           .join(
             "",
           )}</tbody></table></div><p class="history-disclaimer">마감 표시는 실제 예약과 다를 수 있습니다. 추정 매출은 입력 금액 기준이며 실제 매출이 아닙니다.</p>`
       : empty("저장된 현황 없음", "chart-no-axes-combined");
-    if (history.length) drawChart(history);
     if (history.length) {
+      const range = historyWindow(history,24,$("#checkin").value);
+      $("#historyChartPeriod").textContent = `최근 24일 · ${historyPeriod(range)}`;
+      drawTrendChart($("#historyChart"),$("#historyChartValue"),range,"rate","#13734d",true);
       $("#inspectorContent").insertAdjacentHTML("afterbegin", `<button id="openFullTrend">${icon("chart-no-axes-combined")}가동률·예상 매출 추이</button>`);
       $("#openFullTrend").onclick = guarded(() => openTrend(key));
     }
@@ -761,51 +1019,6 @@ async function loadHistory(key) {
   } catch (e) {
     toast(e.message, true);
   }
-}
-function drawChart(history) {
-  const canvas = $("#historyChart"),
-    dpr = window.devicePixelRatio || 1,
-    w = canvas.clientWidth,
-    h = 120;
-  canvas.width = w * dpr;
-  canvas.height = h * dpr;
-  const c = canvas.getContext("2d");
-  c.scale(dpr, dpr);
-  c.strokeStyle = "#e2e7e7";
-  c.lineWidth = 1;
-  for (let y of [16, 57, 98]) {
-    c.beginPath();
-    c.moveTo(0, y);
-    c.lineTo(w, y);
-    c.stroke();
-  }
-  const points = history.slice(-24).filter((v) => v.rate !== null);
-  c.strokeStyle = "#13734d";
-  c.lineWidth = 2;
-  c.beginPath();
-  points.forEach((p, i) => {
-    const x = 8 + ((w - 16) * i) / Math.max(points.length - 1, 1),
-      y = 98 - Math.min(1, p.rate) * 82;
-    i ? c.lineTo(x, y) : c.moveTo(x, y);
-  });
-  c.stroke();
-  c.fillStyle = "#13734d";
-  points.forEach((p, i) => {
-    c.beginPath();
-    c.arc(
-      8 + ((w - 16) * i) / Math.max(points.length - 1, 1),
-      98 - Math.min(1, p.rate) * 82,
-      2.5,
-      0,
-      Math.PI * 2,
-    );
-    c.fill();
-  });
-  c.fillStyle = "#6d777a";
-  c.font = "10px Malgun Gothic";
-  c.fillText(points[0]?.date.slice(5) || "", 0, 117);
-  c.textAlign = "right";
-  c.fillText(points.at(-1)?.date.slice(5) || "", w, 117);
 }
 async function saveInspector(collect) {
   const e = current();
@@ -1237,6 +1450,9 @@ function renderChanges() {
   const entries = visibleReviews();
   const signature = JSON.stringify([reviewFilter, $("#reviewSearch").value, data.revision, data.busy,
     entries.map(e => [e.key, e.proposal, e.changed, e.result?.status, e.items_checked_at, e.rules_revision])]);
+  const daily = data.daily_review_job;
+  $("#dailyReview").classList.toggle("hidden", !daily);
+  if (daily) $("#dailyReviewResult").textContent = daily.scheduled_date + " · " + changeReviewText(daily);
   $("#proposalSummary").textContent = `확인 대상 ${reviewEntries().length}개 · 현재 표시 ${entries.length}개`;
   updateReviewControls();
   if (signature === proposalSignature) return;
@@ -1247,10 +1463,10 @@ function renderChanges() {
       .map((e) => {
         const p = e.proposal || {}, draft = reviewDrafts.get(e.key);
         const rooms = reviewRooms(e), items = reviewItems(e);
-        const reason = !items.length ? "수집 정보 없음 · DB 유지" : e.room_authority === "manual" ? (e.changed && (!e.result || e.result.superseded) ? "수동 확정 · 재수집 대기" : "수동 목록 적용 중")
+        const reason = p.review_reason || p.error || (!items.length ? "수집 정보 없음 · DB 유지" : e.room_authority === "manual" ? (e.changed && (!e.result || e.result.superseded) ? "수동 확정 · 재수집 대기" : "수동 목록 적용 중")
           : draft && draft.revision !== data.revision ? ($("#reviewManual").checked ? "내 수정 내용 우선 반영" : "DB 변경됨 · 편집 내용 재확인 필요")
-          : p.error || (p.review?.length ? `상품 판별 ${p.review.length}개 필요` : p.split ? "분류별 객실 목록 확인"
-          : proposalReady(e) ? "반영 가능" : e.changed ? "수정 후 재수집 필요" : "원본 확인 / 재점검 필요");
+          : (p.review?.length ? `상품 판별 ${p.review.length}개 필요` : p.split ? "분류별 객실 목록 확인"
+          : proposalReady(e) ? "반영 가능" : e.changed ? "수정 후 재수집 필요" : "원본 확인 / 재점검 필요"));
         return `<article class="review-row" data-proposal="${e.key}"><div class="review-heading"><input type="checkbox" data-apply="${e.key}" aria-label="${esc(e.sheet_title)} 변경 반영 선택" ${reviewSelected.has(e.key) ? "checked" : ""}><div><strong>${esc(e.major)} / ${esc(e.sheet_title)}</strong><small>${esc(e.company_id)} · DB ${e.rooms.length}개 · 수집 상품 ${items.length}개</small></div><span class="badge ${items.length && proposalReady(e) ? "ok" : "warn"}">${esc(reason)}</span></div><div class="review-row-actions"><button class="${items.length ? "primary" : ""}" ${items.length ? "data-review-items" : "data-review-rescan"}="${e.key}" ${data.busy ? "disabled" : ""}>${icon(items.length ? "list-checks" : "refresh-cw")}${items.length ? "수집된 객실 선택" : "이 업체 다시 확인"}</button><a class="text-link" href="https:\x2f\x2fm.place.naver.com/accommodation/${encodeURIComponent(e.company_id)}/room" target="_blank" rel="noopener">원본 ${icon("external-link")}</a></div><details data-review-detail="${e.key}" ${opened.has(e.key) || draft ? "open" : ""}><summary>기존 DB와 수집 결과</summary><div class="review-detail">${reviewComparison(e)}<details class="review-manual" ${draft ? "open" : ""}><summary>객실명 직접 입력${draft ? " · 저장 전 수정" : ""}</summary><label>직접 입력한 객실명<textarea data-proposed="${e.key}" aria-label="${esc(e.sheet_title)} 반영할 객실명">${esc(rooms)}</textarea></label><div class="review-edit-actions"><span data-draft-note="${e.key}">${draft ? "저장 전 수정" : ""}</span><button class="icon-button" data-reset-review="${e.key}" title="수정 취소">${icon("undo-2")}</button></div></details></div></details></article>`;
       })
       .join("") || empty("확인할 항목이 없습니다", "list-checks");
@@ -1281,7 +1497,7 @@ function reviewEntries() {
 }
 function proposalReady(e) {
   const p = e.proposal;
-  return !!(p?.changed && p.safe && !p.error && !p.review?.length && p.proposed?.length
+  return !!(p?.changed && p.safe && p.verified_change === true && !p.error && !p.review?.length && p.proposed?.length
     && p.revision === data.revision && p.parser_version === data.parser_version);
 }
 function visibleReviews() {
@@ -1378,31 +1594,50 @@ async function addDiscoveries() {
   renderInspector();
   toast(saved.keys.length + "개 업체를 DB에 추가했습니다.");
 }
+function jobTitle(job) {
+  if (job.scheduled_date) return "22시 예약 수집" + (job.retry_count ? " · 시작 재시도" : "");
+  return kinds[job.kind] || job.kind || "활동 로그";
+}
+function changeReviewText(job) {
+  const r = job.change_review;
+  if (r && ["completed", "issues", "stopped"].includes(job.state)) {
+    const valid = ["pending", "auto_handled", "needs_action", "collection_failed", "new"]
+      .every(key => Number.isSafeInteger(r[key]) && r[key] >= 0);
+    if (valid && r.auto_handled + r.needs_action + r.collection_failed === r.pending) {
+      return `시작 시 점검 대상 ${r.pending}개 분류 · 자동 처리 ${r.auto_handled}개 · 사용자 확인 ${r.needs_action}개 · 수집 실패·미완료 ${r.collection_failed}개 · 새로 발견 ${r.new}개`;
+    }
+  }
+  const unsaved = job.unpublished_review;
+  if (["failed", "interrupted"].includes(job.state) && Number.isSafeInteger(unsaved?.pending)
+      && Number.isSafeInteger(unsaved.collection_failed) && unsaved.collection_failed >= 0 && unsaved.collection_failed <= unsaved.pending) {
+    return `점검 결과 미저장 · 시작 시 점검 대상 ${unsaved.pending}개 분류 · 수집 실패·미완료 ${unsaved.collection_failed}개`;
+  }
+  if (!job.scheduled_date && !job.change_review_requested) return "";
+  if (job.state === "queued") return "변경 점검 대기 중";
+  if (job.state === "running") return "수집 중 · 변경 점검 결과 저장 전";
+  return "저장된 변경 점검 집계 없음";
+}
 function renderJobs() {
   const signature = JSON.stringify(data.jobs);
   if (signature === jobsSignature) return;
   jobsSignature = signature;
   $("#jobCount").textContent = data.jobs.length + "개 작업";
-  $("#jobList").innerHTML =
-    data.jobs
-      .map(
-        (j, i) =>
-          `<div class="job-row" data-job="${i}" tabindex="0"><div>${formatTime(j.started_at)}<small>체크인 ${esc(j.date)}</small></div><div><strong>${kinds[j.kind] || j.kind}</strong><small>처리 ${j.completed}/${j.total} · 정상 ${j.normal} · 확인 필요 ${j.issues}</small></div><span class="badge ${j.state === "completed" ? "ok" : j.state === "failed" ? "error" : "warn"}">${states[j.state]}</span><span class="muted">${j.finished_at ? j.finished_at.slice(11, 16) : "진행 중"}</span></div>`,
-      )
-      .join("") || empty("작업 이력이 없습니다", "clipboard-list");
+  $("#jobList").innerHTML = data.jobs.map((j, i) => {
+    const review = changeReviewText(j);
+    return `<div class="job-row" data-job="${i}" tabindex="0" role="button"><div>${esc(formatTime(j.started_at))}<small>체크인 ${esc(j.date)}</small></div><div><strong>${esc(jobTitle(j))}</strong><small>처리 ${j.completed}/${j.total} · 정상 ${j.normal} · 확인 필요 ${j.issues}</small>${review ? `<small>${esc(review)}</small>` : ""}</div><span class="badge ${j.state === "completed" ? "ok" : j.state === "failed" ? "error" : "warn"}">${esc(states[j.state])}</span><span class="muted">${j.finished_at ? esc(j.finished_at.slice(11, 16)) : "진행 중"}</span></div>`;
+  }).join("") || empty("작업 이력이 없습니다", "clipboard-list");
 }
 function showLog(job = data.job) {
   if (job.remote_log) {
     return api('/api/job', {id: job.id}).then(showLog).catch(error => toast(error.message, true));
   }
+  const review = changeReviewText(job);
+  const logs = (job.logs || []).map(l =>
+    `<div class="log-line"><time>${esc(l.time.slice(11))}</time>${esc(l.text)}</div>`,
+  ).join("");
   openDialog(
-    kinds[job.kind] || "활동 로그",
-    (job.logs || [])
-      .map(
-        (l) =>
-          `<div class="log-line"><time>${esc(l.time.slice(11))}</time>${esc(l.text)}</div>`,
-      )
-      .join("") || empty("기록 없음"),
+    jobTitle(job),
+    (review ? `<p>${esc(review)}</p>` : "") + (logs || empty("기록 없음")),
     [["닫기", () => $("#dialog").close()]],
   );
 }
@@ -1589,12 +1824,16 @@ $("#region").oninput = () =>
     "https:\x2f\x2fmap.naver.com/p/search/" +
     encodeURIComponent($("#region").value + " " + $("#keyword").value));
 $("#addDiscoveries").onclick = guarded(addDiscoveries);
+$("#dailyReviewLog").onclick = () => { if (data.daily_review_job) showLog(data.daily_review_job); };
 $("#jobList").onclick = (e) => {
   const row = e.target.closest("[data-job]");
   if (row) showLog(data.jobs[Number(row.dataset.job)]);
 };
 $("#jobList").onkeydown = (e) => {
-  if (e.key === "Enter") e.target.click();
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    e.target.click();
+  }
 };
 $("#showLog").onclick = () => showLog();
 $("#closeDialog").onclick = () => $("#dialog").close();
@@ -1605,8 +1844,9 @@ window.addEventListener("beforeunload", (e) => {
   }
 });
 window.addEventListener("resize", () => {
-  if (inspectorTab === "history" && current()) loadHistory(activeKey);
-  if (activeTrend && $("#dialog").open) renderTrend();
+  for (const selector of ["#historyChart", "#trendRate", "#trendRevenue"]) {
+    redrawHistoryChart.get($(selector))?.();
+  }
 });
 $("#dialog").addEventListener("close", () => { activeTrend = null; pendingAdd = null; });
 icons();

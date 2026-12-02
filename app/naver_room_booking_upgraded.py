@@ -19,8 +19,9 @@ from urllib.parse import urlencode, urlsplit
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
+from booking_business import percent_number_format
 from room_classifier import filtered_snapshot, item_key, partition
-from room_stays import BOOKING_ITEM, MAX_NIGHTS, combine_stays, required_stays, unit_title, verified_dates
+from room_stays import BOOKING_ITEM, MAX_NIGHTS, combine_stays, confirmed_sale, required_stays, snapshot_occupancy_evidence, unit_title, verified_dates
 
 
 APP_TITLE = "네이버 객실 예약현황 자동화 Upgrade"
@@ -35,6 +36,9 @@ BACKUP_FOLDERNAME = "백업"
 PRICE_HEADER = "금액"
 STATUS_SHEET_NAME = "현황"
 RESULT_META_SHEETS = {STATUS_SHEET_NAME}
+OCCUPANCY_EVIDENCE_HEADER = "관측근거"
+OCCUPANCY_REASON_HEADER = "관측사유"
+RAW_OCCUPANCY_HEADER = "마감 관측"
 PRODUCT_TYPE_OPTIONS = ["일반캠핑", "글램핑", "카라반", "펜션", "방갈로", "기타"]
 SPECIAL_PRODUCT_TYPES = ["글램핑", "카라반", "펜션", "방갈로"]
 LEGACY_ROOM_START_COL = 4
@@ -57,6 +61,7 @@ class RoomMatch:
     found: bool
     reserved: bool
     evidence: str
+    confirmed_sale: bool = False
 
 
 @dataclass
@@ -73,6 +78,8 @@ class EntryResult:
     missing_rooms: list[str]
     detected_rooms: list[str]
     db_updated: bool = False
+    occupancy_evidence: str | None = None
+    raw_observation: dict[str, int] | None = None
 
 
 def log_time() -> str:
@@ -515,57 +522,150 @@ def get_or_create_result_sheet(wb, title: str):
     return ws
 
 
-def write_result_row(wb, result: EntryResult, target_date: date) -> None:
+def occupancy_columns(ws) -> dict[str, int]:
+    headers = next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ())
+    columns = {}
+    for column, label in enumerate(headers, 1):
+        if label in (OCCUPANCY_EVIDENCE_HEADER, OCCUPANCY_REASON_HEADER, RAW_OCCUPANCY_HEADER):
+            columns.setdefault(label, column)
+    return columns
+
+
+def stored_room_counts(values) -> tuple[int, int] | None:
+    counts = [re.fullmatch(r"(\d+)(?:\.0+)?", str(value).strip()) for value in values]
+    if not all(counts):
+        return None
+    reserved, total = (int(match[1]) for match in counts)
+    return (reserved, total) if total > 0 and reserved <= total else None
+
+
+def occupancy_observation_reason(status: str) -> str:
+    if status.startswith("오류:"):
+        return "네이버 접근 제한" if "접근 제한" in status or "접근이 제한" in status else "예약 화면 조회 실패"
+    clean = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", status)
+    reason = " ".join(clean.split())[:120]
+    return reason if reason and reason != "정상" else "예약 상태 미확인"
+
+
+def format_raw_occupancy(value: dict | None) -> str | None:
+    if not value:
+        return None
+    closed, total = value.get("closed"), value.get("total")
+    if any(type(count) is not int for count in (closed, total)) or not 0 <= closed <= total or total <= 0:
+        return None
+    confirmed = value.get("confirmed_sold")
+    suffix = f" · 매진 확인 {confirmed}" if type(confirmed) is int and 0 <= confirmed <= closed else ""
+    return f"{closed}/{total}{suffix}"
+
+
+def read_raw_occupancy(value: object) -> dict[str, int] | None:
+    match = re.fullmatch(r"(\d+)/(\d+)(?: · 매진 확인 (\d+))?", str(value or ""))
+    if not match:
+        return None
+    closed, total = int(match[1]), int(match[2])
+    result = {"closed": closed, "total": total}
+    if match[3] is not None:
+        result["confirmed_sold"] = int(match[3])
+    return result if format_raw_occupancy(result) == value else None
+
+
+def write_result_row(wb, result: EntryResult, target_date: date) -> bool:
+    observed_closed = result.occupancy_evidence == "closed"
+    observed_unknown = result.occupancy_evidence == "unknown"
+    has_counts = not observed_closed and not observed_unknown
+    if has_counts and (result.status != "정상" or result.missing_count or result.saved_total <= 0):
+        return False
     ws = get_or_create_result_sheet(wb, result.entry.sheet_title)
 
     matches = [row for row in range(2, ws.max_row + 1)
                if same_day(ws.cell(row, 1).value, target_date)]
+    columns = occupancy_columns(ws)
+    evidence_column = columns.get(OCCUPANCY_EVIDENCE_HEADER)
+    for row in matches:
+        previous = ws.cell(row, evidence_column).value if evidence_column else None
+        if (observed_closed or observed_unknown) and previous == "verified":
+            return False
+        if observed_unknown and (previous == "closed" or (previous != "unknown"
+                and stored_room_counts((ws.cell(row, 2).value, ws.cell(row, 3).value)))):
+            return False
     write_row = matches[0] if matches else ws.max_row + 1
     for duplicate in reversed(matches[1:]):
         ws.delete_rows(duplicate)
     ws[f"A{write_row}"] = target_date
     ws[f"A{write_row}"].number_format = "yyyy-mm-dd"
-    ws[f"B{write_row}"] = result.reserved_count
-    ws[f"C{write_row}"] = result.saved_total
-    rate = calc_rate(result.reserved_count, result.saved_total)
-    ws[f"D{write_row}"] = rate if rate is not None else None
-    ws[f"D{write_row}"].number_format = "0.0%"
+    ws[f"B{write_row}"] = result.reserved_count if has_counts else None
+    ws[f"C{write_row}"] = result.saved_total if has_counts else None
+    rate = calc_rate(result.reserved_count, result.saved_total) if has_counts else None
+    ws[f"D{write_row}"] = rate
+    ws[f"D{write_row}"].number_format = percent_number_format(rate)
     price = parse_price_amount(result.entry.price)
     ws[f"E{write_row}"] = price if price is not None else result.entry.price
     if price is not None:
         ws[f"E{write_row}"].number_format = "#,##0"
-        ws[f"F{write_row}"] = result.reserved_count * price
+        ws[f"F{write_row}"] = result.reserved_count * price if has_counts else None
         ws[f"F{write_row}"].number_format = "#,##0"
     else:
         ws[f"F{write_row}"] = None
+    details = {
+        OCCUPANCY_EVIDENCE_HEADER: result.occupancy_evidence,
+        OCCUPANCY_REASON_HEADER: occupancy_observation_reason(result.status) if observed_unknown else None,
+        RAW_OCCUPANCY_HEADER: format_raw_occupancy(result.raw_observation) if observed_unknown else None,
+    }
+    for name, value in details.items():
+        column = columns.get(name)
+        if not column:
+            if value is None:
+                continue
+            column = ws.max_column + 1
+            ws.cell(1, column, name)
+        cell = ws.cell(write_row, column)
+        cell.value = value
+        if value is not None:
+            cell.data_type = "s"
+    return True
 
 
 def read_result_history_from_ws(ws) -> list[dict[str, object]]:
     days = {}
-    for values in ws.iter_rows(min_row=2, max_col=6, values_only=True):
+    columns = occupancy_columns(ws)
+    for values in ws.iter_rows(min_row=2, max_col=max((6, *columns.values())), values_only=True):
         day = values[0]
         if day in (None, ""):
             continue
+        date_text = format_date_text(day)
+        evidence = values[columns[OCCUPANCY_EVIDENCE_HEADER] - 1] if OCCUPANCY_EVIDENCE_HEADER in columns else None
+        if evidence in {"closed", "unknown"}:
+            if evidence == "closed" or date_text not in days:
+                point = {
+                    "date": day, "date_text": date_text, "reserved": None, "total": None, "rate": None,
+                    "price": values[4], "revenue": None, "occupancy_evidence": evidence,
+                }
+                if evidence == "unknown" and OCCUPANCY_REASON_HEADER in columns:
+                    reason = values[columns[OCCUPANCY_REASON_HEADER] - 1]
+                    if isinstance(reason, str) and reason.strip():
+                        point["observation_reason"] = occupancy_observation_reason(reason)
+                if evidence == "unknown" and RAW_OCCUPANCY_HEADER in columns:
+                    raw = read_raw_occupancy(values[columns[RAW_OCCUPANCY_HEADER] - 1])
+                    if raw:
+                        point["raw_observation"] = raw
+                days[date_text] = point
+            continue
         # An unanswered count is unknown. Only completed whole-room counts
         # contribute to occupancy, revenue and operating-day assumptions.
-        counts = [re.fullmatch(r"(\d+)(?:\.0+)?", str(v).strip()) for v in values[1:3]]
-        if not all(counts):
+        counts = stored_room_counts(values[1:3])
+        if not counts:
             continue
-        reserved, total = (int(match[1]) for match in counts)
-        if total <= 0 or reserved > total:
-            continue
-        rate = values[3]
-        if rate in (None, ""):
-            rate = calc_rate(reserved, total)
+        reserved, total = counts
+        rate = calc_rate(reserved, total)
         price = values[4]
         revenue = values[5]
         if revenue in (None, ""):
             amount = parse_price_amount(price)
             revenue = reserved * amount if amount is not None else None
-        date_text = format_date_text(day)
         days[date_text] = {
             "date": day, "date_text": date_text, "reserved": reserved,
             "total": total, "rate": rate, "price": price, "revenue": revenue,
+            **({"occupancy_evidence": "verified"} if evidence == "verified" else {}),
         }
     return [days[key] for key in sorted(days)]
 
@@ -586,6 +686,12 @@ def overview_columns(ws):
         "price": ("입력금액", "금액"), "revenue": ("추정매출",),
     }
     return {key: labels[name] for key, names in aliases.items() for name in names if name in labels}
+
+
+def history_status(latest: dict | None) -> str:
+    if not latest:
+        return "수집전"
+    return {"closed": "휴장 확인", "unknown": "예약 상태 미확인"}.get(latest.get("occupancy_evidence"), "정상")
 
 
 def write_status_sheet(wb, entries: list[DbEntry]) -> None:
@@ -623,12 +729,14 @@ def write_status_sheet(wb, entries: list[DbEntry]) -> None:
     row_idx = 2
     for entry in entries:
         latest = latest_history_item(wb, entry.sheet_title)
-        status = "정상" if latest else "수집전"
-        reserved = safe_int(latest["reserved"]) if latest else 0
-        total = safe_int(latest["total"]) if latest else len(entry.rooms)
-        rate = calc_rate(reserved, total) if latest else None
+        evidence = latest.get("occupancy_evidence") if latest else None
+        valid = latest is not None and evidence not in {"closed", "unknown"}
+        status = history_status(latest)
+        reserved = safe_int(latest["reserved"]) if valid else 0
+        total = safe_int(latest["total"]) if valid else len(entry.rooms)
+        rate = calc_rate(reserved, total) if valid else None
         price = parse_price_amount(entry.price)
-        revenue = reserved * price if latest and price is not None else None
+        revenue = reserved * price if valid and price is not None else None
         values = [
             status,
             entry.excel_row,
@@ -637,16 +745,16 @@ def write_status_sheet(wb, entries: list[DbEntry]) -> None:
             entry.sheet_title,
             price if price is not None else entry.price,
             latest["date"] if latest else "",
-            reserved if latest else "",
-            total,
+            reserved if valid else "",
+            total if evidence not in {"closed", "unknown"} else "",
             rate,
             revenue,
-            "",
+            latest.get("observation_reason", "") if latest else "",
         ]
         for col, value in enumerate(values, start=1):
             ws.cell(row=row_idx, column=col).value = value
         ws.cell(row=row_idx, column=7).number_format = "yyyy-mm-dd"
-        ws.cell(row=row_idx, column=10).number_format = "0.0%"
+        ws.cell(row=row_idx, column=10).number_format = percent_number_format(rate)
         ws.cell(row=row_idx, column=6).number_format = "#,##0"
         ws.cell(row=row_idx, column=11).number_format = "#,##0"
         row_idx += 1
@@ -659,8 +767,9 @@ def write_status_sheet(wb, entries: list[DbEntry]) -> None:
         if generated(ws_old) or (ws_old.max_row <= 1 and ws_old.max_column <= 1 and ws_old["A1"].value is None):
             continue
         latest = latest_history_item(wb, sheet_name)
-        reserved = safe_int(latest["reserved"]) if latest else 0
-        total = safe_int(latest["total"]) if latest else 0
+        has_counts = latest is not None and latest.get("occupancy_evidence") not in {"closed", "unknown"}
+        reserved = safe_int(latest["reserved"]) if has_counts else 0
+        total = safe_int(latest["total"]) if has_counts else 0
         rate = calc_rate(reserved, total)
         values = [
             "DB없음",
@@ -670,8 +779,8 @@ def write_status_sheet(wb, entries: list[DbEntry]) -> None:
             sheet_name,
             "",
             latest["date"] if latest else "",
-            reserved if latest else "",
-            total if latest else "",
+            reserved if has_counts else "",
+            total if has_counts else "",
             rate,
             "",
             "객실_DB.xlsx에 없는 옛 결과 시트입니다.",
@@ -679,7 +788,7 @@ def write_status_sheet(wb, entries: list[DbEntry]) -> None:
         for col, value in enumerate(values, start=1):
             ws.cell(row=row_idx, column=col).value = value
         ws.cell(row=row_idx, column=7).number_format = "yyyy-mm-dd"
-        ws.cell(row=row_idx, column=10).number_format = "0.0%"
+        ws.cell(row=row_idx, column=10).number_format = percent_number_format(rate)
         row_idx += 1
 
     widths = [12, 8, 14, 18, 24, 12, 14, 10, 10, 10, 14, 34]
@@ -701,12 +810,13 @@ def read_status_rows(folder: Path) -> list[dict[str, object]]:
 
     wb = load_workbook(result_path, data_only=True)
     for entry in entries:
+        latest = latest_history_item(wb, entry.sheet_title)
         rows.append(
             {
-                "state": "정상" if entry.sheet_title in wb.sheetnames else "수집전",
+                "state": history_status(latest),
                 "entry": entry,
                 "sheet": entry.sheet_title,
-                "latest": latest_history_item(wb, entry.sheet_title),
+                "latest": latest,
                 "orphan": False,
             }
         )
@@ -900,12 +1010,13 @@ EXTRACT_SCRIPT = r"""
   const normalize = (value) => (value || "").replace(/\s+/g, "").replace(/\u200b/g, "").trim();
   const isVisible = (el) => {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.checkVisibility && !el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) return false;
     const style = window.getComputedStyle(el);
     if (!style || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
     const rect = el.getBoundingClientRect();
     return rect.width >= 8 && rect.height >= 8;
   };
-  const textOf = (el) => (el.innerText || el.textContent || "").trim();
+  const textOf = (el) => (typeof el.innerText === "string" ? el.innerText : el.textContent || "").trim();
   const hasStatus = (key) => statusKeys.some((status) => key.includes(status));
   const pickTitle = (el, fallbackText) => {
     const productImage = el.querySelector("a[href*='/bizes/'][href*='/items/'] img[alt], a[href*='/room/'] img[alt]");
@@ -968,8 +1079,13 @@ EXTRACT_SCRIPT = r"""
       const productIds = [...new Set(links.map(a => {const u=new URL(a.href);return u.pathname;}).filter(Boolean))];
       if (productIds.length > 1) continue;
       const productKey = productIds[0] ? 'product:' + productIds[0] : 'name:' + titleKey.toLowerCase();
-      const statuses = Array.from(el.querySelectorAll('*')).filter(n=>!n.children.length).map(textOf).filter(t=>statusKeys.includes(normalize(t)));
-      const prices = [...new Set(text.split('\n').map(t => t.trim()).filter(t => /^[\d,]+\s*원$/.test(t))
+      const visibleLabels = Array.from(el.querySelectorAll('*')).filter(n=>!n.children.length && isVisible(n)).map(textOf);
+      const statuses = visibleLabels.filter(t=>statusKeys.includes(normalize(t)));
+      const notOperating = visibleLabels.some(t => /^(?:휴장|휴무|미운영|운영중단|운영중지|판매중지|예약불가|예약접수종료)$/.test(normalize(t)));
+      const explicitlyOpen = visibleLabels.some(t => normalize(t) === "예약가능");
+      const priceTexts = [...visibleLabels, ...text.split('\n').map(t => t.trim())];
+      const hasPrice = priceTexts.some(t => /^[\d,]+\s*(?:원\s*)?(?:[~～–-]\s*[\d,]+\s*)?원(?:\s*(?:Npay|네이버페이)\s*\+?)?$/i.test(t));
+      const prices = [...new Set(priceTexts.filter(t => /^[\d,]+\s*원$/.test(t))
         .map(t => Number(t.replace(/\D/g, ''))).filter(n => n > 0))];
       const firstLine = text.split('\n').map(s=>s.trim()).find(Boolean) || '';
       if (statusKeys.includes(normalize(firstLine))) statuses.push(firstLine);
@@ -983,13 +1099,13 @@ EXTRACT_SCRIPT = r"""
           overnightEvidence: /최소\s*\d+\s*박|\d+\s*박|침실|침대|캠핑사이트|파쇄석|일반노지|글램핑|카라반|일반객실|독채|온돌룸/.test(text),
           priceAmount: prices.length === 1 ? prices[0] : null,
           statusLabels: [...new Set(statuses)],
-          availabilityEvidence: statuses.length === 0 && text.split('\n').some(t =>
-            /^[\d,]+\s*(?:원\s*)?(?:[~～–-]\s*[\d,]+\s*)?원(?:\s*(?:Npay|네이버페이)\s*\+?)?$/i.test(t.trim())),
+          availabilityState: notOperating ? "not_operating" : explicitlyOpen && statuses.length ? "unknown" : undefined,
+          availabilityEvidence: !notOperating && !statuses.length && (explicitlyOpen || hasPrice),
           title,
           titleKey,
           text,
           textKey: normalize(text),
-          reserved: statuses.length > 0,
+          reserved: !notOperating && !explicitlyOpen && statuses.length > 0,
           x: Math.round(rect.x),
           y: Math.round(rect.y),
         });
@@ -999,8 +1115,17 @@ EXTRACT_SCRIPT = r"""
     if (roomCards.length >= 1200) break;
   }
 
-  const bodyText = (document.body && (document.body.innerText || document.body.textContent)) || "";
+  const bodyText = document.body ? textOf(document.body) : "";
   const bodyKey = normalize(bodyText);
+  const listing = "li,article,[role='listitem']";
+  const lines = Array.from(document.querySelectorAll("p,span,div,[role='alert'],[role='status']"))
+    .filter(el => isVisible(el) && !el.closest(listing) && !el.querySelector(listing))
+    .filter(el => Array.from(el.querySelectorAll("*")).every(child => !textOf(child) || isVisible(child)))
+    .flatMap(el => textOf(el).split('\n')).map(line => line.trim());
+  const selectedDay = /^(?:선택(?:하신|한)|조회(?:하신|한)|해당)\s*(?:날짜|일자|일정)(?:에는|는|에|이)?\s*/;
+  const dayNotices = lines.filter(line => selectedDay.test(line)).map(line => line.replace(selectedDay, ""));
+  const closed = dayNotices.some(line => /^(?:(?:정기\s*)?(?:휴장|휴무)(?:일)?(?:입니다|이에요)?|영업하지\s*않습니다|운영하지\s*않습니다)[.!]?$/.test(line));
+  const cutoff = dayNotices.some(line => /^예약\s*(?:접수|신청)?\s*(?:시간이\s*지났습니다|가?\s*(?:종료|마감)되었습니다|기간이\s*아닙니다)[.!]?$/.test(line));
   return {
     title: document.title,
     url: location.href,
@@ -1008,6 +1133,7 @@ EXTRACT_SCRIPT = r"""
     bodyText: bodyText.slice(0, 8000),
     candidates,
     roomCards,
+    availabilityNotice: closed ? "closed" : cutoff ? "cutoff" : "",
     selectedStayText: Array.from(document.querySelectorAll('button,a,[role="button"]'))
       .filter(isVisible).map(textOf).find(t => /\d+월\s*\d+일[\s\S]*부터[\s\S]*\d+월\s*\d+일[\s\S]*까지/.test(t)) || '',
     roomEvidenceFiltered: true,
@@ -1107,6 +1233,11 @@ class BrowserCollector:
         url = build_naver_room_url(company_id, self.checkin)
         self.progress(f"[{log_time()}] 접속: {company_id}")
         snapshot = self._read_snapshot(url)
+        evidence, reason = snapshot_occupancy_evidence(snapshot, self.checkin, 1)
+        snapshot = {**snapshot, "occupancy_evidence": evidence, "occupancy_issue": reason}
+        if evidence != "verified":
+            self._snapshots[company_id] = snapshot
+            return url, snapshot
         known = self._known_catalogs.get(company_id, {}).get("snapshot", {}).get("roomCards", [])
         durations = required_stays(snapshot.get("roomCards", []) + known, self._room_rules.get(company_id))
         if durations:
@@ -1146,6 +1277,9 @@ class BrowserCollector:
                               for e in c.get("stayEvidence", ()))
                 self.progress(f"{company_id}: 연박 상품 교차 확인 · 판매목록 미게시 확인 {verified_absences}개"
                               f" · 숙박기간 상태 미확인 {unknown}개")
+        else:
+            snapshot = combine_stays(snapshot, {1: snapshot}, self.checkin, self.status_words,
+                                     known, self._room_rules.get(company_id))
         self._snapshots[company_id] = snapshot
         return url, snapshot
 
@@ -1203,6 +1337,8 @@ class BrowserCollector:
         self._page.wait_for_timeout(2000)
         listing_stable = self._scroll_to_bottom()
         snapshot = self._page.evaluate(EXTRACT_SCRIPT, {"statusKeys": self.status_words})
+        if any(word in snapshot.get("bodyText", "") for word in ("서비스 이용이 제한", "접근이 제한", "자동입력 방지", "비정상적인 접근")):
+            raise RuntimeError("네이버 접근 제한: DB를 변경하지 않고 중단합니다.")
         snapshot["listingStable"] = bool(listing_stable and not snapshot.get("pendingListing"))
         return snapshot
 
@@ -1508,22 +1644,33 @@ def extract_detected_rooms(snapshot: dict, status_words: list[str]) -> list[str]
 
 
 def analyze_entry_snapshot(entry: DbEntry, snapshot: dict, status_words: list[str], total_mode: str, url: str) -> EntryResult:
+    observation = snapshot.get("occupancy_evidence")
+    if observation in {"closed", "unknown"}:
+        missing = entry.rooms if observation == "unknown" else []
+        return EntryResult(entry, 0, 0, len(entry.rooms), 0, len(missing),
+                           snapshot.get("occupancy_issue") or "예약 상태 미확인", url, [], list(missing), [],
+                           occupancy_evidence=observation)
     snapshot, _ = filtered_snapshot(snapshot, snapshot.get("roomRules"))
     candidates = snapshot.get("candidates") or []
     room_cards = snapshot.get("roomCards") or []
     detected_rooms = extract_detected_rooms(snapshot, status_words)
     matches: list[RoomMatch] = []
+    matched_ids: list[str] = []
     room_keys = [normalize_name(room) for room in entry.rooms if normalize_name(room)]
 
     for room in entry.rooms:
         room_key = normalize_name(room)
         card, reserved = choose_best_room_card(room_key, room_cards, status_words, room_keys, snapshot.get("roomAliases"))
-        if card and card.get("availabilityState") == "unknown":
-            matches.append(RoomMatch(room, False, False, "숙박기간별 예약상태 미확인"))
+        if card and card.get("availabilityState") in {"unknown", "not_operating"}:
+            reason = "숙박기간별 예약상태 미확인" if card.get("stayEvidence") else "예약 상태 미확인"
+            matches.append(RoomMatch(room, False, False, reason))
             continue
         if card:
+            if card.get("availabilityState") in {"available", "closed"}:
+                reserved = card["availabilityState"] == "closed"
             evidence = " ".join((card.get("text") or card.get("title") or "").split())
-            matches.append(RoomMatch(room, True, reserved, evidence[:300]))
+            matched_ids.append(item_key(card))
+            matches.append(RoomMatch(room, True, reserved, evidence[:300], reserved and confirmed_sale(card)))
             continue
 
         candidate, reserved = (None, False) if snapshot.get("strictRoomCards") else choose_best_candidate(room_key, candidates, status_words, room_keys)
@@ -1551,6 +1698,8 @@ def analyze_entry_snapshot(entry: DbEntry, snapshot: dict, status_words: list[st
     elif matched_count == 0:
         status_occurrences = snapshot.get("statusOccurrences") or 0
         status = f"객실명 매칭 실패, DB후보 {len(detected_rooms)}개, 상태문구 {status_occurrences}회 발견"
+    elif len(matched_ids) != len(set(matched_ids)):
+        status = "같은 화면 상품에 여러 객실명이 매칭됨 · 중복 집계 확인 필요"
     elif missing:
         status = f"일부 매칭 실패 {len(missing)}개, DB후보 {len(detected_rooms)}개"
     else:
@@ -1558,6 +1707,14 @@ def analyze_entry_snapshot(entry: DbEntry, snapshot: dict, status_words: list[st
     unknown_stays = sum(m.evidence == "숙박기간별 예약상태 미확인" for m in matches)
     if unknown_stays:
         status += f" · 숙박기간별 예약상태 미확인 {unknown_stays}개"
+    raw_observation = None
+    if observation == "verified" and status == "정상" and db_count and len(reserved) == db_count:
+        confirmed_count = sum(match.confirmed_sale for match in reserved)
+        if confirmed_count != db_count:
+            raw_observation = {"closed": len(reserved), "total": db_count, "confirmed_sold": confirmed_count}
+            status = "예약마감 관측 · 실제 매진 미확인"
+    if observation == "verified" and status != "정상":
+        observation = "unknown"
 
     return EntryResult(
         entry=entry,
@@ -1571,6 +1728,8 @@ def analyze_entry_snapshot(entry: DbEntry, snapshot: dict, status_words: list[st
         reserved_rooms=[match.room_name for match in reserved],
         missing_rooms=missing,
         detected_rooms=detected_rooms,
+        occupancy_evidence=observation,
+        raw_observation=raw_observation,
     )
 
 
@@ -1596,9 +1755,15 @@ def write_run_log(log_path: Path, results: list[EntryResult]) -> None:
                 "누락객실명",
                 "네이버감지객실명",
                 "DB업데이트",
+                OCCUPANCY_EVIDENCE_HEADER,
+                "마감관측객실수",
+                "마감관측총객실수",
+                "확인매진객실수",
             ]
         )
         for result in results:
+            has_counts = result.occupancy_evidence not in {"closed", "unknown"}
+            raw = result.raw_observation or {}
             writer.writerow(
                 [
                     result.entry.excel_row,
@@ -1606,10 +1771,10 @@ def write_run_log(log_path: Path, results: list[EntryResult]) -> None:
                     result.entry.major,
                     result.entry.sheet_title,
                     result.entry.price,
-                    result.reserved_count,
+                    result.reserved_count if has_counts else None,
                     result.matched_count,
                     result.db_room_count,
-                    result.saved_total,
+                    result.saved_total if has_counts else None,
                     result.missing_count,
                     result.status,
                     result.url,
@@ -1617,6 +1782,10 @@ def write_run_log(log_path: Path, results: list[EntryResult]) -> None:
                     " | ".join(result.missing_rooms[:40]),
                     " | ".join(result.detected_rooms[:80]),
                     "Y" if result.db_updated else "",
+                    result.occupancy_evidence or "",
+                    raw.get("closed"),
+                    raw.get("total"),
+                    raw.get("confirmed_sold"),
                 ]
             )
 
@@ -1626,6 +1795,8 @@ def db_rooms_changed(result: EntryResult) -> bool:
 
 
 def result_needs_db_repair(result: EntryResult) -> bool:
+    if result.occupancy_evidence == "closed":
+        return False
     return (
         result.missing_count > 0
         or result.matched_count == 0
@@ -1714,6 +1885,8 @@ def update_single_campground_db(
 
     with BrowserCollector(checkin, status_words, show_browser, wait_seconds, progress) as collector:
         url, snapshot = collector.get_snapshot(company_id)
+        if snapshot.get("occupancy_evidence") in {"closed", "unknown"}:
+            raise ValueError(snapshot["occupancy_issue"])
         rooms = extract_detected_rooms(snapshot, status_words)
 
     if not rooms:
@@ -1862,8 +2035,10 @@ def _run_collection_impl(
                         f"분류필요: 같은 업체번호가 {company_counts[entry.company_id]}개 행에 있음, "
                         f"DB관리에서 {entry_product_type(entry)} 객실만 나눠 주세요"
                     )
-                write_result_row(wb, result, checkin)
-                wb.save(result_path)
+                if result.status != "정상" and result.occupancy_evidence != "closed":
+                    result.occupancy_evidence = "unknown"
+                if write_result_row(wb, result, checkin):
+                    wb.save(result_path)
                 results.append(result)
                 if result_callback:
                     result_callback(result)
@@ -1885,7 +2060,9 @@ def _run_collection_impl(
                     reserved_rooms=[],
                     missing_rooms=entry.rooms,
                     detected_rooms=[],
+                    occupancy_evidence="unknown",
                 )
+                write_result_row(wb, result, checkin)
                 results.append(result)
                 if result_callback:
                     result_callback(result)

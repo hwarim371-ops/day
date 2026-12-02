@@ -118,6 +118,9 @@ function summaryJob_(id) {
 function publicJob_(job) {
   if (!job) return {state: 'idle', message: '대기 중', total: 0, completed: 0, logs: []};
   return {id: job.id, kind: job.kind, state: job.state, date: job.payload.date,
+    scheduled_date: job.scheduled_date || null, retry_count: job.retry_count || 0,
+    change_review_requested: job.payload.change_review === true, change_review: job.change_review || null,
+    unpublished_review: ['failed','interrupted'].includes(job.state) ? (job.unpublished_review || null) : null,
     started_at: job.started_at, finished_at: job.finished_at || null,
     message: job.message, total: job.total || 0, completed: job.completed || 0,
     normal: job.normal || 0, issues: job.issues || 0, logs: job.logs || [],
@@ -134,7 +137,7 @@ function recoverJob_(job) {
   const manifest = current_();
   // Recover a crash after publishing the snapshot but before recording completion.
   if (manifest.job_id === job.id) {
-    progress_(job, manifest.outcome);
+    progress_(job, manifest.outcome, true);
     Object.assign(job, {state: manifest.outcome.state, response: manifest.response, finished_at: manifest.created_at});
     saveJob_(job);
     return job;
@@ -180,7 +183,8 @@ function compactState_(state) {
 }
 function state_(knownManifest, knownJobs) {
   const snapshot = locked_(() => ({job: active_(), manifestId: setting_('CURRENT_MANIFEST_ID'),
-    ids: JSON.parse(props_().getProperty('RECENT_JOB_IDS') || '[]'), order: listOrder_()}));
+    ids: JSON.parse(props_().getProperty('RECENT_JOB_IDS') || '[]'), order: listOrder_(),
+    dailyId: props_().getProperty('LAST_DAILY_COLLECTION_JOB_ID')}));
   const {job, manifestId, ids} = snapshot;
   // Immutable snapshot files and old job summaries do not need the worker lock.
   const manifest = manifest_(manifestId);
@@ -195,6 +199,9 @@ function state_(knownManifest, knownJobs) {
   delete state.job.logs;
   delete state.job.response;
   state.job.remote_log = !!state.job.id;
+  state.daily_review_job = snapshot.dailyId && snapshot.dailyId !== state.job.id
+    ? summaryJob_(snapshot.dailyId) : state.job;
+  if (!state.daily_review_job.scheduled_date) state.daily_review_job = null;
   state.busy = !!job && !TERMINAL.includes(job.state);
   state.cloud = true;
   state.version = '2.9.2';
@@ -286,6 +293,7 @@ function dispatch_(kind, payload, requestId, origin) {
   props_().deleteProperty('STARTUP_RETRY_JOB_ID');
   saveJob_(job);
   props_().setProperty('ACTIVE_JOB_ID', job.id);
+  if (job.scheduled_date) props_().setProperty('LAST_DAILY_COLLECTION_JOB_ID', job.id);
   props_().setProperty('JOB_MONITOR_AFTER', String(Date.now() + 120000));
   const ids = JSON.parse(props_().getProperty('RECENT_JOB_IDS') || '[]');
   props_().setProperty('RECENT_JOB_IDS', JSON.stringify([job.id].concat(ids).slice(0, 30)));
@@ -347,7 +355,10 @@ function scheduledDailyCollection_() {
     // Stable job identity also prevents duplicates after a timeout or a partial write.
     const hash = sha_(Utilities.newBlob('daily-collection:' + date).getBytes()).slice(0, 32);
     const id = [hash.slice(0, 8), hash.slice(8, 12), hash.slice(12, 16), hash.slice(16, 20), hash.slice(20)].join('-');
-    if (findJob_(id)) {
+    const existing = findJob_(id);
+    if (existing) {
+      const retry = existing.retry_job_id && findJob_(existing.retry_job_id);
+      props_().setProperty('LAST_DAILY_COLLECTION_JOB_ID', retry ? retry.id : id);
       props_().setProperty('DAILY_COLLECTION_DATE', date);
       return;
     }
@@ -355,7 +366,7 @@ function scheduledDailyCollection_() {
     if (active && !TERMINAL.includes(active.state)) return;
     const state = json_(current_().files['state.json']);
     if (!state.entries.some(e => !e.archived)) return;
-    const result = dispatch_('collect', {kind: 'collect', date: date, all: true, revision: state.revision}, id, {scheduled_date: date});
+    const result = dispatch_('collect', {kind: 'collect', date: date, all: true, change_review: true, revision: state.revision}, id, {scheduled_date: date});
     props_().setProperty('DAILY_COLLECTION_DATE', date);
     return result;
   });
@@ -482,7 +493,20 @@ function doPost(event) {
   return ContentService.createTextOutput(JSON.stringify(result)).setMimeType(ContentService.MimeType.JSON);
 }
 
-function progress_(job, progress) {
+function progress_(job, progress, published) {
+  // A worker heartbeat can precede a failed Drive commit. Report handled changes only once published.
+  const report = progress.change_review;
+  const fields = ['pending', 'auto_handled', 'needs_action', 'collection_failed', 'new'];
+  if (report && fields.every(k => Number.isSafeInteger(report[k]) && report[k] >= 0 && report[k] <= 100000)
+      && report.auto_handled + report.needs_action + report.collection_failed === report.pending) {
+    if (published) {
+      job.change_review = {};
+      fields.forEach(k => job.change_review[k] = report[k]);
+      delete job.unpublished_review;
+    } else if (TERMINAL.includes(progress.state)) {
+      job.unpublished_review = {pending: report.pending, collection_failed: report.collection_failed};
+    }
+  }
   ['completed', 'total', 'normal', 'issues'].forEach(k => {
     if (Number.isInteger(progress[k]) && progress[k] >= 0 && progress[k] <= 100000) job[k] = progress[k];
   });
@@ -562,7 +586,7 @@ function worker_(payload, nonce, context) {
   // This pointer is the only publication step. Earlier snapshots remain unchanged.
   props_().setProperty('CURRENT_MANIFEST_ID', manifest.id);
   context.stage = 'publish_completion';
-  progress_(job, payload.progress);
+  progress_(job, payload.progress, true);
   Object.assign(job, {state: payload.progress.state, response: payload.response || {}, finished_at: iso_()});
   saveJob_(job);
   props_().deleteProperty('ACTIVE_JOB_ID');

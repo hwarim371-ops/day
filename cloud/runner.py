@@ -118,7 +118,7 @@ class Bridge:
                                  "RETRY_EXHAUSTED", action, last_code)
 
 
-def execute(bridge, manager, job):
+def execute(bridge, manager, job, published_state=None):
     kind, payload = job["kind"], job["payload"]
     response = {}
     if kind == "business-refresh":
@@ -153,7 +153,7 @@ def execute(bridge, manager, job):
         payload = {"date": payload["date"], "revision": response["revision"], "keys": response["keys"]}
     if kind not in {"collect", "scan", "discover", "verify"}:
         raise ValueError("Unsupported job kind")
-    manager.start(kind, payload)
+    manager.start(kind, payload, published_state=published_state)
     try:
         while manager.busy():
             with manager.lock:
@@ -172,6 +172,8 @@ def execute(bridge, manager, job):
             progress = copy.deepcopy(manager.job)
             progress.update(state="issues", message="DB 수정 반영 완료 · 재수집 실패: " + manager.job["message"])
             return response, progress
+        if manager.job.get("change_review"):
+            bridge.call("progress", progress=copy.deepcopy(manager.job))
         raise RuntimeError(manager.job["message"])
     return response, copy.deepcopy(manager.job)
 
@@ -195,12 +197,12 @@ def run(bridge):
     bridge.lease = claim["lease"]
     try:
         with tempfile.TemporaryDirectory(prefix="camping-job-") as temp:
-            unpack(base64.b64decode(claim["bundle"], validate=True), temp, claim["sha256"])
+            published_state = unpack(base64.b64decode(claim["bundle"], validate=True), temp, claim["sha256"])
             manager = Manager(temp)
             # Persist the no-retry boundary before any browser or DB operation.
             if bridge.call("progress", progress={"state": "running", "message": "작업 시작 확인 · 수집 준비 중"})["stopRequested"]:
                 raise RuntimeError("Job stopped before execution")
-            response, progress = execute(bridge, manager, claim["job"])
+            response, progress = execute(bridge, manager, claim["job"], published_state)
             bridge.call("progress", progress={**progress, "message": "Google Drive에 결과 저장 중"})
             bundle = pack(manager)
             result = bridge.call("commit", bundle=base64.b64encode(bundle).decode(), sha256=digest(bundle), response=response, progress=progress)

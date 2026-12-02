@@ -5,6 +5,8 @@ from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from openpyxl import Workbook
+
 from test_manager import fixture, FakeCollector
 from test_cloud import FakeBridge
 from booking_manager import Manager
@@ -63,7 +65,7 @@ class StayUnits(unittest.TestCase):
             self.assertTrue(all(c["availabilityState"] == "closed" for c in after["roomCards"]))
             with self.assertRaisesRegex(RuntimeError, "날짜"):
                 collector.recheck_snapshot(company)
-            self.assertEqual(read.call_count, 6)
+            self.assertEqual(read.call_count, 5)  # Do not query another duration after a rolled base date.
             self.assertFalse(collector._reviewing)
 
     def test_alternative_availability_is_one_physical_unit(self):
@@ -232,6 +234,132 @@ class StayUnits(unittest.TestCase):
         entry = core.DbEntry(2, "1038800159", "camp", "camp", "80000", [p["title"] for p in items])
         result = core.analyze_entry_snapshot(entry, base, WORDS, "matched", base["url"])
         self.assertEqual((result.saved_total, result.reserved_count, result.status), (8, 4, "정상"))
+
+    def collect_view(self, items, **overrides):
+        collector = core.BrowserCollector(DAY, WORDS, False, 25, lambda _: None)
+        snapshot = view(items, **overrides)
+        entry = core.DbEntry(2, "1038800159", "camp", "camp", "80000", [card["title"] for card in items])
+        with patch.object(collector, "_read_snapshot", return_value=snapshot):
+            url, snapshot = collector.get_snapshot(entry.company_id)
+        return core.analyze_entry_snapshot(entry, snapshot, WORDS, "matched", url)
+
+    def test_rolled_incomplete_and_cutoff_single_night_views_do_not_count(self):
+        strong = {**product(), "statusLabels": ["매진"]}
+        for overrides, reason in [
+            ({"day": DAY + timedelta(days=1)}, "조회 날짜 미확인"),
+            ({"listingStable": False}, "예약 목록 미확인"),
+            ({"availabilityNotice": "cutoff"}, "예약 접수기간 미확인"),
+        ]:
+            with self.subTest(reason=reason):
+                result = self.collect_view([strong], **overrides)
+                self.assertEqual((result.occupancy_evidence, result.reserved_count, result.saved_total), ("unknown", 0, 0))
+                self.assertEqual(result.status, reason)
+                self.assertIsNone(result.raw_observation)
+
+    def test_generic_full_closure_is_a_raw_observation_but_confirmed_tuesday_sale_is_100(self):
+        items = [product(unit=1), product(unit=2)]
+        weak = self.collect_view(items)
+        self.assertEqual(weak.occupancy_evidence, "unknown")
+        self.assertEqual(weak.raw_observation, {"closed": 2, "total": 2, "confirmed_sold": 0})
+        self.assertEqual(weak.status, "예약마감 관측 · 실제 매진 미확인")
+        # One verified sale cannot establish that both units were actually sold.
+        items[0]["statusLabels"] = ["매진"]
+        self.assertEqual(self.collect_view(items).raw_observation["confirmed_sold"], 1)
+        items[1]["statusLabels"] = ["예약 완료"]
+        genuine = self.collect_view(items)
+        self.assertEqual((genuine.occupancy_evidence, genuine.status, genuine.reserved_count, genuine.saved_total),
+                         ("verified", "정상", 2, 2))
+        self.assertEqual(core.calc_rate(genuine.reserved_count, genuine.saved_total), 1)
+
+    def test_combined_weak_tariffs_do_not_invent_a_confirmed_sale_label(self):
+        one, two = product(), product(nights=2)
+        collector = core.BrowserCollector(DAY, WORDS, False, 25, lambda _: None)
+        entry = core.DbEntry(2, "1038800159", "camp", "camp", "80000", [one["title"]])
+        with patch.object(collector, "_read_snapshot", side_effect=[view([one, two]), view([one, two], 2)]):
+            url, snapshot = collector.get_snapshot(entry.company_id)
+        card = snapshot["roomCards"][0]
+        self.assertEqual(card["statusLabels"], ["예약마감"])
+        self.assertFalse(card["saleConfirmed"])
+        result = core.analyze_entry_snapshot(entry, snapshot, WORDS, "matched", url)
+        self.assertEqual(result.raw_observation, {"closed": 1, "total": 1, "confirmed_sold": 0})
+
+    def test_unconfirmed_read_does_not_replace_verified_observation(self):
+        wb = Workbook()
+        items = [{**product(), "statusLabels": ["매진"]}, {**product(unit=2), "statusLabels": ["예약완료"]}]
+        good = self.collect_view(items)
+        self.assertTrue(core.write_result_row(wb, good, DAY))
+        partial = self.collect_view(items)
+        partial.saved_total = partial.matched_count = partial.reserved_count = partial.missing_count = 1
+        partial.status = "일부 매칭 실패 1개"
+        self.assertFalse(core.write_result_row(wb, partial, DAY))
+        self.assertFalse(core.write_result_row(wb, self.collect_view([product()]), DAY))
+        closed = self.collect_view(items, availabilityNotice="closed")
+        self.assertFalse(core.write_result_row(wb, closed, DAY))
+        self.assertTrue(core.write_result_row(wb, closed, DAY + timedelta(days=1)))
+        history = core.read_result_history_from_ws(wb["camp"])
+        self.assertEqual([(row["occupancy_evidence"], row["reserved"], row["total"], row["rate"], row["revenue"])
+                          for row in history], [("verified", 2, 2, 1.0, 160000), ("closed", None, None, None, None)])
+
+    def test_unknown_day_keeps_reason_and_raw_observation_through_store_and_valid_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            fixture(folder)
+            manager = Manager(folder)
+            entry = manager.store.entries()[0][0]
+            workbook = Workbook()
+            sheet = core.get_or_create_result_sheet(workbook, entry.sheet_title)
+            sheet["G1"] = "운영자 메모"
+            sheet["G2"] = "현장 확인"
+            sheet["A2"] = DAY
+            weak = self.collect_view([product()])
+            weak.entry = entry
+            self.assertTrue(core.write_result_row(workbook, weak, DAY))
+            self.assertIsNone(sheet["F2"].value)
+            self.assertEqual((sheet["G1"].value, sheet["G2"].value), ("운영자 메모", "현장 확인"))
+            self.assertEqual(sheet.cell(2, core.occupancy_columns(sheet)[core.RAW_OCCUPANCY_HEADER]).value, "1/1 · 매진 확인 0")
+            workbook.save(manager.store.result)
+            history = next(rows for rows in manager.store.histories().values() if rows)
+            self.assertEqual(len(history), 1)
+            row = history[0]
+            self.assertEqual(row["date"], DAY.isoformat())
+            self.assertEqual(row["occupancy_evidence"], "unknown")
+            self.assertEqual(row["observation_reason"], "예약마감 관측 · 실제 매진 미확인")
+            self.assertEqual(row["raw_observation"], {"closed": 1, "total": 1, "confirmed_sold": 0})
+            self.assertTrue(all(row[key] is None for key in ("reserved", "total", "rate", "revenue")))
+            self.assertIsNone(row["business_adjustment"]["rate"])
+            verified = self.collect_view([{**product(), "statusLabels": ["매진"]}])
+            verified.entry = entry
+            self.assertTrue(core.write_result_row(workbook, verified, DAY))
+            self.assertEqual(sheet["F2"].value, core.parse_price_amount(entry.price))
+            self.assertEqual(sheet["G2"].value, "현장 확인")
+            self.assertNotIn("raw_observation", core.read_result_history_from_ws(sheet)[0])
+            self.assertNotIn("observation_reason", core.read_result_history_from_ws(sheet)[0])
+            self.assertFalse(core.write_result_row(workbook, weak, DAY))
+            self.assertEqual(sheet["F2"].value, core.parse_price_amount(entry.price))
+
+    def test_unknown_cannot_replace_closed_or_legacy_valid_day_and_leaves_unattempted_days_empty(self):
+        wb = Workbook()
+        weak = self.collect_view([product()])
+        sheet = core.get_or_create_result_sheet(wb, weak.entry.sheet_title)
+        sheet.append([DAY, 1, 2, 0.5, 80000, 99999])
+        self.assertFalse(core.write_result_row(wb, weak, DAY))
+        self.assertEqual(sheet["F2"].value, 99999)
+        self.assertFalse(core.occupancy_columns(sheet))
+        closed = self.collect_view([product()], availabilityNotice="closed")
+        next_day = DAY + timedelta(days=1)
+        self.assertTrue(core.write_result_row(wb, closed, next_day))
+        self.assertFalse(core.write_result_row(wb, weak, next_day))
+        self.assertEqual([point.get("occupancy_evidence") for point in core.read_result_history_from_ws(sheet)], [None, "closed"])
+        self.assertEqual(sheet.max_row, 3)
+
+    def test_access_block_visible_after_initial_page_load_is_rejected(self):
+        collector = core.BrowserCollector(DAY, WORDS, False, 25, lambda _: None)
+        collector._page = Mock()
+        collector._page.inner_text.return_value = "예약 화면 불러오는 중"
+        collector._page.evaluate.return_value = {"bodyText": "비정상적인 접근으로 서비스 이용이 제한됩니다."}
+        with patch.object(collector, "_scroll_to_bottom", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "네이버 접근 제한"):
+                collector._read_snapshot("https://example.invalid")
 
     def test_collector_queries_each_duration_once_and_refreshes_all(self):
         base = view([product(), product(nights=2)])

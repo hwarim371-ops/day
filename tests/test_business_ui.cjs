@@ -5,9 +5,10 @@ const source = fs.readFileSync('app/web/app.js', 'utf8');
 function section(start, end) {return source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));}
 const ctx = vm.createContext({URL, $: () => ({value:'2026-09-27'})});
 vm.runInContext(section('function normal(', 'function badge('), ctx);
-vm.runInContext(section('function businessValue(', 'function renderSummary('), ctx);
+vm.runInContext(section('function money(', 'function showView('), ctx);
+vm.runInContext(section('function occupancyEvidence(', 'function renderSummary('), ctx);
 vm.runInContext(section('function parsePlaceId(', 'function openAddCamp('), ctx);
-vm.runInContext(section('function cleanHistory(', 'async function openTrend('), ctx);
+vm.runInContext(section('const historyDay =', 'async function openTrend('), ctx);
 const entry = {rooms:['A','B'], price_amount:50000, result:{status:'정상', date:'2026-09-27', total:2, reserved:1}};
 assert.equal(ctx.businessValue(entry).rate, .5);
 assert.equal(ctx.businessValue(entry).revenue, 50000);
@@ -34,11 +35,13 @@ const records=ctx.cleanHistory([
   {date:'2026-09-03', reserved:3, total:2, revenue:150000},
   {date:'2026-02-30', reserved:1, total:2, revenue:50000},
 ]);
-assert.equal(records.length,2);
+assert.equal(records.length,3);
 assert.equal(records[0].rate,1);
 assert.equal(records[0].revenue,100000);
 assert.equal(records[1].revenue,null);
-console.log('PASS same-date history deduplication, weighted inputs, invalid date/count exclusion, missing revenue not zero');
+assert.equal(records[2].occupancy_evidence,'unknown');
+assert.equal(records[2].rate,null);
+console.log('PASS same-date history deduplication, invalid dates excluded, invalid dated counts and missing revenue unavailable');
 const full = {...entry, result:{...entry.result,reserved:2}, business_adjustment:{policy_version:'weekday-off-v2',
   date:'2026-09-27', assumed_closed:true, day_type:'weekday', reason:'weekday_average_full',
   sufficient:true, weekday_rate:1, weekend_rate:.8}};

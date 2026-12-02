@@ -2,7 +2,7 @@
 import re
 from collections import defaultdict
 
-PARSER_VERSION = "room-items-4"
+PARSER_VERSION = "room-items-5"
 
 _PROMOTION = re.compile(r"쿠폰|프로모션|이벤트|할인|혜택|특가")
 _PROMO_PREFIX = re.compile(r"^\[([^\[\]]+)\]\s*")

@@ -137,6 +137,11 @@ test('daily trigger collects all entries once using the current Korean date', ()
   const job = h.context.findJob_(first.job_id);
   assert.equal(job.kind, 'collect'); assert.equal(job.payload.date, '2026-10-09');
   assert.equal(job.payload.all, true); assert.equal(job.payload.revision, h.state.revision);
+  assert.equal(job.payload.change_review, true);
+  const publicJob = h.context.uiRequest('/api/state').value.daily_review_job;
+  assert.equal(publicJob.id, first.job_id);
+  assert.equal(publicJob.change_review_requested, true); assert.equal(publicJob.change_review, null);
+  assert.equal(h.claim(first.job_id).value.job.payload.change_review, true);
   h.reads.length = 0; h.context.scheduledDailyCollection_();
   assert.equal(h.dispatchCount(), 1); assert.equal(h.reads.length, 0);
 });
@@ -286,6 +291,8 @@ test('pre-start GitHub failure retries once with a new id and fences the old run
   const second = h.props.get('ACTIVE_JOB_ID');
   assert.notEqual(second, first); assert.equal(h.dispatchCount(), 2);
   assert.equal(h.context.findJob_(second).retry_count, 1);
+  assert.equal(h.context.uiRequest('/api/state').value.daily_review_job.id, second);
+  assert.equal(h.context.findJob_(second).payload.change_review, true);
   assert.equal(h.context.findJob_(second).scheduled_date, '2026-11-16');
   assert.equal(h.claim(first).value.saved, false);
   assert.equal(h.context.findJob_(first).retry_job_id, second);
@@ -505,6 +512,50 @@ test('lost completion response is idempotent, not a recollection', () => {
   assert.equal(h.action(id, lease, 'commit', commitPayload(h)).value.saved, true);
   assert.equal(h.props.get('CURRENT_MANIFEST_ID'), pointer);
   assert.equal(h.claim(id).value.terminal, true);
+});
+test('daily review numbers appear only after publication and survive later manual jobs', () => {
+  const h = harness(); h.setClock('2026-11-16T22:00:00+09:00');
+  const {job_id: id} = h.context.scheduledDailyCollection_(), lease = h.claim(id).value.lease;
+  const base = commitPayload(h);
+  const report = {pending: 7, auto_handled: 4, needs_action: 2, collection_failed: 1, new: 3};
+  const progress = {...base.progress, change_review: {...report, raw_room_details: 'private fixture'}};
+  h.action(id, lease, 'progress', {progress});
+  assert.equal(h.context.uiRequest('/api/state').value.daily_review_job.change_review, null);
+  h.failCreate(true);
+  assert.equal(h.action(id, lease, 'commit', {...base, progress}).ok, false);
+  assert.equal(h.context.uiRequest('/api/state').value.daily_review_job.change_review, null);
+  h.failCreate(false);
+  const priorJob = h.context.findJob_(id);
+  assert.equal(h.action(id, lease, 'commit', {...base, progress}).value.saved, true);
+  h.context.saveJob_(priorJob); h.props.set('ACTIVE_JOB_ID', id);
+  assert.deepEqual({...h.context.uiRequest('/api/state').value.daily_review_job.change_review}, report);
+  h.start();
+  const changed = h.context.uiRequest('/api/state').value;
+  assert.notEqual(changed.job.id, id); assert.equal(changed.job.change_review_requested, false);
+  assert.equal(changed.daily_review_job.id, id);
+  assert.deepEqual({...changed.daily_review_job.change_review}, report);
+  const history = h.context.uiRequest('/api/jobs').value.jobs.find(row => row.id === id);
+  assert.deepEqual({...history.change_review}, report); assert.equal(history.logs, undefined);
+  assert.equal(history.scheduled_date, '2026-11-16');
+});
+test('unpublished worker failures expose observed failed rows without claiming successful DB changes', () => {
+  const h = harness(), {id} = h.start(), lease = h.claim(id).value.lease;
+  const progress = {state:'failed',change_review:{pending:5,auto_handled:3,needs_action:1,collection_failed:1,new:2}};
+  h.action(id, lease, 'progress', {progress});
+  assert.equal(h.context.uiRequest('/api/job', {id}).value.unpublished_review, null);
+  h.action(id, lease, 'fail', {message:'검증 저장 실패'});
+  const job = h.context.uiRequest('/api/job', {id}).value;
+  assert.equal(job.change_review, null);
+  assert.deepEqual({...job.unpublished_review}, {pending:5, collection_failed:1});
+});
+test('missing or inconsistent worker review counts preserve the snapshot without reporting invented totals', () => {
+  const h = harness();
+  for (const invalid of [undefined, {}, {pending: 1,auto_handled: 2,needs_action: 0,collection_failed: 0,new: 0}]) {
+    const {id} = h.start(), lease = h.claim(id).value.lease, input = commitPayload(h);
+    input.progress.change_review = invalid;
+    assert.equal(h.action(id, lease, 'commit', input).value.saved, true);
+    assert.equal(h.context.uiRequest('/api/job', {id}).value.change_review, null);
+  }
 });
 test('Drive outage before publication preserves canonical pointer', () => {
   const h = harness(), {id} = h.start(), lease = h.claim(id).value.lease, pointer = h.props.get('CURRENT_MANIFEST_ID');
