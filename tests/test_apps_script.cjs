@@ -14,7 +14,7 @@ function harness() {
   let counter = 0, clock = Date.now(), failCreate = false, failJobWrite = false, dispatchCode = 204, dispatches = 0;
   let lockBusy = false, lockHeld = false;
   let githubRun = null, monitorCode = 200, monitorReads = 0, dispatchDetails = {};
-  const reads = [], errors = [];
+  const reads = [], errors = [], dispatchInputs = [];
   class Blob {
     constructor(bytes, type = '', name = '') { this.bytes = Buffer.from(bytes); this.type = type; this.name = name; }
     getBytes() { return [...this.bytes]; }
@@ -82,7 +82,9 @@ function harness() {
     },
     UrlFetchApp: {fetch: (url, options) => {
       if (options.method === 'post') {
-        assert.equal(JSON.parse(options.payload).return_run_details, true);
+        const dispatch = JSON.parse(options.payload);
+        assert.equal(dispatch.return_run_details, true);
+        dispatchInputs.push(dispatch.inputs);
         dispatches++; return {getResponseCode: () => dispatchCode, getContentText: () => JSON.stringify(dispatchDetails)};
       }
       assert.equal(lockHeld, false); monitorReads++;
@@ -109,7 +111,7 @@ function harness() {
   return {context, props, files, state, bundle, env, post, postEnvelope, start, claim, action,
     setEmail: value => email = value, advance: ms => clock += ms, setClock: value => clock = Date.parse(value),
     failCreate: value => failCreate = value, failJobWrite: value => failJobWrite = value,
-    dispatchCode: value => dispatchCode = value, dispatchCount: () => dispatches,
+    dispatchCode: value => dispatchCode = value, dispatchCount: () => dispatches, dispatchInputs,
     lockBusy: value => lockBusy = value, reads, errors,
     githubRun: value => githubRun = value, monitorCode: value => monitorCode = value,
     monitorReads: () => monitorReads, dispatchDetails: value => dispatchDetails = value};
@@ -355,15 +357,33 @@ test('monitor respects stop and published snapshots even if GitHub failed afterw
   assert.equal(h.props.get('CURRENT_MANIFEST_ID'), pointer);
   assert.equal(h.props.has('ACTIVE_JOB_ID'), false);
 });
-test('confirmed review dispatches one authenticated combined job', () => {
+test('a previously opened review dialog also saves without starting a collection', () => {
   const h = harness(), id = requestId();
   const payload = {revision: h.state.revision, collect_after: true, date: '2026-09-27', decisions: []};
   assert.equal(h.context.uiRequest('/api/approve-review', payload, id).ok, true);
   const claim = h.claim(id);
   assert.equal(claim.ok, true);
   assert.equal(claim.value.job.kind, 'approve-review');
-  assert.equal(claim.value.job.payload.collect_after, true);
+  assert.equal(claim.value.job.payload.collect_after, false);
+  assert.equal(h.dispatchInputs[0].needs_browser, 'false');
   assert.equal(h.dispatchCount(), 1);
+});
+test('a batch dispatch requires a saved active review and an explicit selection', () => {
+  const h = harness();
+  const key = h.state.entries[0].key;
+  const payload = {revision: h.state.revision, kind: 'collect', keys: [key], review_batch: true, change_review: true};
+  const start = extra => h.context.uiRequest('/api/start', {...payload, ...extra}, requestId());
+  const stateFile = h.files.get(h.context.current_().files['state.json']);
+  const publish = flags => stateFile.setContent(JSON.stringify({...h.state, entries: [{...h.state.entries[0], ...flags}]}));
+  publish({pending_collection: true});
+  assert.equal(start().ok, false);
+  publish({review_recollection_pending: true, archived: true});
+  assert.equal(start().ok, false);
+  publish({review_recollection_pending: true});
+  assert.equal(start({all: true}).ok, false);
+  assert.equal(h.dispatchCount(), 0);
+  assert.equal(start().ok, true);
+  assert.equal(h.dispatchInputs[0].needs_browser, 'true');
 });
 test('business refresh is owner and revision protected, with one authenticated job', () => {
   const h = harness(), revision = h.context.uiRequest('/api/state').value.revision;

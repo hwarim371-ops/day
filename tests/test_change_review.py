@@ -9,7 +9,9 @@ from openpyxl import Workbook
 import booking_manager as manager
 import naver_room_booking_upgraded as core
 from booking_store import entry_key
+from room_classifier import item_key
 from cloud.runner import execute
+from cloud.snapshot import pack, unpack
 from test_cloud import FakeBridge
 from test_manager import FakeCollector
 from test_room_classifier import card
@@ -62,6 +64,120 @@ class QueueTests(unittest.TestCase):
             _, job = execute(FakeBridge(), self.manager, {"kind": "collect", "payload": {
                 "all": True, "revision": self.manager.store.entries()[1], "date": "2026-12-01"}}, previous_state)
         return job
+
+    def save_review_rows(self, *indexes, **payload):
+        edits = [{"key": self.keys[i], "rooms_only": True, "room_authority": "manual",
+                  "rooms": ["A-1", "A-2"]} for i in indexes]
+        return self.manager.apply({"revision": self.manager.state()["revision"], "review_edit": True,
+                                   "edits": edits, **payload})
+
+    def review_pending(self):
+        return [row["key"] for row in self.manager.state()["entries"] if row["review_recollection_pending"]]
+
+    def collect_keys(self, keys, *, batch=True):
+        with patch.object(core, "BrowserCollector", self.collector):
+            return execute(FakeBridge(), self.manager, {"kind": "collect", "payload": {
+                "keys": keys, "revision": self.manager.state()["revision"], "date": "2026-12-01",
+                "review_batch": batch}})
+
+    def test_legacy_approval_saves_identical_rooms_without_browser_and_survives_snapshot(self):
+        self.collect_keys([self.keys[0]], batch=False)
+        state = self.manager.state()
+        row = state["entries"][0]
+        cards = self.manager.data["catalogs"][row["company_id"]]["snapshot"]["roomCards"]
+        payload = {"revision": state["revision"], "key": row["key"], "items_checked_at": row["items_checked_at"],
+                   "rules_revision": row["rules_revision"], "collect_after": True, "date": "unused",
+                   "decisions": [{"itemKey": item_key(c), "mode": "include", "target_key": row["key"]} for c in cards]}
+        with patch.object(core, "BrowserCollector", side_effect=AssertionError("approval must only save")):
+            response, job = execute(FakeBridge(), self.manager, {"kind": "approve-review", "payload": payload})
+        self.assertEqual(job["state"], "completed")
+        self.assertEqual(response["review_recollection_pending"], [row["key"]])
+        self.assertEqual(self.manager.store.entries()[0][0].rooms, ["A-1", "A-2"])
+        with tempfile.TemporaryDirectory() as restored:
+            snapshot_state = unpack(pack(self.manager), restored)
+            reopened = manager.Manager(restored)
+            self.assertTrue(snapshot_state["entries"][0]["review_recollection_pending"])
+            self.assertTrue(reopened.state()["entries"][0]["review_recollection_pending"])
+            self.assertEqual(reopened.state()["entries"][0]["result"]["status"], "수정 저장 완료 · 재수집 대기")
+
+    def test_failed_and_untouched_rows_stay_pending_but_success_is_ready_to_publish(self):
+        self.save_review_rows(0, 1, 2)
+        # This unrelated generic edit must not become part of the review batch.
+        row = self.manager.state()["entries"][3]
+        self.manager.apply({"revision": self.manager.state()["revision"], "edits": [{**row, "rooms": ["B-1"]}]})
+        self.assertTrue(self.manager.state()["entries"][3]["pending_collection"])
+        self.views[self.entries[1].company_id] = RuntimeError("네이버 접근 제한")
+        _, progress = self.collect_keys(self.keys[:4])
+        self.assertEqual(progress["state"], "issues")
+        self.assertEqual(progress["review_recollection"], {"selected": 3, "completed": 1})
+        self.assertEqual(self.visited, [e.company_id for e in self.entries[:2]])
+        self.assertEqual(self.review_pending(), self.keys[1:3])
+        self.assertIn("접근 제한", self.manager.state()["entries"][1]["result"]["status"])
+        self.assertEqual(self.manager.store.history(self.keys[2]), [])
+        with tempfile.TemporaryDirectory() as restored:
+            unpack(pack(self.manager), restored)
+            rows = manager.Manager(restored).state()["entries"]
+            self.assertEqual([row["key"] for row in rows if row["review_recollection_pending"]], self.keys[1:3])
+
+    def test_stopped_batch_keeps_unvisited_rows_and_daily_collection_retries_them(self):
+        self.save_review_rows(0, 1)
+        get_snapshot = self.collector.get_snapshot
+
+        def stop_after_first_read(collector, company):
+            result = get_snapshot(collector, company)
+            self.manager.stop.set()
+            return result
+
+        with patch.object(self.collector, "get_snapshot", stop_after_first_read):
+            _, progress = self.collect_keys(self.keys[:2])
+        self.assertEqual(progress["state"], "stopped")
+        self.assertEqual(self.review_pending(), self.keys[1:2])
+        self.run_daily()
+        self.assertEqual(self.review_pending(), [])
+        self.visited.clear()
+        with self.assertRaisesRegex(ValueError, "재수집 대기 중인 저장 항목이 없습니다"):
+            self.collect_keys(self.keys[:2])
+        self.assertEqual(self.visited, [])
+
+    def test_same_date_and_same_list_confirmation_requires_new_success_after_restart(self):
+        key = self.keys[0]
+        self.save_review_rows(0)
+        self.collect_keys([key])
+        self.assertEqual(self.review_pending(), [])
+        old_workspace = self.manager.state_path.read_bytes()
+        # A DB transaction may finish just before the workspace status write is interrupted.
+        self.save_review_rows(0)
+        self.manager.state_path.write_bytes(old_workspace)
+        self.manager = manager.Manager(self.temp.name)
+        self.assertEqual(self.review_pending(), [key])
+        self.views[self.entries[0].company_id] = TimeoutError("시간 초과")
+        self.collect_keys([key])
+        self.assertEqual(self.review_pending(), [key])
+        self.assertIn("시간 초과", self.manager.state()["entries"][0]["result"]["status"])
+        self.views[self.entries[0].company_id] = self.catalog("A-1", "A-2")
+        self.collect_keys([key])
+        self.assertEqual(self.review_pending(), [])
+        self.assertEqual(len(self.manager.store.history(key)), 1)
+
+    def test_legacy_room_editor_save_queues_key_but_generic_save_is_still_separate(self):
+        key, generic_key = self.keys[:2]
+        state = self.manager.state()
+        self.manager.store.meta["changed"] = [generic_key]
+        edit = {"key": key, "rooms_only": True, "room_authority": "manual", "from_proposal": False, "rooms": ["A-1", "A-2"]}
+        saved = self.manager.apply({"revision": state["revision"], "force_manual": True, "edits": [edit]})
+        self.assertEqual(saved["review_recollection_pending"], [key])
+        self.assertEqual(self.review_pending(), [key])
+        self.assertTrue(self.manager.state()["entries"][1]["pending_collection"])
+
+    def test_explicit_review_editor_ignores_combined_collection_flag(self):
+        key = self.keys[0]
+        edit = {"key": key, "rooms_only": True, "room_authority": "manual", "rooms": "다른 객실"}
+        with patch.object(core, "BrowserCollector", side_effect=AssertionError("review edit must only save")):
+            result, progress = execute(FakeBridge(), self.manager, {"kind": "apply", "payload": {
+                "review_edit": True, "revision": self.rev, "edits": [edit], "date": "unused", "collect_after": True}})
+        self.assertEqual(progress["state"], "completed")
+        self.assertEqual(result["review_recollection_pending"], [key])
+        self.assertEqual(self.manager.store.entries()[0][0].rooms, ["다른 객실"])
 
     def test_same_legacy_scheduled_payload_checks_seven_and_rerun(self):
         # Start with a healthy first row: the seven dashboard entries should be visited first.

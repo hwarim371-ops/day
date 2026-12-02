@@ -1935,8 +1935,8 @@ dialog::backdrop {
                 <i data-lucide="scan-line"></i>표시 대상 재수집</button
               ><button id="applyChanges" class="primary">
                 <i data-lucide="save"></i><span id="applyLabel">확인한 변경 저장</span></button
-              ><button id="applyAndCollect">
-                <i data-lucide="play"></i>변경 저장 후 재수집
+              ><button id="applyAndCollect" disabled>
+                <i data-lucide="play"></i><span id="batchCollectLabel">일괄 재수집 (0)</span>
               </button>
             </div>
           </div>
@@ -2099,7 +2099,7 @@ lucide.createIcons({icons});\``);if(typeof c>"u")throw new Error("`createIcons()
         if (cachedState) Object.assign(cachedState, result);
         return result;
       }
-      if (path === '/api/start' || (['/api/apply', '/api/approve-review'].includes(path) && payload.collect_after && !payload.wait_for_completion)) return result;
+      if (path === '/api/start' || (path === '/api/apply' && !payload.review_edit && payload.collect_after && !payload.wait_for_completion)) return result;
       const banner = document.getElementById('cloudPending');
       banner.hidden = false;
       banner.textContent = '변경사항 저장 대기 중';
@@ -2163,7 +2163,7 @@ const titles = {
 };
 const kinds = {
   "business-refresh": "영업 보정 재계산",
-  "approve-review": "변경 확인 · DB 반영 및 재수집",
+  "approve-review": "객실 확인 · DB 저장",
   collect: "예약현황 수집",
   scan: "객실명 점검",
   discover: "지역 업체 검색",
@@ -2470,12 +2470,17 @@ async function refresh(force = false) {
       const found = data.discoveries.find(d => d.company_id === pending.values.company_id);
       if ($("#dialog").open && $("#addLink")) openAddCamp({...pending.values, found, error: !found ? data.job.message : ""});
     }
-    if (pendingReview && data.job.id === pendingReview.id && !data.busy) {
-      if (["completed", "issues"].includes(data.job.state)) {
-        pendingReview.keys.forEach(key => { reviewDrafts.delete(key); reviewSelected.delete(key); });
-        proposalSignature = "";
+    let finishedReview = null;
+    if (pendingReview && (!data.busy || data.job.id !== pendingReview.id)) {
+      const job = data.job.id === pendingReview.id ? data.job : await api("/api/job", {id: pendingReview.id});
+      if (["completed", "issues"].includes(job.state)) {
+        finishedReview = pendingReview;
+        clearSavedReview(finishedReview);
+        pendingReview = null;
+      } else if (["failed", "interrupted", "stopped"].includes(job.state)) {
+        toast("객실 확인 내용을 저장하지 못했습니다. 입력 내용을 확인하고 다시 저장해 주세요.", true);
+        pendingReview = null;
       }
-      pendingReview = null;
     }
     if (!$("#checkin").value) $("#checkin").value = data.today;
     selected = new Set(
@@ -2494,12 +2499,15 @@ async function refresh(force = false) {
       }
     }
     render();
+    if (finishedReview) notifyReviewSaved(finishedReview.keys);
     if (previousEntry !== null && !drawerDirty && previousEntry !== JSON.stringify(current())) renderInspector();
+    return true;
   } catch (e) {
     $("#connection").textContent = "연결 끊김";
     if (!data)
       $("#catalogRows").innerHTML =
         `<tr><td colspan="5">${empty(e.message, "wifi-off")}</td></tr>`;
+    return false;
   } finally {
     if (requesting === request) requesting = null;
   }
@@ -3257,6 +3265,7 @@ function confirmListRemoval(keys, archived = true) {
   );
 }
 function editModal(entries, copy = false) {
+  const reviewOnly = view === "changes";
   if (data.busy) throw new Error("진행 중인 작업이 끝나면 수정할 수 있습니다.");
   const editRevision = data.revision;
   const edits = entries.map((e) => ({
@@ -3270,6 +3279,11 @@ function editModal(entries, copy = false) {
       const values = Object.fromEntries(["major", "sheet_title", "price", "rooms"].map(field => [field, row.querySelector(`[data-field="${field}"]`).value]));
       return {...e, ...values, company_id: copy ? row.querySelector('[data-field="company_id"]').value : e.company_id, room_authority: "manual"};
     });
+    if (reviewOnly) {
+      await saveReviewed("/api/apply", {revision: editRevision, edits: changed, force_manual: true, review_edit: true},
+        entries.map(e => e.key), true);
+      return;
+    }
     const saved = await api("/api/apply", {revision: editRevision, edits: changed, force_manual: true,
       ...(collect && data.cloud ? {collect_after: true, wait_for_completion: true, date: $("#checkin").value} : {})});
     $("#dialog").close();
@@ -3284,10 +3298,11 @@ function editModal(entries, copy = false) {
     edits
       .map(
         (e, i) =>
-          `<div class="bulk-row" data-edit="${i}"><div class="row-sub">업체번호 ${copy ? `<input data-field="company_id" value="${esc(e.company_id)}" aria-label="복사할 업체번호">` : esc(e.company_id)}</div><div class="form-grid"><label>대분류<input data-field="major" value="${esc(e.major)}"></label><label>중분류 / 시트명<input data-field="sheet_title" maxlength="31" value="${esc(e.sheet_title)}"></label><label>금액<input data-field="price" value="${esc(e.price)}"></label></div><textarea data-field="rooms" aria-label="${esc(e.sheet_title)} 객실명">${esc(e.rooms.join("\n"))}</textarea></div>`,
+          `<div class="bulk-row" data-edit="${i}"><div class="row-sub">업체번호 ${copy ? `<input data-field="company_id" value="${esc(e.company_id)}" aria-label="복사할 업체번호">` : esc(e.company_id)}</div><div class="form-grid"><label>대분류<input data-field="major" value="${esc(e.major)}"></label><label>중분류 / 시트명<input data-field="sheet_title" maxlength="31" value="${esc(e.sheet_title)}"></label><label>금액<input data-field="price" value="${esc(e.price)}"></label></div><textarea data-field="rooms" aria-label="${esc(e.sheet_title)} 객실명">${esc((reviewOnly && reviewDrafts.has(e.key)) ? reviewDrafts.get(e.key).rooms : e.rooms.join("\n"))}</textarea></div>`,
       )
       .join(""),
-    [["취소", () => $("#dialog").close()], ["저장", () => save(false)], ["저장 후 이 항목 수집", () => save(true), true]],
+    [["취소", () => $("#dialog").close()], ["저장", () => save(false), reviewOnly],
+      ...(reviewOnly ? [] : [["저장 후 이 항목 수집", () => save(true), true]])],
   );
 }
 function parsePlaceId(value) {
@@ -3538,26 +3553,13 @@ function openReviewApproval(entry, decisions, revision, rulesRevision) {
   const targetRooms = e => included.filter(item => item.target_key === e.key).map(item => item.title);
   openDialog("변경 확인 · DB 반영", `<div class="approval-summary"><strong>${esc(entry.major || entry.sheet_title)}</strong><span>객실 ${included.length}개 · 제외 ${decisions.length - included.length}개</span></div>${pendingDrafts.length ? `<p class="warning-note">미저장 직접 입력 ${pendingDrafts.length}개 분류: ${esc(pendingDrafts.map(e => e.sheet_title).join(", "))}. 저장 시 아래 확인 목록으로 대체됩니다.</p>` : ""}${members.length > 1 ? `<div class="approval-assignments">${included.map((item, i) => `<div class="approval-assignment"><strong>${esc(item.title)}</strong><div class="item-rule-options" role="radiogroup" aria-label="${esc(item.title)} 저장 분류">${members.map(e => `<label><input type="radio" name="assign-${i}" data-assign="${i}" value="${e.key}" ${item.target_key === e.key ? "checked" : ""}><span>${esc(e.sheet_title)}</span></label>`).join("")}</div></div>`).join("")}</div>` : ""}<div id="approvalPreview"></div><div id="approvalWarning" class="warning-note" role="status"></div><label class="manual-authority"><input type="checkbox" id="approveConfirmed">위 변경 내용과 저장할 객실 목록을 확인했습니다</label>`, [
     ["취소", () => $("#dialog").close()],
-    ["확인한 변경 저장 후 재수집", async () => {
+    ["확인한 변경 저장", async () => {
       if (!$("#approveConfirmed").checked) throw new Error("저장할 변경 목록을 확인해 주세요.");
-      const saved = await api("/api/approve-review", {
+      await saveReviewed("/api/approve-review", {
         key: entry.key, revision, rules_revision: rulesRevision, items_checked_at: entry.items_checked_at,
         decisions: decisions.map(({itemKey, mode, target_key}) => ({itemKey, mode, target_key})),
         archive_empty_keys: members.filter(e => !targetRooms(e).length && archives.has(e.key)).map(e => e.key),
-        collect_after: !!data.cloud, date: $("#checkin").value,
-      });
-      $("#dialog").close();
-      if (saved.queued) {
-        pendingReview = {id: saved.job_id, keys: members.map(e => e.key)};
-        await refresh(true);
-        showView("changes");
-        toast("확인한 변경의 DB 저장 및 해당 업체 재수집을 요청했습니다.");
-      } else {
-        members.forEach(e => { reviewDrafts.delete(e.key); reviewSelected.delete(e.key); });
-        proposalSignature = "";
-        await refresh(true);
-        await start("collect", saved.keys);
-      }
+      }, members.map(e => e.key), true);
     }, true],
   ]);
   const renderPreview = () => {
@@ -3609,11 +3611,13 @@ function renderChanges() {
         const p = e.proposal || {}, draft = reviewDrafts.get(e.key);
         const rooms = reviewRooms(e), items = reviewItems(e);
         const source = reviewKind(e) === "source", pickRooms = !source && !!items.length;
+        const sourceRoomPicker = source && e.item_groups?.room?.length
+          ? `<button data-review-items="${e.key}" ${data.busy ? "disabled" : ""}>${icon("list-checks")}수집된 객실 선택</button>` : "";
         const reason = p.review_reason || p.error || (source && e.result?.status !== "정상" ? e.result?.status : "") || (!items.length ? "수집 정보 없음 · DB 유지" : e.room_authority === "manual" ? (e.changed && (!e.result || e.result.superseded) ? "수동 확정 · 재수집 대기" : "수동 목록 적용 중")
           : draft && draft.revision !== data.revision ? ($("#reviewManual").checked ? "내 수정 내용 우선 반영" : "DB 변경됨 · 편집 내용 재확인 필요")
           : (p.review?.length ? `상품 판별 ${p.review.length}개 필요` : p.split ? "분류별 객실 목록 확인"
           : proposalReady(e) ? "반영 가능" : e.changed ? "수정 후 재수집 필요" : "원본 확인 / 재점검 필요"));
-        return `<article class="review-row" data-proposal="${e.key}"><div class="review-heading"><input type="checkbox" data-apply="${e.key}" aria-label="${esc(e.sheet_title)} 점검 대상 선택" ${reviewSelected.has(e.key) ? "checked" : ""}><div><strong>${esc(e.major)} / ${esc(e.sheet_title)}</strong><small>${source ? "수집원 확인" : "객실 변경"} · DB ${e.rooms.length}개 · 수집 상품 ${items.length}개</small></div><span class="badge ${items.length && proposalReady(e) ? "ok" : "warn"}">${esc(reason)}</span></div><div class="review-row-actions"><button class="primary" ${pickRooms ? "data-review-items" : "data-review-recollect"}="${e.key}" ${data.busy || (!pickRooms && reviewDrafts.size) ? "disabled" : ""}>${icon(pickRooms ? "list-checks" : "refresh-cw")}${pickRooms ? "수집된 객실 선택" : "이 분류 재수집"}</button><a class="text-link" href="https:\x2f\x2fm.place.naver.com/accommodation/${encodeURIComponent(e.company_id)}/room" target="_blank" rel="noopener">원본 ${icon("external-link")}</a></div><details data-review-detail="${e.key}" ${opened.has(e.key) || draft ? "open" : ""}><summary>기존 DB와 수집 결과</summary><div class="review-detail">${reviewComparison(e)}<details class="review-manual" ${draft ? "open" : ""}><summary>객실명 직접 입력${draft ? " · 저장 전 수정" : ""}</summary><label>직접 입력한 객실명<textarea data-proposed="${e.key}" aria-label="${esc(e.sheet_title)} 반영할 객실명">${esc(rooms)}</textarea></label><div class="review-edit-actions"><span data-draft-note="${e.key}">${draft ? "저장 전 수정" : ""}</span><button class="icon-button" data-reset-review="${e.key}" title="수정 취소">${icon("undo-2")}</button></div></details></div></details></article>`;
+        return `<article class="review-row" data-proposal="${e.key}"><div class="review-heading"><input type="checkbox" data-apply="${e.key}" aria-label="${esc(e.sheet_title)} 점검 대상 선택" ${reviewSelected.has(e.key) ? "checked" : ""}><div><strong>${esc(e.major)} / ${esc(e.sheet_title)}</strong><small>${source ? "수집원 확인" : "객실 변경"} · DB ${e.rooms.length}개 · 수집 상품 ${items.length}개</small></div><span class="badge ${items.length && proposalReady(e) ? "ok" : "warn"}">${esc(reason)}</span></div><div class="review-row-actions"><button class="primary" ${pickRooms ? "data-review-items" : "data-review-recollect"}="${e.key}" ${data.busy || (!pickRooms && reviewDrafts.size) ? "disabled" : ""}>${icon(pickRooms ? "list-checks" : "refresh-cw")}${pickRooms ? "수집된 객실 선택" : "이 분류 재수집"}</button>${sourceRoomPicker}<a class="text-link" href="https:\x2f\x2fm.place.naver.com/accommodation/${encodeURIComponent(e.company_id)}/room" target="_blank" rel="noopener">원본 ${icon("external-link")}</a></div><details data-review-detail="${e.key}" ${opened.has(e.key) || draft ? "open" : ""}><summary>기존 DB와 수집 결과</summary><div class="review-detail">${reviewComparison(e)}<details class="review-manual" ${draft ? "open" : ""}><summary>객실명 직접 입력${draft ? " · 저장 전 수정" : ""}</summary><label>직접 입력한 객실명<textarea data-proposed="${e.key}" aria-label="${esc(e.sheet_title)} 반영할 객실명">${esc(rooms)}</textarea></label><div class="review-edit-actions"><span data-draft-note="${e.key}">${draft ? "저장 전 수정" : ""}</span><button class="icon-button" data-reset-review="${e.key}" title="수정 취소">${icon("undo-2")}</button></div></details></div></details></article>`;
       })
       .join("") || empty("확인할 항목이 없습니다", "list-checks");
   $$("#changeList .review-row").forEach(row => {
@@ -3652,10 +3656,24 @@ function visibleReviews() {
   return reviewEntries().filter(e => (reviewFilter === "all" || (reviewKind(e) ?? "inventory") === reviewFilter)
     && [e.major, e.sheet_title, e.company_id, ...e.rooms, ...reviewItems(e).map(item => item.title)].join(" ").toLocaleLowerCase().includes(query));
 }
-async function recollectReviews(keys) {
-  if (data.busy || !keys.length) return;
-  if (reviewDrafts.size) throw new Error("직접 입력한 객실명은 먼저 저장하거나 수정 취소해 주세요.");
-  await start("collect", keys, false, {change_review: true});
+let reviewCollectionStarting = false, reviewSaving = false;
+function pendingReviewKeys() {
+  return data.entries.filter(e => !e.archived && e.review_recollection_pending === true).map(e => e.key);
+}
+async function recollectReviews(keys, savedBatch = false) {
+  if (data.busy || reviewSaving || reviewCollectionStarting || !keys.length) return;
+  if (!savedBatch && reviewDrafts.size) throw new Error("직접 입력한 객실명은 먼저 저장하거나 수정 취소해 주세요.");
+  reviewCollectionStarting = true;
+  try {
+    updateReviewControls();
+    await start("collect", keys, false, {change_review: true, ...(savedBatch ? {review_batch: true} : {})});
+  } catch (error) {
+    if (savedBatch) await refresh(true);
+    throw error;
+  } finally {
+    reviewCollectionStarting = false;
+    updateReviewControls();
+  }
 }
 function reviewCanSave(e) {
   const draft = reviewDrafts.get(e.key);
@@ -3674,14 +3692,18 @@ function updateReviewControls() {
   $("#reviewSelectAll").indeterminate = count > 0 && count < visible.length;
   $("#reviewSelectedCount").textContent = `${selectedEntries.length}개 선택 · 저장 전 수정 ${reviewDrafts.size}개`;
   $("#applyLabel").textContent = $("#reviewManual").checked ? "선택 강제 반영" : "확인한 변경 저장";
-  $("#applyChanges").disabled = $("#applyAndCollect").disabled = data.busy || !selectedEntries.length || !selectedEntries.every(reviewCanSave);
-  $("#reviewCollect").disabled = data.busy || !selectedEntries.length || !!reviewDrafts.size;
+  const locked = data.busy || reviewSaving || reviewCollectionStarting;
+  const waiting = pendingReviewKeys().length;
+  $("#batchCollectLabel").textContent = `일괄 재수집 (${waiting})`;
+  $("#applyAndCollect").disabled = locked || !waiting;
+  $("#applyChanges").disabled = locked || !selectedEntries.length || !selectedEntries.every(reviewCanSave);
+  $("#reviewCollect").disabled = locked || !selectedEntries.length || !!reviewDrafts.size;
   $("#reviewDelete").disabled = data.busy || !selectedEntries.length;
-  $("#recollectVisible").disabled = data.busy || !visible.length || !!reviewDrafts.size;
+  $("#recollectVisible").disabled = locked || !visible.length || !!reviewDrafts.size;
   $("#selectReady").disabled = data.busy || !visible.some(proposalReady);
   $$("[data-apply]").forEach(el => el.checked = reviewSelected.has(el.dataset.apply));
 }
-async function applyChanges(collect) {
+async function applyChanges() {
   const keys = visibleReviews().filter(e => reviewSelected.has(e.key)).map(e => e.key);
   if (!keys.length) throw new Error("변경을 확인한 항목을 선택해 주세요.");
   const entries = data.entries.filter((e) => keys.includes(e.key));
@@ -3693,25 +3715,57 @@ async function applyChanges(collect) {
     room_authority: $("#reviewManual").checked ? "manual" : "auto",
     from_proposal: !$("#reviewManual").checked && !reviewDrafts.has(e.key),
   }));
-  const saved = await api("/api/apply", {
-    revision: data.revision,
-    edits,
-    force_manual: $("#reviewManual").checked,
-    ...(collect && data.cloud ? {collect_after: true, date: $("#checkin").value} : {}),
-  });
-  if (saved.queued) {
-    pendingReview = {id: saved.job_id, keys};
-    await refresh(true);
-    toast(`${keys.length}개 항목 저장 및 재수집을 한 번에 요청했습니다.`);
-    return;
-  }
-  keys.forEach(key => { reviewDrafts.delete(key); reviewSelected.delete(key); });
-  proposalSignature = "";
-  selected = new Set(saved.keys);
-  await refresh(true);
-  toast(saved.keys.length + "개 항목 일괄 반영 및 백업 완료");
-  if (collect) await start("collect", saved.keys);
+  await saveReviewed("/api/apply", {
+    revision: data.revision, edits, force_manual: $("#reviewManual").checked, review_edit: true,
+  }, keys);
 }
+function clearSavedReview(submission) {
+  for (const key of submission.keys) {
+    if (reviewDrafts.get(key) === submission.drafts.get(key)) {
+      reviewDrafts.delete(key);
+      reviewSelected.delete(key);
+    }
+  }
+  proposalSignature = "";
+}
+function notifyReviewSaved(keys) {
+  toast(`DB 저장 완료 · 일괄 재수집 대기 ${pendingReviewKeys().length}개`);
+  if (view !== "changes") return;
+  const visible = new Set(visibleReviews().map(e => e.key));
+  const last = data.entries.reduce((index, e, i) => keys.includes(e.key) ? i : index, -1);
+  const next = [...data.entries.slice(last + 1), ...data.entries.slice(0, last + 1)]
+    .find(e => visible.has(e.key) && !keys.includes(e.key) && !e.review_recollection_pending && !reviewDrafts.has(e.key));
+  const target = next && ($(`[data-review-items="${next.key}"]`) || $(`[data-review-detail="${next.key}"] > summary`));
+  (target || $("#reviewSearch"))?.focus();
+}
+async function saveReviewed(path, payload, keys, dismissDialog = false) {
+  if (data.busy || reviewSaving || reviewCollectionStarting || pendingReview) throw new Error("진행 중인 작업이 끝난 뒤 저장해 주세요.");
+  const submission = {keys, drafts: new Map(keys.map(key => [key, reviewDrafts.get(key)]))};
+  let savedNow = false, refreshed;
+  reviewSaving = true;
+  try {
+    updateReviewControls();
+    const saved = await api(path, {...payload, collect_after: false});
+    if (dismissDialog) $("#dialog").close();
+    if (saved.queued) {
+      pendingReview = {...submission, id: saved.job_id};
+      toast("객실 확인 내용의 DB 저장을 요청했습니다.");
+    } else {
+      clearSavedReview(submission);
+      savedNow = true;
+    }
+    refreshed = await refresh(true);
+    if (view !== "changes") showView("changes");
+  } finally {
+    reviewSaving = false;
+    updateReviewControls();
+  }
+  if (savedNow) {
+    if (refreshed === false) toast("DB 저장 완료 · 연결을 복구하면 재수집 대기 건수를 표시합니다.");
+    else notifyReviewSaved(keys);
+  }
+}
+
 function renderDiscoveries() {
   const signature = JSON.stringify(data.discoveries);
   if (signature === discoverySignature) return;
@@ -3899,8 +3953,8 @@ $("#stop").onclick = guarded(async () => {
 });
 $("#bulkEdit").onclick = () =>
   editModal(data.entries.filter((e) => selected.has(e.key)));
-$("#applyChanges").onclick = guarded(() => applyChanges(false));
-$("#applyAndCollect").onclick = guarded(() => applyChanges(true));
+$("#applyChanges").onclick = guarded(applyChanges);
+$("#applyAndCollect").onclick = guarded(() => recollectReviews(pendingReviewKeys(), true));
 $("#reviewSearch").oninput = () => { renderChanges(); icons(); };
 $("#reviewManual").onchange = () => { proposalSignature = ""; renderChanges(); icons(); };
 $$("[data-review-filter]").forEach(button => button.onclick = () => {

@@ -41,7 +41,7 @@ from room_reconcile import exact_bindings, plan_changes, catalog_signature
 from booking_pricing import nightly_max, only_price_changed
 from booking_business import POLICY, assess, valid_counts
 
-VERSION = "2.12.1"
+VERSION = "2.12.2"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -177,27 +177,35 @@ class Manager:
             histories = self.store.histories()
             archived = set(self.store.meta["archived"])
             overlapping = set().union(*overlapping_rooms(entries, archived).values())
+            review_pending = self.store.meta.get("review_recollection_pending", {})
             rows = []
             for e in entries:
                 key = entry_key(e)
-                candidates = [r for r in (self.data["results"].get(key), self.legacy.get(key)) if r]
+                current_fingerprint = fingerprint(e)
+                current_rules = self.rules_revision(e.company_id)
+                current = self.data["results"].get(key)
+                review_token = review_pending.get(key)
+                review_attempted = bool(current and review_token and current.get("review_recollection_token") == review_token
+                    and current.get("fingerprint") == current_fingerprint and current.get("parser_version") == PARSER_VERSION
+                    and current.get("rules_revision") == current_rules)
+                candidates = [r for r in (current, self.legacy.get(key)) if r]
                 result = max(candidates, key=lambda r: r.get("checked_at", "")) if candidates else None
-                result = copy.deepcopy(result)
+                result = copy.deepcopy(current if review_attempted else result)
                 attempted = bool(result and not result.get("superseded")
-                    and result.get("fingerprint") == fingerprint(e)
+                    and result.get("fingerprint") == current_fingerprint
                     and result.get("parser_version") == PARSER_VERSION
-                    and result.get("rules_revision") == self.rules_revision(e.company_id))
-                pending = key in self.store.meta["changed"] and not attempted
+                    and result.get("rules_revision") == current_rules)
+                pending = bool(review_token) or (key in self.store.meta["changed"] and not attempted)
                 if result:
                     parser_stale = result.get("parser_version") != PARSER_VERSION
-                    db_stale = (result.get("fingerprint") != fingerprint(e)
-                                or result.get("rules_revision") != self.rules_revision(e.company_id) or pending)
+                    db_stale = (result.get("fingerprint") != current_fingerprint
+                                or result.get("rules_revision") != current_rules or pending)
                     result["stale"] = parser_stale or db_stale
                     result["parser_stale_only"] = bool(parser_stale and not db_stale and e.excel_row not in overlapping)
                     if e.excel_row in overlapping:
                         result["stale"] = True
                         result["status"] = "분류 간 객실 중복: 객실 배정 확인 필요"
-                    elif result.get("superseded"):
+                    elif result.get("superseded") or (review_token and not review_attempted):
                         result["previous_status"] = result["status"]
                         result["status"] = "수정 저장 완료 · 재수집 대기"
                 proposal = self.data["proposals"].get(key)
@@ -211,8 +219,9 @@ class Manager:
                                  for item in items] for name, items in groups.items()}
                 rows.append({**asdict(e), "key": key, "region": self.store.meta["regions"].get(key, ""),
                     "archived": key in archived, "changed": pending, "pending_collection": pending,
+                    "review_recollection_pending": bool(review_token and key not in archived),
                     "result": result, "proposal": proposal, "price_amount": exact_price(e.price),
-                    "item_groups": groups, "rules_revision": self.rules_revision(e.company_id),
+                    "item_groups": groups, "rules_revision": current_rules,
                     "items_checked_at": catalog.get("checked_at") if catalog else None})
                 rows[-1]["room_authority"] = "manual" if manual else "auto"
                 rows[-1]["review_kind"] = change_review_kind(rows[-1])
@@ -253,6 +262,17 @@ class Manager:
             if self.busy():
                 raise ValueError("작업 중입니다. 완료 또는 중지 후 다시 실행해 주세요.")
             checkin = core.parse_date(payload.get("date") or date.today().isoformat())
+            if kind == "collect" and payload.get("review_batch") is True:
+                keys = payload.get("keys")
+                if payload.get("all") is True or not isinstance(keys, list) or any(not isinstance(key, str) for key in keys):
+                    raise ValueError("재수집할 저장 항목을 선택해 주세요.")
+                pending = self.store.meta.get("review_recollection_pending", {}).keys()
+                entries, _ = self.store.entries()
+                active_pending = ({entry_key(e) for e in entries} & pending) - set(self.store.meta["archived"])
+                keys = [key for key in keys if key in active_pending]
+                if not keys:
+                    raise ValueError("재수집 대기 중인 저장 항목이 없습니다.")
+                payload = {**payload, "all": False, "keys": keys}
             selected = self.select(payload) if kind in {"collect", "scan"} else []
             if kind not in {"collect", "scan", "discover", "verify"}:
                 raise ValueError("알 수 없는 작업입니다.")
@@ -599,6 +619,9 @@ class Manager:
         wb = None
         history_changed = False
         review_outcomes = {}
+        review_pending = self.store.meta.get("review_recollection_pending", {})
+        selected_review = {key: review_pending[key] for entry in entries if (key := entry_key(entry)) in review_pending}
+        resolved_reviews = {}
         attempted_keys = set()
         results = {}
         processed = {}
@@ -769,8 +792,15 @@ class Manager:
                                     "diagnosis": changes,
                                     "stay_units": [dict(title=c["title"], state=c["availabilityState"],
                                         evidence=c["stayEvidence"]) for c in matches if c and c.get("stayEvidence")]}
+                                if key in selected_review:
+                                    observation["review_recollection_token"] = selected_review[key]
                                 self._record_observation(key, observation)
                                 attempted_keys.add(key)
+                                if key in selected_review:
+                                    if (ok and (not catalog_failed or closed)) or room_type_observation(observation):
+                                        resolved_reviews[key] = (observation["fingerprint"], observation["rules_revision"])
+                                    else:
+                                        resolved_reviews.pop(key, None)
                             observation_only = (evidence == "unknown" and result.raw_observation and not result.missing_count
                                 and result.status == "예약마감 관측 · 실제 매진 미확인" and not proposal["changed"])
                             if ok or observation_only or kind == "collect" and room_type_observation(observation):
@@ -789,6 +819,7 @@ class Manager:
                         if changes["summary"] != "객실 구성 동일":
                             self.log(f"{e.sheet_title}: {changes['summary']}")
                     except Exception as exc:
+                        resolved_reviews.pop(key, None)
                         if reviewing:
                             self.log(f"{e.sheet_title}: 자동 재점검 실패 · 기존 점검 내역 유지 ({exc})")
                             if access_blocked(exc):
@@ -809,11 +840,14 @@ class Manager:
                                 marker_written = core.write_result_row(wb, failed, checkin)
                                 history_changed = history_changed or marker_written
                                 results[key] = failed
-                                self._record_observation(key, {"status": failed.status, "reserved": None, "total": None,
+                                observation = {"status": failed.status, "reserved": None, "total": None,
                                     "occupancy_evidence": "unknown", "matched": 0, "missing": len(e.rooms), "db_count": len(e.rooms),
                                     "inventory_verified": False, "collection_review": self.manual_rooms(e),
                                     "checked_at": now(), "date": checkin.isoformat(), "fingerprint": fingerprint(e),
-                                    "parser_version": PARSER_VERSION, "rules_revision": self.rules_revision(e.company_id)})
+                                    "parser_version": PARSER_VERSION, "rules_revision": self.rules_revision(e.company_id)}
+                                if key in selected_review:
+                                    observation["review_recollection_token"] = selected_review[key]
+                                self._record_observation(key, observation)
                                 attempted_keys.add(key)
                         self.log(e.sheet_title + ": " + str(exc))
                         if access_blocked(exc):
@@ -839,11 +873,25 @@ class Manager:
                 # A completed attempt is different from a successful match. Keep errors visible,
                 # but never ask the user to save the same DB edit again.
                 self.store.meta["changed"] = [k for k in self.store.meta["changed"] if k not in attempted_keys]
+                entries, revision = self.store.entries()
                 for key in attempted_keys:
-                    self.data["proposals"][key]["revision"] = self.store.entries()[1]
+                    self.data["proposals"][key]["revision"] = revision
                 if results and kind == "collect":
                     core.write_run_log(self.store.backup / ("booking_run_" + self.job["id"] + ".csv"), list(results.values()))
-                self.store.save_meta()
+                completed_reviews = {
+                    key for entry in entries if (key := entry_key(entry)) in resolved_reviews
+                    and review_pending.get(key) == selected_review[key]
+                    and resolved_reviews[key] == (fingerprint(entry), self.rules_revision(entry.company_id))}
+                with self.lock:
+                    for key in completed_reviews:
+                        del review_pending[key]
+                    try:
+                        self.store.save_meta()
+                    except Exception:
+                        review_pending.update({key: selected_review[key] for key in completed_reviews})
+                        raise
+                    if kind == "collect" and selected_review:
+                        self.job["review_recollection"] = {"selected": len(selected_review), "completed": len(completed_reviews)}
             finally:
                 if wb:
                     wb.close()
@@ -852,7 +900,9 @@ class Manager:
         old = self.data["results"].get(key, {})
         same_day = all(old.get(field) == observation.get(field) for field in
                        ("date", "fingerprint", "rules_revision", "parser_version"))
-        if (same_day and not old.get("superseded") and old.get("occupancy_evidence") in {"verified", "closed"}
+        review_token = observation.get("review_recollection_token")
+        if (same_day and (not review_token or old.get("review_recollection_token") == review_token)
+                and not old.get("superseded") and old.get("occupancy_evidence") in {"verified", "closed"}
                 and observation.get("occupancy_evidence") in {"closed", "unknown"}
                 and (old.get("occupancy_evidence") == "verified" or observation.get("occupancy_evidence") == "unknown")):
             old["later_observation"] = {field: observation.get(field) for field in
@@ -998,7 +1048,15 @@ class Manager:
         with self.lock:
             if self.busy():
                 raise ValueError("작업 중에는 DB를 저장할 수 없습니다. 중지 후 저장해 주세요.")
-            for edit in payload.get("edits", []):
+            edits = payload.get("edits", [])
+            # Older review toolbars sent an explicit room-only edit but no separate review flag.
+            legacy_review = (isinstance(payload.get("force_manual"), bool) and bool(edits)
+                             and all(edit.get("rooms_only") is True and isinstance(edit.get("from_proposal"), bool)
+                                     for edit in edits))
+            review_keys = {edit["key"] for edit in edits if edit.get("key")
+                           and (payload.get("review_edit") is True or legacy_review
+                                or payload.get("from_proposal") is True or edit.get("from_proposal") is True)}
+            for edit in edits:
                 if edit.get("room_authority") != "manual" and (payload.get("from_proposal") or edit.get("from_proposal")):
                     proposal = self.data["proposals"].get(edit.get("key"), {})
                     if (proposal.get("verified_change") is not True or proposal.get("safe") is not True
@@ -1010,7 +1068,7 @@ class Manager:
             before_changed = set(self.store.meta["changed"])
             before_policy = {key: (self.manual_rooms(e), self.rules_revision(e.company_id)) for key, e in before_entries.items()}
             price_policy, price_rows = {}, {}
-            for edit in payload.get("edits", []):
+            for edit in edits:
                 old = before_entries.get(edit.get("key"))
                 if edit.get("rooms_only"):
                     continue
@@ -1023,7 +1081,7 @@ class Manager:
                 elif old and value != old.price and not value:
                     price_policy[next_key] = {"mode": "auto_max", "saved_at": now()}
                 previous = self.data["results"].get(key)
-                if old and previous and not room_rules:
+                if old and previous and not room_rules and key not in review_keys:
                     new = core.DbEntry(old.excel_row, str(edit.get("company_id", "")), str(edit.get("major", "")).strip(),
                                       str(edit.get("sheet_title", "")).strip(), value, edit.get("rooms", []))
                     if isinstance(new.rooms, str):
@@ -1036,9 +1094,10 @@ class Manager:
                             and previous.get("rules_revision") == self.rules_revision(old.company_id)):
                         price_rows[key] = previous
             result = self.store.apply(payload, room_rules=room_rules, archive_keys=archive_keys,
-                                      _price_policy=price_policy, _price_rows=price_rows)
+                                      _price_policy=price_policy, _price_rows=price_rows, _review_edit_keys=review_keys)
             after_entries = {entry_key(e): e for e in self.store.entries()[0]}
-            for edit, new_key in zip(payload["edits"], result["keys"]):
+            queued = set(result.get("review_recollection_pending", []))
+            for edit, new_key in zip(edits, result["keys"]):
                 old_key = edit.get("key")
                 old = before_entries.get(old_key)
                 new = after_entries[new_key]
@@ -1047,8 +1106,14 @@ class Manager:
                 previous = self.data["results"].get(old_key)
                 price_only = bool(old and old.price != new.price and only_price_changed(old, new)
                     and before_policy[old_key] == (self.manual_rooms(new), self.rules_revision(new.company_id)))
-                if not price_only:
+                if new_key in queued or not price_only:
                     self.data["proposals"].pop(edit.get("key"), None)
+                if new_key in queued:
+                    if previous:
+                        previous["superseded"] = True
+                        if old_key != new_key:
+                            self.data["results"][new_key] = self.data["results"].pop(old_key)
+                    continue
                 if price_only and previous and previous.get("fingerprint") == fingerprint(old) and not previous.get("superseded"):
                     previous["fingerprint"] = fingerprint(new)
                 if unchanged or price_only:
@@ -1108,7 +1173,8 @@ class Manager:
                 raise ValueError("확정할 객실이 없습니다. 수집 오류인지 확인해 주세요.")
             edits = [{**asdict(e), "key": key, "rooms": rooms[key] or e.rooms,
                       "room_authority": "auto"} for key, e in targets.items()]
-            result = self.apply({"revision": revision, "edits": edits}, room_rules={company: rules}, archive_keys=empty)
+            result = self.apply({"revision": revision, "edits": edits, "review_edit": True},
+                                room_rules={company: rules}, archive_keys=empty)
             result["keys"] = [key for key in result["keys"] if key not in empty]
             result["archived_keys"] = sorted(empty)
             result["approved_rooms"] = {key: value for key, value in rooms.items() if value}

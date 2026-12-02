@@ -223,7 +223,7 @@ class Store:
         return latest
 
     def apply(self, payload, *, room_rules=None, archive_keys=(), _collection_locked=False, _inventory=None,
-              _price_policy=None, _price_rows=None):
+              _price_policy=None, _price_rows=None, _review_edit_keys=()):
         with nullcontext() if _collection_locked else core.collection_run_lock(self.folder):
             entries, rev = self.entries()
             edits = payload.get("edits", [])
@@ -280,6 +280,7 @@ class Store:
                         cell.value = values[col-1] if col <= len(values) else None
                         if isinstance(cell.value, str):
                             cell.data_type = "s"
+                review_pending = self.meta.setdefault("review_recollection_pending", {})
                 for key, entry in replacement.items():
                     old = by_key[key].sheet_title
                     if old != entry.sheet_title and result_wb and old in result_wb.sheetnames:
@@ -290,6 +291,8 @@ class Store:
                     if key != new_key:
                         for field in ("archived", "changed"):
                             self.meta[field] = [new_key if v == key else v for v in self.meta[field]]
+                        if key in review_pending:
+                            review_pending[new_key] = review_pending.pop(key)
                         self.meta["regions"][new_key] = self.meta["regions"].pop(key, "")
                         manual = self.meta.setdefault("manual_rooms", {}).pop(key, None)
                         if manual:
@@ -352,6 +355,11 @@ class Store:
                 if room_rules is not None:
                     self.meta.setdefault("room_rules", {}).update(room_rules)
                 self.meta["archived"] = sorted(set(self.meta["archived"]) | set(archive_keys))
+                review_saved = [key for edit, key in zip(edits, touched)
+                                if edit.get("key") in _review_edit_keys and key not in self.meta["archived"]]
+                for key in review_saved:
+                    # A new confirmation needs a new observation, even when workbook contents are identical.
+                    review_pending[key] = backup.name
                 core.refresh_db_headers(ws)
                 db_temp = self.home / "pending_db.xlsx"
                 db_wb.save(db_temp)
@@ -373,4 +381,7 @@ class Store:
                 if result_wb:
                     result_wb.close()
                 self.cache = None
-            return {"keys": touched, "backup": str(backup), "revision": self.entries()[1]}
+            result = {"keys": touched, "backup": str(backup), "revision": self.entries()[1]}
+            if _review_edit_keys:
+                result["review_recollection_pending"] = review_saved
+            return result

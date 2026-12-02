@@ -34,7 +34,7 @@
         if (cachedState) Object.assign(cachedState, result);
         return result;
       }
-      if (path === '/api/start' || (['/api/apply', '/api/approve-review'].includes(path) && payload.collect_after && !payload.wait_for_completion)) return result;
+      if (path === '/api/start' || (path === '/api/apply' && !payload.review_edit && payload.collect_after && !payload.wait_for_completion)) return result;
       const banner = document.getElementById('cloudPending');
       banner.hidden = false;
       banner.textContent = '변경사항 저장 대기 중';

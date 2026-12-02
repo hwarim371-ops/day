@@ -22,10 +22,11 @@ class ManualPriorityTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def save(self, index=0, **values):
+    def save(self, index=0, *, review_edit=False, **values):
         state = self.manager.state()
         edit = {**state['entries'][index], 'room_authority': 'manual', **values}
-        return self.manager.apply({'revision': state['revision'], 'edits': [edit], 'force_manual': True})
+        return self.manager.apply({'revision': state['revision'], 'edits': [edit], 'force_manual': True,
+                                   'review_edit': review_edit})
 
     def test_same_list_can_be_confirmed_despite_old_proposal_and_result(self):
         state = self.manager.state()
@@ -228,7 +229,7 @@ class ManualPriorityTests(unittest.TestCase):
         self.assertEqual(progress['state'], 'issues')
         self.assertIn('중복 집계', self.manager.state()['entries'][0]['result']['status'])
 
-    def test_failed_transaction_restores_manual_policy_with_db(self):
+    def test_failed_transaction_restores_manual_policy_and_review_queue_with_db(self):
         import os
         before = self.manager.store.db.read_bytes()
         original = os.replace
@@ -237,9 +238,10 @@ class ManualPriorityTests(unittest.TestCase):
                 raise PermissionError('fixture file lock')
             return original(source, target)
         with patch('booking_store.os.replace', side_effect=fail_result), self.assertRaises(PermissionError):
-            self.save()
+            self.save(review_edit=True)
         self.assertEqual(before, self.manager.store.db.read_bytes())
         self.assertFalse(self.manager.store.meta.get('manual_rooms'))
+        self.assertFalse(self.manager.store.meta.get('review_recollection_pending'))
 
 
 if __name__ == '__main__':

@@ -21,6 +21,10 @@ function fixture(job) {
     assert.equal(f.calls.some(c=>c.path==='/api/start'),false);
     assert.equal(f.banner.hidden,true);
   }
+  const review=fixture({state:'completed',response:{keys:['r1'],revision:'saved'}});
+  const saved=await review.api('/api/approve-review',{collect_after:true});
+  assert.equal(saved.revision,'saved');
+  assert.deepEqual(review.calls.map(c=>c.path),['/api/approve-review','/api/job']);
   const failed=fixture({state:'failed',message:'DB not published'});
   await assert.rejects(()=>failed.api('/api/apply',{collect_after:true,wait_for_completion:true}),/DB not published/);
   const pending=fixture({state:'completed',response:{keys:['a']}});

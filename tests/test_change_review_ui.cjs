@@ -66,14 +66,20 @@ assert.equal(ctx.needsAttention(typeOnly),false);
 assert.equal(ctx.needsAttention({...typeOnly,result:{...typeOnly.result,missing:1}}),true);
 assert.equal(ctx.status(typeOnly)[0],'객실 유형 기준 · 실별 예약 미확인');
 
+const pendingStart = app.indexOf('function pendingReviewKeys(');
+const pendingEnd = app.indexOf('\nfunction ',pendingStart+1);
+assert.ok(pendingStart >= 0 && pendingEnd > pendingStart);
+vm.runInContext(app.slice(pendingStart,pendingEnd),ctx);
+
 (async ()=>{
   const nodes=new Map(), calls=[];
-  const node = key => {if (!nodes.has(key)) nodes.set(key,{value:'',checked:false});return nodes.get(key);};
+  const node = key => {if (!nodes.has(key)) nodes.set(key,{value:'',checked:false,focus(){}});return nodes.get(key);};
   Object.assign(ctx,{$:node, $$:()=>[], reviewItems:()=>[], reviewSelected:new Set(),
     reviewFilter:'all',guarded:fn=>fn,start:async (...args)=>calls.push(JSON.parse(JSON.stringify(args)))});
   ctx.data.entries=[inventory,source,{...inventory,key:'cleared',review_kind:null}];
   vm.runInContext(app.slice(app.indexOf('function visibleReviews('),app.indexOf('async function applyChanges(')),ctx);
-  for(const id of ['recollectVisible','reviewCollect','reviewSelectAll']) {
+  vm.runInContext(app.slice(app.indexOf('async function applyChanges('),app.indexOf('function renderDiscoveries(')),ctx);
+  for(const id of ['recollectVisible','reviewCollect','reviewSelectAll','applyChanges','applyAndCollect']) {
     const start=app.indexOf('$("#'+id+'").on');
     assert.notEqual(start,-1);
     const tail=app.slice(start),end=tail.search(/\n\$\(/);
@@ -102,4 +108,48 @@ assert.equal(ctx.status(typeOnly)[0],'객실 유형 기준 · 실별 예약 미�
   await node('#recollectVisible').onclick();
   assert.equal(calls.length,0);
   console.log('PASS actionable inventory vs source, old snapshots, selection scope and one review-enabled collection per click');
+
+  ctx.data.busy=false;
+  ctx.data.entries=[{...inventory, review_recollection_pending:true},{...source, review_recollection_pending:true},
+    item('ordinary-edit',{changed:true,pending_collection:true}), item('deleted',{archived:true,review_recollection_pending:true}),
+    item('old-snapshot',{changed:true}), item('wrong-type',{review_recollection_pending:'true'})];
+  ctx.reviewFilter='source';
+  node('#reviewSearch').value='no matching result';
+  ctx.reviewSelected.clear();
+  assert.deepEqual(Array.from(ctx.pendingReviewKeys()),['new_room','read_again']);
+  assert.equal(ctx.visibleReviews().length,0);
+
+  ctx.updateReviewControls();
+  assert.equal(node('#batchCollectLabel').textContent,'일괄 재수집 (2)');
+  assert.equal(node('#applyAndCollect').disabled,false);
+  const unrelatedDraft = {rooms:'C1\nC2',revision:'rev'};
+  ctx.reviewDrafts.set('ordinary-edit',unrelatedDraft);
+  ctx.updateReviewControls();
+  assert.equal(node('#applyAndCollect').disabled,false);
+  let finishRequest;
+  ctx.start = (...args) => {
+    calls.push(JSON.parse(JSON.stringify(args)));
+    return new Promise(resolve=>{finishRequest=resolve;});
+  };
+  const inFlight = node('#applyAndCollect').onclick();
+  assert.equal(node('#applyAndCollect').disabled,true);
+  await node('#applyAndCollect').onclick();
+  assert.deepEqual(calls.splice(0),[['collect',['new_room','read_again'],false,{change_review:true,review_batch:true}]]);
+  finishRequest();
+  await inFlight;
+  assert.equal(node('#applyAndCollect').disabled,false);
+  assert.equal(ctx.reviewDrafts.get('ordinary-edit'),unrelatedDraft);
+  ctx.reviewDrafts.clear();
+
+  Object.assign(ctx,{pendingReview:null,view:'changes',toast:()=>{},refresh:async()=>{},
+    api:async (path, body)=>{calls.push(JSON.parse(JSON.stringify([path,body])));return {keys:['read_again']};}});
+  node('#reviewSearch').value='';
+  ctx.reviewSelected.add('read_again');
+  ctx.reviewDrafts.set('read_again',{rooms:'B1\nB2',revision:'rev'});
+  await node('#applyChanges').onclick();
+  assert.deepEqual(calls.splice(0),[['/api/apply',{revision:'rev',edits:[{
+    ...source,review_recollection_pending:true,rooms:'B1\nB2',rooms_only:true,room_authority:'manual',from_proposal:false,
+  }],force_manual:true,review_edit:true,collect_after:false}]]);
+  assert.equal(ctx.reviewDrafts.has('read_again'),false);
+  console.log('PASS save-only manual payload, durable batch counts and one collection request independent of filters');
 })().catch(error=>{console.error(error);process.exitCode=1;});

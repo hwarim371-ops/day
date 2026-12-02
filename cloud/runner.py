@@ -137,7 +137,8 @@ def execute(bridge, manager, job, published_state=None):
             "normal": len(valid), "issues": len(entries)-len(valid),
             "message": f"영업 보정 재계산 완료: {len(entries)}항목, 평일 미영업 추정 {closed}항목 · 원본 보존"}
     if kind in {"apply", "archive", "room-rules", "approve-review"}:
-        if kind in {"apply", "approve-review"} and payload.get("collect_after"):
+        collect_after = kind == "apply" and payload.get("collect_after") and payload.get("review_edit") is not True
+        if collect_after:
             from naver_room_booking_upgraded import parse_date
             parse_date(payload.get("date", ""))
         if bridge.call("progress", progress={"message": "DB 수정 준비 중"})["stopRequested"]:
@@ -147,7 +148,7 @@ def execute(bridge, manager, job, published_state=None):
         response = method(payload)
         if "backup" in response:
             response["backup"] = "Google Drive / 이전 스냅샷"
-        if kind not in {"apply", "approve-review"} or not payload.get("collect_after"):
+        if not collect_after:
             return response, {"state": "completed", "message": "DB 수정 및 저장 완료", "completed": 1, "total": 1}
         kind = "collect"
         payload = {"date": payload["date"], "revision": response["revision"], "keys": response["keys"]}
@@ -171,6 +172,10 @@ def execute(bridge, manager, job, published_state=None):
             response["collection_failed"] = True
             progress = copy.deepcopy(manager.job)
             progress.update(state="issues", message="DB 수정 반영 완료 · 재수집 실패: " + manager.job["message"])
+            return response, progress
+        if manager.job.get("review_recollection", {}).get("completed", 0) > 0:
+            progress = copy.deepcopy(manager.job)
+            progress.update(state="issues", message="일부 재수집 완료 · 나머지 대기: " + manager.job["message"])
             return response, progress
         if manager.job.get("change_review"):
             bridge.call("progress", progress=copy.deepcopy(manager.job))

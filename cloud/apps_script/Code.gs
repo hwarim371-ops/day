@@ -270,7 +270,12 @@ function dispatch_(kind, payload, requestId, origin) {
   const manualForce = kind === 'apply' && payload.force_manual === true && Array.isArray(payload.edits)
     && payload.edits.length > 0 && payload.edits.every(e => e && e.room_authority === 'manual');
   if (payload.revision !== state.revision && !manualForce) throw new Error('DB가 변경되었습니다. 새로고침 후 다시 선택해 주세요.');
-  if (['collect', 'scan'].includes(kind)) {
+  if (kind === 'collect' && payload.review_batch === true) {
+    const requested = new Set(Array.isArray(payload.keys) ? payload.keys : []);
+    if (payload.all === true || !state.entries.some(e => !e.archived && e.review_recollection_pending === true && requested.has(e.key))) {
+      throw new Error('저장 후 재수집을 기다리는 항목이 없습니다. 목록을 새로고침해 주세요.');
+    }
+  } else if (['collect', 'scan'].includes(kind)) {
     const keys = state.entries.filter(e => !e.archived).map(e => e.key);
     if (payload.all !== true && (!Array.isArray(payload.keys) || !payload.keys.length || payload.keys.some(k => !keys.includes(k)))) throw new Error('수집할 항목을 선택해 주세요.');
   }
@@ -302,7 +307,7 @@ function dispatch_(kind, payload, requestId, origin) {
       method: 'post', contentType: 'application/json', muteHttpExceptions: true,
       headers: {Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'},
       payload: JSON.stringify({ref: branch, return_run_details: true, inputs: {job_id: job.id,
-        needs_browser: String(!['apply', 'archive', 'room-rules', 'approve-review', 'business-refresh'].includes(kind) || (['apply', 'approve-review'].includes(kind) && payload.collect_after === true))}})
+        needs_browser: String(!['apply', 'archive', 'room-rules', 'approve-review', 'business-refresh'].includes(kind) || (kind === 'apply' && !payload.review_edit && payload.collect_after === true))}})
     });
     if (![200, 204].includes(response.getResponseCode())) {
       Object.assign(job, {state: 'failed', message: 'GitHub 실행 요청 실패 (' + response.getResponseCode() + '). 저장소와 Actions 권한을 확인해 주세요.', finished_at: iso_()});
@@ -557,7 +562,10 @@ function worker_(payload, nonce, context) {
     context.stage = 'read_bundle';
     const manifest = json_(job.base_manifest);
     const bundle = DriveApp.getFileById(manifest.bundle_id).getBlob().getBytes();
-    return {lease: job.lease, job: {kind: job.kind, payload: job.payload}, bundle: Utilities.base64Encode(bundle), sha256: manifest.sha256};
+    // Already-open review dialogs can still submit the old combined action.
+    const saveReview = job.kind === 'approve-review' || (job.kind === 'apply' && job.payload.review_edit === true);
+    const workerPayload = saveReview ? Object.assign({}, job.payload, {collect_after: false}) : job.payload;
+    return {lease: job.lease, job: {kind: job.kind, payload: workerPayload}, bundle: Utilities.base64Encode(bundle), sha256: manifest.sha256};
   }
   if (!same_(job.lease, payload.lease) || job.execution !== payload.execution) throw bridgeError_('INVALID_LEASE', '이 작업을 처리할 실행 권한이 일치하지 않습니다.');
   if (payload.action === 'commit' && current_().job_id === job.id) return {saved: true};
