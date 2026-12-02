@@ -120,16 +120,21 @@ class Withdrawals(unittest.TestCase):
         self.assertNotEqual(self.manager.job["state"], "failed", self.manager.job["message"])
         return calls
 
-    def test_absences_above_limit_each_need_independent_proof_and_restore(self):
+    def test_absences_above_limit_need_independent_proof_but_never_auto_edit_db(self):
         proof = {"catalogUrl": "public catalog", "redirectUrl": "same business's serving storefront"}
         self.assertEqual(set(self.collect({self.ids[-2]: proof})), set(self.ids[-2:]))
         self.assertEqual(self.manager.store.entries()[0][2].rooms, self.rooms)
         self.collect({iid: proof for iid in self.ids[-2:]})
-        self.assertEqual(self.manager.store.entries()[0][2].rooms, self.rooms[:-2])
+        self.assertEqual(self.manager.store.entries()[0][2].rooms, self.rooms)
         archived = self.manager.store.meta["auto_inactive_rooms"][self.key]
-        self.assertEqual([unit["itemKey"] for unit in archived[-2:]], self.ids[-2:])
+        self.assertEqual(archived, self.prior)
+        diagnosis = self.manager.data["results"][self.key]["diagnosis"]
+        self.assertEqual(diagnosis["rooms"], self.rooms[:-2])
+        self.assertEqual([unit["itemKey"] for unit in diagnosis["inactive_new"]], self.ids[-2:])
         self.assertTrue(all(unit["reason"] == "verified_listing_absence" and unit["evidence"] == proof
-                            for unit in archived[-2:]))
+                            for unit in diagnosis["inactive_new"]))
+        self.assertFalse(diagnosis["applied"])
+        self.assertFalse(self.manager.data["results"][self.key]["counting_eligible"])
         self.assertEqual(self.collect({}, returned=True), [])
         self.assertEqual(self.manager.store.entries()[0][2].rooms, self.rooms)
         self.assertEqual(self.manager.store.meta["auto_inactive_rooms"][self.key], self.prior)

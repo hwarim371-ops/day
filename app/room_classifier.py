@@ -3,13 +3,62 @@ import re
 from collections import defaultdict
 from urllib.parse import parse_qs, urlsplit
 
-PARSER_VERSION = "room-items-6"
+PARSER_VERSION = "room-items-7"
 
 _PROMOTION = re.compile(r"쿠폰|프로모션|이벤트|할인|혜택|특가")
 _PROMO_PREFIX = re.compile(r"^\[([^\[\]]+)\]\s*")
 _NUMBERED_SLOT = re.compile(r"(?:(?:사이트|객실|글램핑|카라반|텐트|캐빈)[-_]?\d+|[a-z가-힣]+[-_]\d+|\d+(?:번|호|동))$")
 _BOOKING_PRODUCT = re.compile(r"product:(/booking/\d+/bizes/\d+)/items/\d+")
 _PLACE_INTRO = re.compile(r"/accommodation/\d+/room/(\d+)")
+_NUMBERED_RANGE = re.compile(
+    r"(?<![\w])(?P<prefix>[a-zA-Z]{1,4})?(?P<join>[-_ ]?)"
+    r"(?P<start>\d{1,3})\s*[~～〜–—-]\s*"
+    r"(?:(?P<end_prefix>[a-zA-Z]{1,4})(?P<end_join>[-_ ]?))?"
+    r"(?P<end>\d{1,3})(?P<suffix>번|호|동|사이트)?(?![\w])")
+
+
+def grouped_room_inventory(title):
+    """Return a name's explicit unit range as a review hint, never observed inventory.
+
+    A product named ``A 사이트 (A1-A6)`` represents a group, not one physical
+    site.  Its title can help the owner split a DB list but cannot establish
+    any member's availability or price. Ambiguous ranges are left untouched.
+    """
+    title = str(title or "").strip()
+    matches = list(_NUMBERED_RANGE.finditer(title))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    prefix, other = match["prefix"] or "", match["end_prefix"] or ""
+    if other and prefix.casefold() != other.casefold():
+        return None
+    if other and match["join"] != match["end_join"]:
+        return None
+    # Unlettered ranges require a room/site label or an explicit unit suffix.
+    # Never interpret people, nights, dimensions, dates, or prices as inventory.
+    before, after = title[:match.start()], title[match.end():]
+    if re.search(r"[a-zA-Z][-_]?\d", before + " " + after):
+        return None
+    if re.match(r"\s*[,/;&~～〜–—-]\s*(?:[a-zA-Z][-_]?)?\d", after):
+        return None
+    if re.match(r"\s*(?:인|명|박|일|월|년|원|만원|시간|시|평|㎡|m[²2]?|%|개|kg|cm)(?:\b|$)", after, re.I):
+        return None
+    if not prefix and not match["suffix"]:
+        labelled_parenthesis = (re.search(r"(?:사이트|객실|글램핑|카라반|캐빈|방갈로)\s*[（(]\s*$", before)
+                                and re.match(r"\s*[)）]", after))
+        if not labelled_parenthesis:
+            return None
+    start, end = int(match["start"]), int(match["end"])
+    if not 1 <= start < end or end - start >= 200:
+        return None
+    padded = match["start"].startswith("0") or match["end"].startswith("0")
+    if padded and len(match["start"]) != len(match["end"]):
+        return None
+    width = len(match["start"]) if padded else 0
+    join = match["join"] if prefix else ""
+    suffix = match["suffix"] or ""
+    units = [f"{prefix}{join}{str(n).zfill(width)}{suffix}" for n in range(start, end + 1)]
+    return {"units": units, "count": len(units), "range": match.group(0)}
 
 
 def normalize(value):
@@ -53,7 +102,8 @@ def classify(card, rules=None):
         return "excluded", category
     if not key:
         return "review", "상품명 확인 불가"
-    if rule.get("mode") == "include":
+    grouped = grouped_room_inventory(title)
+    if rule.get("mode") == "include" and not grouped:
         return "room", "사용자가 객실로 확인한 상품"
     if re.search(r"공지|필독|이용안내|예약안내|안내사항|이용규칙|이용수칙|유의사항|주의사항|환불규정|배치도|오시는길|문의|상담|알림받기|더보기|\*{2,}", key):
         return "excluded", "공지·안내·문의·혜택 상품"
@@ -73,6 +123,8 @@ def classify(card, rules=None):
             return "excluded", "독립 이벤트·쿠폰·혜택 안내"
     if re.match(r"^(?:캠핑사이트|글램핑|카라반|펜션|방갈로|객실)?[,，]?(?:기준|최대)\d+인", key):
         return "excluded", "상품명이 아닌 객실 사양 설명"
+    if grouped:
+        return "review", f"번호 범위로 묶인 상품 · 개별 객실 {grouped['count']}개의 예약·금액 확인 필요"
     if re.search(r"공사중|운영중단|운영중지|준비중|오픈예정|전체이용|전체대관|[a-z]~[a-z]구역|구역\d+박예약", key):
         return "review", "공사·묶음·대체 상품 여부 확인 필요"
     text = str(card.get("text", ""))
@@ -227,7 +279,12 @@ def partition(snapshot, rules=None):
             continue
         seen.add(key)
         decision, reason = classify(raw, rules)
-        cards.append({**raw, "title": str(raw.get("title", "")), "itemKey": key,
+        grouped = grouped_room_inventory(raw.get("title"))
+        inventory = ({"inventoryUnits": grouped["units"], "inventoryUnitCount": grouped["count"],
+                      "inventoryEvidence": "name_range"} if grouped else {})
+        clean = {name: value for name, value in raw.items()
+                 if name not in {"inventoryUnits", "inventoryUnitCount", "inventoryEvidence"}}
+        cards.append({**clean, **inventory, "title": str(raw.get("title", "")), "itemKey": key,
                       "decision": decision, "reason": reason,
                       "mode": (rules or {}).get(key, {}).get("mode", "auto")})
     decisions = _promotion_exclusions(cards)

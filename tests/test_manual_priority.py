@@ -193,7 +193,11 @@ class ManualPriorityTests(unittest.TestCase):
         self.assertEqual(row['proposal']['proposed'], row['rooms'])
         self.assertFalse(row['proposal']['changed'])
         self.assertNotIn(key, self.manager.store.meta['changed'])
-        self.assertEqual(self.manager.store.history(key)[-1]['date'], '2026-08-01')
+        history = self.manager.store.history(key)
+        self.assertEqual(history[0]['date'], '2026-08-01')
+        self.assertEqual(history[-1]['date'], '2026-09-27')
+        self.assertEqual(history[-1]['occupancy_evidence'], 'unknown')
+        self.assertIsNone(history[-1]['reserved'])
 
     def test_manual_reference_catalog_only_resolves_same_product_present_on_dated_page(self):
         self.save(rooms=['파쇄석5 (4M*9M)', 'A-2'])

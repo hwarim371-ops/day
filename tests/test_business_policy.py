@@ -11,7 +11,7 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from test_manager import fixture, FakeCollector
-from booking_business import POLICY, assess, annotate_history, workbook_bytes
+from booking_business import POLICY, assess, annotate_history, reviewed_histories, workbook_bytes
 from booking_manager import Manager
 from booking_store import entry_key
 from openpyxl import load_workbook
@@ -99,11 +99,41 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(a["weekday_rate"], .3)
         self.assertIsNone(a["weekend_rate"])
 
-    def test_unknown_retry_does_not_replace_existing_dated_observation(self):
+    def test_latest_unknown_excludes_previous_success_without_mutating_records(self):
         current = {**history()[-1], "occupancy_evidence": "verified"}
-        point, = annotate_history([current, {**current, "occupancy_evidence": "unknown"}])
-        self.assertEqual(point["occupancy_evidence"], "verified")
-        self.assertEqual(point["business_adjustment"]["rate"], .8)
+        rows = [current, {**current, "occupancy_evidence": "unknown"}]
+        before = copy.deepcopy(rows)
+        point, = annotate_history(rows)
+        self.assertEqual(point["occupancy_evidence"], "unknown")
+        self.assertIsNone(point["business_adjustment"]["rate"])
+        self.assertIsNone(point["revenue"])
+        self.assertEqual(rows, before)
+
+    def test_verification_failure_and_saved_edits_exclude_plausible_old_counts(self):
+        verified = {**history()[-1], "occupancy_evidence": "verified"}
+        for change, reason in [({"counting_eligible": False}, "verification_required"),
+                               ({"pricing_verified": False}, "verification_required"),
+                               ({"review_recollection_pending": True}, "recollection_pending")]:
+            with self.subTest(change=change):
+                current = {**verified, **change}
+                point, = annotate_history([verified, current])
+                self.assertIsNone(point["reserved"])
+                self.assertIsNone(point["revenue"])
+                assessment = point["business_adjustment"]
+                self.assertEqual(assessment["reason"], reason)
+                self.assertEqual(assessment["weekday_days"], 0)
+                self.assertIsNone(assessment["rate"])
+
+    def test_reviewed_history_masks_failed_latest_day_but_retains_prior_dates(self):
+        rows = history(count=2)
+        original = copy.deepcopy(rows)
+        entry = {"key": "camp", "result": {**rows[-1], "status": "수집 오류",
+                 "occupancy_evidence": "unknown", "counting_eligible": False}}
+        values = reviewed_histories({"camp": rows}, [entry])["camp"]
+        self.assertEqual(values[0]["reserved"], rows[0]["reserved"])
+        self.assertIsNone(values[-1]["reserved"])
+        self.assertIsNone(values[-1]["business_adjustment"]["revenue"])
+        self.assertEqual(rows, original)
 
     def test_rounded_100_percent_is_not_exactly_full(self):
         rows = history(weekday=10)
@@ -255,6 +285,33 @@ class ExportTests(unittest.TestCase):
             restored = Manager(temp)
             self.assertEqual(restored.store.histories(), self.manager.store.histories())
 
+    def test_snapshot_history_masks_pending_and_failed_latest_date_after_reload(self):
+        from booking_store import fingerprint
+        from room_classifier import PARSER_VERSION
+        entry = self.manager.store.entries()[0][0]
+        key = entry_key(entry)
+        original = self.manager.store.history(key)
+        for pending in (True, False):
+            with self.subTest(pending=pending):
+                self.manager.data["results"][key] = {**original[0], "fingerprint": fingerprint(entry),
+                    "parser_version": PARSER_VERSION, "rules_revision": self.manager.rules_revision(entry.company_id),
+                    "checked_at": "2026-12-03T09:00:00", "status": "정상" if pending else "수집 오류",
+                    "occupancy_evidence": "verified" if pending else "unknown",
+                    "counting_eligible": pending, "pricing_verified": pending}
+                self.manager.store.meta["review_recollection_pending"] = {key: "saved-edit"} if pending else {}
+                bundle = pack(self.manager)
+                with ZipFile(io.BytesIO(bundle)) as archive:
+                    row, = json.loads(archive.read("history.json"))[key]
+                    self.assertIsNone(row["reserved"])
+                    self.assertIsNone(row["revenue"])
+                self.assertEqual(self.manager.store.history(key), original)
+                with tempfile.TemporaryDirectory() as directory:
+                    unpack(bundle, directory)
+                    restored = Manager(directory)
+                    self.assertEqual(restored.store.history(key), original)
+                    history = reviewed_histories(restored.store.histories(), restored.state()["entries"])
+                    self.assertIsNone(history[key][0]["reserved"])
+
     def test_current_invalid_result_cannot_get_closed_assumption(self):
         state = self.manager.state()
         entry = self.manager.store.entries()[0][0]
@@ -263,14 +320,36 @@ class ExportTests(unittest.TestCase):
         from room_classifier import PARSER_VERSION
         self.manager.data["results"][key] = {"status":"정상", "date":"2026-11-15", "reserved":2,
             "total":2, "fingerprint":fingerprint(entry), "parser_version":PARSER_VERSION,
+            "occupancy_evidence":"verified", "pricing_verified":True, "counting_eligible":True, "revenue":100000,
             "rules_revision":self.manager.rules_revision(entry.company_id)}
         with patch.object(self.manager.store, "histories", return_value={key:history(weekday=10)}):
-            self.assertTrue(self.manager.state()["entries"][0]["business_adjustment"]["assumed_closed"])
+            self.assertFalse(self.manager.state()["entries"][0]["business_adjustment"]["assumed_closed"])
             self.manager.data["results"][key]["status"] = "확인 필요"
             self.assertIsNone(self.manager.state()["entries"][0]["business_adjustment"])
             self.manager.data["results"][key]["status"] = "정상"
             self.manager.data["results"][key]["superseded"] = True
             self.assertIsNone(self.manager.state()["entries"][0]["business_adjustment"])
+
+    def test_export_pending_edit_removes_derived_totals_but_preserves_original_cells(self):
+        state = self.manager.state()
+        entry = state["entries"][0]
+        histories = self.manager.store.histories()
+        record = histories[entry["key"]][0]
+        entry.update(result={**record, "status": "정상"}, review_recollection_pending=True)
+        before = self.manager.store.result.read_bytes()
+        exported = load_workbook(io.BytesIO(workbook_bytes(self.manager.store.result, state, histories)))
+        original = load_workbook(io.BytesIO(before))
+        try:
+            sheet = exported[entry["sheet_title"]]
+            self.assertEqual([sheet.cell(2, col).value for col in range(1, 7)],
+                             [original[entry["sheet_title"]].cell(2, col).value for col in range(1, 7)])
+            self.assertIsNone(sheet.cell(2, 7).value)
+            self.assertIsNone(sheet.cell(2, 8).value)
+            self.assertEqual(sheet.cell(2, 9).value, "DB 수정 저장 · 재집계 대기")
+            self.assertEqual(self.manager.store.result.read_bytes(), before)
+        finally:
+            exported.close()
+            original.close()
 
     def test_export_matches_both_overview_layouts_by_heading(self):
         e = self.manager.store.entries()[0][0]

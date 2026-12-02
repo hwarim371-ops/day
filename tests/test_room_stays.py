@@ -431,7 +431,14 @@ class StayIntegration(unittest.TestCase):
             class Collector(FakeCollector):
                 current = "closed"
                 def get_snapshot(self, company):
-                    snapshot = combined(two=self.current)
+                    # This success-path fixture has explicit sold labels for
+                    # both tariffs; a generic booking cutoff is not a sale.
+                    first = {**product(), "statusLabels": ["매진"]}
+                    second = {**product(nights=2, state=self.current),
+                              "statusLabels": ["매진"] if self.current == "closed" else []}
+                    base = view([first, second])
+                    snapshot = combine_stays(base, {1: base, 2: view([first, second], 2)}, DAY, WORDS)
+                    snapshot["occupancy_evidence"] = "verified"
                     return snapshot["url"], snapshot
             def collect():
                 with patch.object(core, "BrowserCollector", Collector):

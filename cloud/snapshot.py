@@ -50,6 +50,7 @@ def legacy_viewer_entry(row, parser_version):
     if (row.get("review_kind", False) is None and not row.get("archived") and not row.get("changed")
             and not row.get("review_recollection_pending") and not row.get("pending_collection")
             and result.get("status") == "정상" and result.get("stale") is True
+            and result.get("counting_eligible") is not False and result.get("pricing_verified") is not False
             and result.get("parser_stale_only") is True and not result.get("superseded")
             and not result.get("legacy") and parser_version and result.get("parser_version")
             and result["parser_version"] != parser_version):
@@ -58,7 +59,7 @@ def legacy_viewer_entry(row, parser_version):
 
 
 def pack(manager):
-    from booking_business import workbook_bytes
+    from booking_business import reviewed_histories, workbook_bytes
     manager.persist()
     manager.store.save_meta()
     state = manager.state()
@@ -67,7 +68,7 @@ def pack(manager):
     state.pop("downloads", None)
     state["job"] = dict(state["job"])
     state["job"].pop("csv", None)
-    history = manager.store.histories()
+    history = reviewed_histories(manager.store.histories(), state["entries"])
     viewer_state = {**state, "entries": [legacy_viewer_entry(row, state["parser_version"]) for row in state["entries"]]}
     values = {
         "db.xlsx": manager.store.db.read_bytes(),

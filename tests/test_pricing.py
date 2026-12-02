@@ -9,7 +9,7 @@ from test_manager import fixture, FakeCollector
 from test_cloud import FakeBridge
 from booking_manager import Manager
 from booking_store import entry_key
-from booking_pricing import nightly_max
+from booking_pricing import nightly_max, nightly_exact
 import naver_room_booking_upgraded as core
 from cloud.runner import execute
 from cloud.snapshot import pack, unpack
@@ -71,6 +71,14 @@ class PriceParsing(unittest.TestCase):
         self.assertEqual(nightly_max(known, confirmed_room=True), 289000)
         for title in ["배치도 확인", "(배치도 확인)", "공지사항 (배치도 확인)"]:
             self.assertIsNone(nightly_max({**known, "title": title}, confirmed_room=True))
+
+    def test_exact_price_rejects_range_and_multiple_unlabelled_prices(self):
+        for value in ["70,000~80,000원", "70,000 ~\n부터\n80,000원", "80,000원\n60,000원"]:
+            self.assertIsNone(nightly_exact(card("A-1", value)))
+        self.assertEqual(nightly_exact(card("A-1", "1박 기준: 60000원")), 60000)
+        self.assertEqual(nightly_exact(card("[2박] A-1", "2박 총액: 120000원")), 60000)
+        for title in ["쿠폰", "A 사이트(A1-A6)", "이용안내"]:
+            self.assertIsNone(nightly_exact(card(title, "", priceAmount=80000, unitEvidence=True), confirmed_room=True))
 
 
 class PricingIntegration(unittest.TestCase):
@@ -151,21 +159,25 @@ class PricingIntegration(unittest.TestCase):
         self.save(price="")
         self.assertEqual(self.m.store.meta["price_policy"][key]["mode"], "auto_max")
 
-    def test_auto_max_uses_own_rooms_only_and_preserves_inventory(self):
+    def test_selected_date_prices_sum_reserved_units_without_rewriting_db(self):
         class PricedCollector(FakeCollector):
+            def get_snapshot(self, company):
+                url, snapshot = super().get_snapshot(company)
+                for item in snapshot["roomCards"]:
+                    amount = 80000 if item["title"] == "A-1" else 90000
+                    item["text"] = item["text"].replace("50000원", f"{amount}원")
+                return url, snapshot
             def get_price_snapshot(self, company):
-                return "https://m.place.naver.com", {"listingStable": True, "roomCards": [
-                    card("A-1", "60000~80000원"), card("A-2", "90000원"),
-                    card("G-1", "300000원"), card("G-2", "350000원"),
-                    card("캠크닉", "999000원"), card("공지사항", "999000원")]}
+                raise AssertionError("undated maximum must not replace selected-date prices")
         self.collect(PricedCollector)
         row = self.m.state()["entries"][0]
-        self.assertEqual(row["price"], "90000")
+        self.assertEqual(row["price"], "5만원")
         self.assertEqual(row["rooms"], ["A-1", "A-2"])
         self.assertEqual(row["result"]["status"], "정상")
         self.assertFalse(row["result"]["stale"])
-        self.assertEqual(row["price_policy"]["mode"], "auto_max")
-        self.assertEqual(self.m.store.history(row["key"])[-1]["revenue"], 90000)
+        self.assertEqual(row["result"]["revenue"], 80000)
+        self.assertEqual([check["price_amount"] for check in row["result"]["room_checks"]], [80000, 90000])
+        self.assertEqual(self.m.store.history(row["key"])[-1]["revenue"], 80000)
         self.save(price="80000")
         self.collect(PricedCollector)
         self.assertEqual(self.m.state()["entries"][0]["price"], "80000")
@@ -184,7 +196,8 @@ class PricingIntegration(unittest.TestCase):
                     card("A-1", "70000~80000원", "", schemaVersion=3,
                          unitEvidence=True, overnightEvidence=False)]}
         self.collect(UntypedCollector)
-        self.assertEqual(self.m.state()["entries"][0]["price"], "80000")
+        self.assertEqual(self.m.state()["entries"][0]["price"], "5만원")
+        self.assertEqual(self.m.state()["entries"][0]["result"]["revenue"], 50000)
 
     def test_price_does_not_turn_partial_room_matching_into_success(self):
         class PartialCollector(FakeCollector):
@@ -196,10 +209,11 @@ class PricingIntegration(unittest.TestCase):
                 return "", {"listingStable": True, "roomCards": [card("A-1", "80000원")]}
         self.collect(PartialCollector)
         row = self.m.state()["entries"][0]
-        self.assertEqual(row["price"], "80000")
+        self.assertEqual(row["price"], "5만원")
         self.assertEqual(row["result"]["missing"], 1)
         self.assertNotEqual(row["result"]["status"], "정상")
-        self.assertEqual(self.m.store.history(row["key"])[-1]["date"], "2026-08-01")
+        self.assertEqual(self.m.store.history(row["key"])[-1]["date"], "2026-11-15")
+        self.assertIsNone(self.m.store.history(row["key"])[-1]["reserved"])
 
     def test_price_save_failure_rolls_back_workbooks_and_policy(self):
         import os
@@ -217,6 +231,142 @@ class PricingIntegration(unittest.TestCase):
         self.assertEqual(self.m.store.result.read_bytes(), result)
         self.assertEqual(self.m.data["results"], state)
         self.assertFalse(self.m.store.meta.get("price_policy"))
+
+    def test_missing_current_price_excludes_all_counts_and_preserves_database(self):
+        class MissingPrice(FakeCollector):
+            def get_snapshot(self, company):
+                url, snapshot = super().get_snapshot(company)
+                snapshot["roomCards"][1]["text"] = snapshot["roomCards"][1]["text"].replace("50000원", "금액 미정")
+                return url, snapshot
+        before = self.m.store.db.read_bytes()
+        self.collect(MissingPrice)
+        row = self.m.state()["entries"][0]
+        self.assertEqual(row["result"]["priced_rooms"], 1)
+        self.assertFalse(row["result"]["counting_eligible"])
+        self.assertFalse(row["result"]["pricing_verified"])
+        self.assertEqual(row["review_kind"], "source")
+        self.assertIsNone(row["result"]["reserved"])
+        self.assertIsNone(row["business_adjustment"])
+        self.assertEqual(self.m.store.db.read_bytes(), before)
+
+    def test_review_saves_unit_prices_only_and_recollects_verified_sum(self):
+        self.collect()
+        row = self.m.state()["entries"][0]
+        self.m.apply({"revision": self.m.state()["revision"], "review_edit": True, "edits": [
+            {**row, "price": "", "price_mode": "auto", "unit_prices": {"A-1": 71000, "A-2": 82000}}]})
+        row = self.m.state()["entries"][0]
+        self.assertTrue(row["review_recollection_pending"])
+        self.assertFalse(row["review_recollection_attempted"])
+        self.assertIsNone(row["business_adjustment"])
+        self.collect()
+        row = self.m.state()["entries"][0]
+        self.assertFalse(row["review_recollection_pending"])
+        self.assertEqual(row["result"]["revenue"], 71000)
+        self.assertEqual(row["result"]["room_checks"][0]["price_source"], "manual")
+        self.assertEqual(row["result"]["room_checks"][0]["observed_price_amount"], 50000)
+        self.assertEqual(self.m.store.history(row["key"])[-1]["revenue"], 71000)
+        with tempfile.TemporaryDirectory() as directory:
+            unpack(pack(self.m), directory)
+            reopened = Manager(directory)
+            self.assertEqual(reopened.state()["entries"][0]["unit_prices"], {"A-1": 71000, "A-2": 82000})
+
+    def test_unit_prices_follow_names_and_reject_invalid_or_unknown_rooms(self):
+        row = self.m.state()["entries"][0]
+        for prices in [{"A-1": -1}, {"A-1": True}, {"missing": 50000}, {"A-1": 1.2}]:
+            with self.assertRaisesRegex(ValueError, "객실별 금액"):
+                self.save(unit_prices=prices)
+        self.save(unit_prices={"A-1": 60000, "A-2": 70000})
+        self.save(rooms=["A-1"], unit_prices={"A-1": 60000})
+        self.assertEqual(self.m.state()["entries"][0]["unit_prices"], {"A-1": 60000})
+        self.save(unit_prices={})
+        self.assertEqual(self.m.state()["entries"][0]["unit_prices"], {})
+
+    def test_saved_review_stays_pending_when_site_is_closed_without_room_verification(self):
+        row = self.m.state()["entries"][0]
+        self.m.apply({"revision": self.m.state()["revision"], "review_edit": True, "edits": [
+            {**row, "price_mode": "manual", "price": "60000"}]})
+        class ClosedCollector(FakeCollector):
+            def get_snapshot(self, company):
+                return "https://m.place.naver.com", {"occupancy_evidence": "closed", "occupancy_issue": "휴장 확인", "roomCards": []}
+        self.collect(ClosedCollector)
+        row = self.m.state()["entries"][0]
+        self.assertTrue(row["review_recollection_pending"])
+        self.assertTrue(row["review_recollection_attempted"])
+        self.assertFalse(row["result"]["counting_eligible"])
+
+    def test_manual_list_keeps_names_but_new_physical_room_requires_review(self):
+        self.save(room_authority="manual", price="50000", price_mode="manual")
+        class AddedRoom(FakeCollector):
+            def get_snapshot(self, company):
+                url, snapshot = super().get_snapshot(company)
+                for index, item in enumerate(snapshot["roomCards"], 1):
+                    item.update(itemKey=f"product:/booking/3/bizes/777/items/{index}", schemaVersion=3,
+                                unitEvidence=True, overnightEvidence=True)
+                snapshot["roomCards"].append({"title": "A-3", "text": "A-3\n캠핑사이트\n최소 1박\n50000원",
+                    "itemKey": "product:/booking/3/bizes/777/items/5", "schemaVersion": 3,
+                    "unitEvidence": True, "overnightEvidence": True})
+                return url, snapshot
+        before = self.m.store.db.read_bytes()
+        self.collect(AddedRoom)
+        row = self.m.state()["entries"][0]
+        self.assertEqual(row["rooms"], ["A-1", "A-2"])
+        self.assertEqual(row["proposal"]["added"], ["A-3"])
+        self.assertEqual(row["review_kind"], "inventory")
+        self.assertFalse(row["result"]["counting_eligible"])
+        self.assertEqual(self.m.store.db.read_bytes(), before)
+
+    def test_manual_list_cannot_hide_new_grouped_booking_product(self):
+        self.save(room_authority="manual", price="50000", price_mode="manual")
+        identity = "product:/booking/3/bizes/777/items/5"
+        class AddedGroup(FakeCollector):
+            def get_snapshot(self, company):
+                url, snapshot = super().get_snapshot(company)
+                snapshot["roomCards"].append({"title": "C 사이트(C1-C4)", "text": "C 사이트(C1-C4)\n캠핑사이트\n최소 1박\n50000원",
+                    "itemKey": identity, "schemaVersion": 3, "unitEvidence": True, "overnightEvidence": True})
+                return url, snapshot
+        before = self.m.store.db.read_bytes()
+        self.collect(AddedGroup)
+        row = self.m.state()["entries"][0]
+        self.assertEqual(row["rooms"], ["A-1", "A-2"])
+        self.assertEqual([item["title"] for item in row["proposal"]["review"]], ["C 사이트(C1-C4)"])
+        self.assertEqual(row["review_kind"], "inventory")
+        self.assertFalse(row["result"]["counting_eligible"])
+        self.assertEqual(self.m.store.db.read_bytes(), before)
+        # An explicit owner's exclusion remains different from implicit manual-list filtering.
+        self.m.store.meta.setdefault("room_rules", {}).setdefault(row["company_id"], {})[identity] = {"mode": "exclude"}
+        self.collect(AddedGroup)
+        row = self.m.state()["entries"][0]
+        self.assertEqual(row["result"]["status"], "정상")
+        self.assertTrue(row["result"]["counting_eligible"])
+
+    def test_manual_list_keeps_new_room_type_in_review(self):
+        self.save(room_authority="manual", price="50000", price_mode="manual")
+        class AddedType(FakeCollector):
+            def get_snapshot(self, company):
+                url, snapshot = super().get_snapshot(company)
+                snapshot["roomCards"].append({"title": "가든 카라반", "text": "가든 카라반\n카라반\n최소 1박\n50000원",
+                    "itemKey": "product:/booking/3/bizes/777/items/5", "schemaVersion": 3,
+                    "unitEvidence": True, "overnightEvidence": True, "occupancyScope": "room_type"})
+                return url, snapshot
+        self.collect(AddedType)
+        row = self.m.state()["entries"][0]
+        self.assertEqual([item["title"] for item in row["proposal"]["review"]], ["가든 카라반"])
+        self.assertEqual(row["review_kind"], "inventory")
+        self.assertFalse(row["result"]["counting_eligible"])
+
+    def test_latest_source_error_excludes_previous_verified_result(self):
+        self.collect()
+        before = self.m.state()["entries"][0]["result"]
+        class FailedCollector(FakeCollector):
+            def get_snapshot(self, company):
+                raise RuntimeError("원본 접근 실패")
+        self.collect(FailedCollector)
+        row = self.m.state()["entries"][0]
+        self.assertFalse(row["result"]["counting_eligible"])
+        self.assertIsNone(row["result"]["revenue"])
+        self.assertEqual(row["result"]["previous_verified"]["reserved"], before["reserved"])
+        self.assertEqual(row["review_kind"], "source")
+        self.assertIsNone(row["business_adjustment"])
 
 
 if __name__ == "__main__":

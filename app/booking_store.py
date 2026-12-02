@@ -179,8 +179,7 @@ class Store:
                 items = core.read_result_history_from_ws(wb[entry.sheet_title]) if entry.sheet_title in wb.sheetnames else []
                 rows = [{"date": v["date_text"], "reserved": v["reserved"], "total": v["total"],
                      "rate": v["reserved"] / v["total"] if v["total"] else None,
-                     "price": v["price"], "revenue": (v["reserved"] * exact_price(v["price"]))
-                     if v["reserved"] is not None and exact_price(v["price"]) is not None else None,
+                     "price": v["price"], "revenue": v.get("revenue"),
                      **{field: v[field] for field in ("occupancy_evidence", "observation_reason", "raw_observation")
                         if field in v}} for v in items]
                 histories[entry_key(entry)] = annotate_history(rows)
@@ -245,6 +244,13 @@ class Store:
                     raise ValueError("객실 목록의 확인 기준을 선택해 주세요.")
                 values = {**asdict(by_key[key]), "rooms": edit.get("rooms")} if key and edit.get("rooms_only") else edit
                 entry = validate_entry(values, row)
+                if "unit_prices" in edit:
+                    prices = edit["unit_prices"]
+                    if not isinstance(prices, dict) or any(
+                            not isinstance(room, str) or room not in entry.rooms
+                            or type(amount) is not int or not 0 < amount <= 100000000
+                            for room, amount in prices.items()):
+                        raise ValueError("객실별 금액은 등록된 객실명과 1원 이상의 정수로 입력해 주세요.")
                 if edit.get("room_authority") == "manual" and not entry.rooms:
                     raise ValueError("확정할 객실명을 하나 이상 입력해 주세요.")
                 if key:
@@ -300,10 +306,17 @@ class Store:
                         inactive = self.meta.setdefault("auto_inactive_rooms", {}).pop(key, None)
                         if inactive:
                             self.meta["auto_inactive_rooms"][new_key] = inactive
+                        unit_prices = self.meta.setdefault("unit_prices", {}).pop(key, None)
+                        if unit_prices:
+                            self.meta["unit_prices"][new_key] = unit_prices
                         pricing = self.meta.setdefault("price_policy", {}).pop(key, None)
                         if pricing:
                             self.meta["price_policy"][new_key] = pricing
                 for edit, key in zip(edits, touched):
+                    entry = next(e for e in final if entry_key(e) == key)
+                    unit_prices = self.meta.setdefault("unit_prices", {})
+                    prices = edit.get("unit_prices", unit_prices.get(key, {}))
+                    unit_prices[key] = {room: amount for room, amount in prices.items() if room in entry.rooms}
                     if "region" in edit and not edit.get("rooms_only"):
                         self.meta["regions"][key] = str(edit["region"])[:150]
                     authority = edit.get("room_authority")
@@ -331,7 +344,7 @@ class Store:
                     for key, record in _price_rows.items():
                         entry = replacement[key]
                         amount = exact_price(entry.price)
-                        revenue = record["reserved"] * amount if amount is not None else None
+                        revenue = record.get("_price_revenue", record["reserved"] * amount if amount is not None else None)
                         if entry.sheet_title in result_wb.sheetnames:
                             history = result_wb[entry.sheet_title]
                             for row in range(2, history.max_row + 1):

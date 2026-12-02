@@ -1,9 +1,9 @@
-"""Reconcile sale inventory, retaining absent units for automatic restoration."""
+"""Plan inventory changes for review, preserving evidence for absent units."""
 import re
 from collections import Counter
 from difflib import SequenceMatcher
 
-from room_classifier import classify, item_key, normalize, partition
+from room_classifier import classify, grouped_room_inventory, item_key, normalize, partition
 from naver_room_booking_upgraded import choose_best_room_card, normalize_name
 
 
@@ -85,7 +85,7 @@ def plan_changes(rooms, snapshot, rules, bindings, *, manual=False, split=False,
                 next_rooms.append(name if manual else title)
             else:
                 next_rooms.append(name)
-        elif excluded and not manual:
+        elif excluded and not manual and not grouped_room_inventory(name):
             noise.append({"title": name, "reason": excluded[0]["reason"]})
         else:
             next_rooms.append(name)
@@ -183,13 +183,13 @@ def plan_changes(rooms, snapshot, rules, bindings, *, manual=False, split=False,
     if noise:
         reasons.append(f"DB 비객실 후보 {len(noise)}개")
     if inactive_new:
-        reasons.append(f"현재 판매목록 미노출 {len(inactive_new)}개 임시 보관 · 재등장 시 자동 복원")
+        reasons.append(f"현재 판매목록 미노출 {len(inactive_new)}개 · DB 제외 후보")
     if verified_withdrawal:
         reasons.append("날짜 미지정 목록 미노출 · 날짜 지정/미지정 상세가 업체 목록으로 돌아감")
     elif check_withdrawals:
         reasons.append("기존 보관 수와 합산한 자동 보관 한도 초과 · 상품별 날짜 미지정 판매목록·상세 확인 필요")
     if restored:
-        reasons.append(f"다시 판매되는 객실 {len(restored)}개 자동 복원")
+        reasons.append(f"다시 판매되는 객실 {len(restored)}개 · DB 추가 후보")
     if automatic_exclusions:
         reasons.append(f"공지·혜택·비숙박 {len(automatic_exclusions)}개 제외")
     if selected_exclusions:

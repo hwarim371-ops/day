@@ -232,10 +232,11 @@ class QueueTests(unittest.TestCase):
         # An extra candidate needs a DB decision, while a missing manual room needs a fresh source read.
         job = self.run_daily()
         self.assertEqual(job["change_review"], {
-            "pending": 7, "auto_handled": 3, "needs_action": 1, "collection_failed": 3, "new": 0})
-        self.assertIn("변경 점검 7건 중 자동 처리 3건", job["message"])
+            "pending": 7, "auto_handled": 2, "needs_action": 2, "collection_failed": 3, "new": 0})
+        self.assertIn("변경 점검 7건 중 자동 처리 2건", job["message"])
         self.assertEqual(self.visited[0], self.entries[1].company_id)
-        self.assertEqual(self.manager.store.entries()[0][2].rooms, ["A-1", "A-2", "A-3"])
+        self.assertEqual(self.manager.store.entries()[0][2].rooms, ["A-1", "A-2"])
+        self.assertEqual(self.manager.data["proposals"][self.keys[2]]["proposed"], ["A-1", "A-2", "A-3"])
         self.assertEqual(self.manager.store.entries()[0][6].rooms, ["A-1", "A-2"])
         manual = self.manager.data["proposals"][self.keys[6]]
         result = self.manager.data["results"][self.keys[6]]
@@ -251,10 +252,10 @@ class QueueTests(unittest.TestCase):
             self.assertFalse(p["safe"])
             self.assertTrue(p["review_reason"])
         pending = [r for r in self.manager.state()["entries"] if manager.needs_change_review(r)]
-        self.assertEqual(len(pending), 4)
+        self.assertEqual(len(pending), 5)
         job = self.run_daily()
         self.assertEqual(job["change_review"], {
-            "pending": 4, "auto_handled": 0, "needs_action": 1, "collection_failed": 3, "new": 0})
+            "pending": 5, "auto_handled": 0, "needs_action": 2, "collection_failed": 3, "new": 0})
         self.assertEqual(len(self.manager.store.history(self.keys[2])), 1)
 
     def test_empty_queue_reports_new_and_respects_published_queue_after_upgrade(self):
@@ -282,7 +283,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual((row["proposal"]["removed"], row["proposal"]["review"]), ([], []))
         self.assertEqual(old["proposed"], entry.rooms[:1])
 
-    def test_package_review_resolves_inventory_without_storing_an_occupancy_rate(self):
+    def test_package_only_inventory_stays_in_review_until_physical_units_are_verified(self):
         from test_inventory_evidence import offer
         names = ["가든 카라반", "언덕 카라반"]
         key = self.keys[0]
@@ -293,10 +294,10 @@ class QueueTests(unittest.TestCase):
         source["roomCards"] = [offer(names[0], 1), package, offer(names[1], 3)]
         self.manager.data["proposals"][key] = {"changed": True, "added": [package["title"]]}
         job = self.run_daily()
-        self.assertEqual(job["change_review"]["auto_handled"], 1)
+        self.assertEqual(job["change_review"]["auto_handled"], 0)
         row = self.manager.state()["entries"][0]
-        self.assertIsNone(row["review_kind"])
-        self.assertFalse(manager.needs_change_review(row))
+        self.assertEqual(row["review_kind"], "source")
+        self.assertTrue(manager.needs_change_review(row))
         self.assertTrue(row["result"]["inventory_verified"])
         self.assertIsNone(row["result"]["reserved"])
         self.assertIsNone(self.manager.store.history(key)[-1]["rate"])
@@ -321,7 +322,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(len(self.visited), 1)
         self.assertEqual(self.manager.data["proposals"][self.keys[1]]["added"], ["이전 후보"])
 
-    def test_later_closure_preserves_verified_same_day_revenue(self):
+    def test_later_closure_preserves_history_but_excludes_current_count(self):
         source = self.views[self.entries[0].company_id]
         for card in source["roomCards"]:
             card["statusLabels"] = ["예약완료"]
@@ -334,10 +335,11 @@ class QueueTests(unittest.TestCase):
         self.run_daily()
         self.assertEqual(self.manager.store.history(self.keys[0])[-1], before)
         result = self.manager.data["results"][self.keys[0]]
-        self.assertEqual((result["reserved"], result["occupancy_evidence"]), (2, "verified"))
-        self.assertEqual(result["later_observation"]["occupancy_evidence"], "closed")
+        self.assertEqual((result["reserved"], result["occupancy_evidence"]), (None, "closed"))
+        self.assertEqual(result["previous_verified"]["reserved"], 2)
+        self.assertFalse(result["counting_eligible"])
 
-    def test_unconfirmed_full_occupancy_alone_is_not_a_db_change(self):
+    def test_unconfirmed_full_occupancy_is_excluded_and_requires_source_review(self):
         source = self.views[self.entries[0].company_id]
         for card in source["roomCards"]:
             card["statusLabels"] = ["예약마감"]
@@ -346,9 +348,9 @@ class QueueTests(unittest.TestCase):
         row = self.manager.state()["entries"][0]
         self.assertIsNone(row["result"]["reserved"])
         self.assertEqual(row["result"]["raw_observation"]["closed"], 2)
-        self.assertFalse(manager.needs_change_review(row))
+        self.assertTrue(manager.needs_change_review(row))
         self.assertTrue(manager.needs_change_review({**row, "changed": True}))
-        self.assertEqual(job["change_review"]["new"], 0)
+        self.assertEqual(job["change_review"]["new"], 1)
         self.assertEqual(job["issues"], 1)
         history = self.manager.store.history(self.keys[0])
         self.assertEqual(len(history), 1)

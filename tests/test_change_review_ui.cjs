@@ -3,9 +3,9 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const app = fs.readFileSync('app/web/app.js','utf8');
 const ctx = vm.createContext({$: () => ({value:'2026-12-02'}), data:{revision:'rev',parser_version:'verified'},
-  kinds:{collect:'예약현황 수집'},reviewDrafts:new Map()});
+  pendingReview:null,kinds:{collect:'예약현황 수집'},reviewDrafts:new Map()});
 for (const [start,end] of [['function normal(', 'function badge('], ['function reviewEntries(', 'function visibleReviews('],
-    ['function jobTitle(', 'function renderJobs(']]) {
+    ['function jobTitle(', 'function renderJobs('], ['function reviewInventory(', 'function openReviewEditor(']]) {
   vm.runInContext(app.slice(app.indexOf(start),app.indexOf(end,app.indexOf(start))),ctx);
 }
 const completed = {state:'issues',kind:'collect',scheduled_date:'2026-12-02',retry_count:1,
@@ -27,17 +27,17 @@ assert.equal(ctx.needsAttention({...closed,proposal:{changed:true}}),true);
 assert.equal(ctx.needsAttention({...closed,result:{...closed.result,occupancy_evidence:'unknown'}}),true);
 const outdated = {result:{status:'정상',date:'2026-12-01',stale:true,parser_stale_only:true}};
 assert.equal(ctx.status(outdated)[0],'판독 기준 갱신 · 재수집 예정');
-assert.equal(ctx.needsAttention(outdated),false);
+assert.equal(ctx.needsAttention(outdated),true);
 assert.equal(ctx.needsAttention({result:{status:'정상',stale:true}}),true);
 assert.equal(ctx.needsAttention({...outdated,proposal:{changed:true}}),true);
 assert.equal(ctx.needsAttention({...outdated,result:{...outdated.result,status:'오류: timeout'}}),true);
 assert.equal(ctx.normal(outdated),false);
 ctx.data.entries=[...Array.from({length:53},(_,i)=>({...outdated,key:String(i)})),
   ...Array.from({length:7},(_,i)=>({key:'review-'+i,changed:true}))];
-assert.equal(ctx.reviewEntries().length,7);
+assert.equal(ctx.reviewEntries().length,60);
 const weak = {result:{status:'예약마감 관측 · 실제 매진 미확인',occupancy_evidence:'unknown',
   raw_observation:{closed:3,total:3},missing:0,matched:3,date:'2026-12-02'}};
-assert.equal(ctx.needsAttention(weak),false); assert.equal(ctx.status(weak)[0], weak.result.status);
+assert.equal(ctx.needsAttention(weak),true); assert.equal(ctx.status(weak)[0], weak.result.status);
 for (const changed of [{...weak,changed:true}, {...weak,proposal:{changed:true}},
     {...weak,result:{...weak.result,stale:true}}, {...weak,result:{...weak.result,missing:1}},
     {...weak,result:{...weak.result,raw_observation:null}}]) assert.equal(ctx.needsAttention(changed),true);
@@ -47,7 +47,7 @@ assert.equal(ctx.proposalReady({proposal:{...proposal,verified_change:true}}),tr
 assert.equal(ctx.proposalReady({proposal:{...proposal,verified_change:true,error:'오류'}}),false);
 console.log('PASS published review counts, scheduled recovery label, unknown results, confirmed closures and guarded candidate approval');
 
-const item = (key, extra) => ({key,major:'캠핑장',sheet_title:key,company_id:'1',rooms:['A'],...extra});
+const item = (key, extra) => ({key,major:'캠핑장',sheet_title:key,company_id:'1',rooms:['A'],...extra,...(extra?.result ? {result:{counting_eligible:true,pricing_verified:true,...extra.result}} : {})});
 const inventory = item('new_room',{review_kind:'inventory',proposal:{...proposal,verified_change:true},result:{status:'신규 객실 2개 확인 필요'}});
 const source = item('read_again',{review_kind:'source',proposal:{...proposal,verified_change:true},result:{status:'조회 날짜 미확인'}});
 assert.equal(ctx.proposalReady(inventory),true);
@@ -62,7 +62,7 @@ assert.equal(ctx.reviewKind(item('nonroom',{proposal:{changed:true,added:['쿠�
 assert.equal(ctx.reviewKind(item('unknown_shop',{proposal:{changed:true,review:[{title:'unknown'}]},result:{status:'객실명 매칭 실패',matched:0}})),'source');
 assert.equal(ctx.reviewKind(item('duplicate',{result:{status:'객실 배정 중복'}})),'inventory');
 const typeOnly = item('type',{result:{status:'실별 수량 미확인',occupancy_evidence:'unknown',occupancy_scope:'room_type',inventory_verified:true,missing:0}});
-assert.equal(ctx.needsAttention(typeOnly),false);
+assert.equal(ctx.needsAttention(typeOnly),true);
 assert.equal(ctx.needsAttention({...typeOnly,result:{...typeOnly.result,missing:1}}),true);
 assert.equal(ctx.status(typeOnly)[0],'객실 유형 기준 · 실별 예약 미확인');
 
@@ -73,7 +73,7 @@ assert.equal(ctx.status(typeOnly)[0],'객실 유형 기준 · 실별 예약 미�
     return nodes.get(key);
   };
   Object.assign(ctx,{$:node, $$:()=>[], reviewItems:()=>[], reviewComparison:()=>'', reviewSelected:new Set(),
-    esc:String,icon:()=>'',URLSearchParams,
+    esc:String,money:value=>String(value),icon:()=>'',URLSearchParams,
     empty:message=>message, proposalSignature:'', reviewFilter:'all',guarded:fn=>fn,
     start:async (...args)=>calls.push(JSON.parse(JSON.stringify(args)))});
   ctx.data.entries=[inventory,source,{...inventory,key:'cleared',review_kind:null}];
@@ -117,7 +117,7 @@ assert.equal(ctx.status(typeOnly)[0],'객실 유형 기준 · 실별 예약 미�
   assert.equal(node('#applyAndCollect').disabled,true);
   scope.value='all';
   ctx.updateReviewControls();
-  assert.equal(node('#batchCollectLabel').textContent,'일괄 재수집 (2)');
+  assert.equal(node('#batchCollectLabel').textContent,'일괄 재집계 (2)');
   assert.equal(node('#applyAndCollect').disabled,false);
 
   const saved = item('saved-only',{review_kind:null,review_recollection_pending:true});
@@ -133,7 +133,7 @@ assert.equal(ctx.status(typeOnly)[0],'객실 유형 기준 · 실별 예약 미�
   assert.deepEqual(Array.from(ctx.visibleReviews(),e=>e.key),keys.slice(0,2));
   ctx.renderChanges();
   assert.match(node('#changeList').innerHTML,/data-proposal="saved-only"/);
-  assert.match(node('#changeList').innerHTML,/재수집 대기/);
+  assert.match(node('#changeList').innerHTML,/재집계 대기/);
   assert.doesNotMatch(node('#changeList').innerHTML,/data-proposal="deleted"/);
   node('#checkin').value='2026-12-31';
   const originUrl=new URL(ctx.reviewSourceUrl(saved));
@@ -178,14 +178,14 @@ assert.equal(ctx.status(typeOnly)[0],'객실 유형 기준 · 실별 예약 미�
 
   scope.value='saved';
   ctx.updateReviewControls();
-  assert.equal(node('#batchCollectLabel').textContent,'일괄 재수집 (2)');
+  assert.equal(node('#batchCollectLabel').textContent,'일괄 재집계 (2)');
   assert.equal(node('#applyAndCollect').disabled,false);
   await node('#applyAndCollect').onclick();
   assert.deepEqual(calls.splice(0),[['collect',keys.slice(0,2),false,{change_review:true,review_batch:true}]]);
 
   scope.value='all';
   ctx.updateReviewControls();
-  assert.equal(node('#batchCollectLabel').textContent,'일괄 재수집 (4)');
+  assert.equal(node('#batchCollectLabel').textContent,'일괄 재집계 (4)');
   assert.equal(node('#applyAndCollect').disabled,false);
   const draft = {rooms:'C1\nC2',revision:'rev'};
   ctx.reviewDrafts.set(draftOnly.key,draft);
@@ -238,7 +238,7 @@ assert.equal(ctx.status(typeOnly)[0],'객실 유형 기준 · 실별 예약 미�
     ctx.data.entries[0].review_recollection_pending = false;
   };
   await assert.rejects(node('#applyAndCollect').onclick(), /재수집 대기 상태가 변경됨/);
-  assert.equal(node('#batchCollectLabel').textContent,'일괄 재수집 (3)');
+  assert.equal(node('#batchCollectLabel').textContent,'일괄 재집계 (3)');
 
   let savedNotice;
   Object.assign(ctx,{pendingReview:null,view:'changes',toast:message=>{savedNotice=message;},refresh:async()=>{},
@@ -249,11 +249,11 @@ assert.equal(ctx.status(typeOnly)[0],'객실 유형 기준 · 실별 예약 미�
   ctx.reviewDrafts.set('read_again',{rooms:'A\nB1\nB2',revision:'rev'});
   await node('#applyChanges').onclick();
   assert.deepEqual(calls.splice(0),[['/api/apply',{revision:'rev',edits:[{
-    ...source,rooms:'A\nB1\nB2',rooms_only:true,room_authority:'manual',from_proposal:false,
+    ...source,rooms:['A','B1','B2'],price:'',price_mode:'auto',unit_prices:{},room_authority:'manual',from_proposal:false,
   }],force_manual:false,review_edit:true,collect_after:false}]]);
   assert.equal(ctx.reviewDrafts.has('read_again'),false);
   assert.equal(scope.value,'saved');
-  assert.match(savedNotice,/재수집 대상 1개/);
+  assert.match(savedNotice,/재집계 대상 1개 분류/);
   console.log('PASS saved queue visibility, filtered selection, empty states, draft guard, manual save and single batch dispatch');
 
   const dbRooms = Array.from({length:34},(_,i)=>'객실 '+(i+1));
@@ -268,6 +268,7 @@ assert.equal(ctx.status(typeOnly)[0],'객실 유형 기준 · 실별 예약 미�
   ctx.openDialog=(title,body,actions)=>{
     dialog={title,body,actions};
     node('#reviewRoomNames').value=body.match(/<textarea[^>]*id="reviewRoomNames"[^>]*>([^<]*)<\/textarea>/)?.[1] ?? '';
+    node('#reviewBasePrice').value=body.match(/id="reviewBasePrice"[^>]*value="([^"]*)"/)?.[1] ?? '';
     node('#reviewRemovalConfirmed').checked=false;
   };
   const partialDecisions=partial.item_groups.room.map(row=>({...row,mode:'include'}));
@@ -316,7 +317,73 @@ assert.equal(ctx.status(typeOnly)[0],'객실 유형 기준 · 실별 예약 미�
   node('#reviewRemovalConfirmed').checked=true;
   await confirmSave();
   assert.deepEqual(calls.splice(0),[['/api/apply',{revision:'rev',review_edit:true,
-    edits:[{key:partial.key,rooms:offered,rooms_only:true,room_authority:'manual',from_proposal:false}],collect_after:false}]]);
+    edits:[{...partial,rooms:offered,price:'',price_mode:'auto',unit_prices:{},room_authority:'manual',from_proposal:false}],collect_after:false}]]);
   assert.equal(ctx.reviewDrafts.size,0);
   console.log('PASS partial source catalogs open the full DB, and saving a closed draft still requires explicit removal confirmation');
+
+  const rangedRooms = ['A 사이트 (A1-A6)','B 사이트 (B1-B2)','C 사이트 (C1-C4)','D 사이트 (D1-D7)','E 사이트 (E1-E2)'];
+  const grouped = {...source,rooms:rangedRooms,price:'100000',price_policy:{mode:'auto_max'},unit_prices:{},
+    review_recollection_pending:true,review_recollection_attempted:true,result:{status:'예약 원본 확인 실패',date:'2026-12-02'},
+    room_inventory:rangedRooms.map((room,i)=>({room,count:[6,2,4,7,2][i],units:Array.from({length:[6,2,4,7,2][i]},(_,n)=>'ABCDE'[i]+(n+1))}))};
+  ctx.data.entries=[grouped];
+  assert.equal(ctx.reviewInventory(grouped).count,21);
+  assert.match(ctx.reviewAction(grouped).title,/재집계 확인 실패/);
+  assert.match(ctx.reviewAction(grouped).action,/예약 원본 확인 실패/);
+  ctx.openReviewEditor(grouped);
+  assert.equal(node('#reviewBasePrice').value,'');
+  assert.match(node('#reviewInventoryHint').innerHTML,/21개 후보/);
+  node('#expandReviewRooms').onclick();
+  assert.equal(node('#reviewRoomNames').value.split('\n').length,21);
+  assert.equal(node('#reviewRemovalConfirmed').checked,false);
+  assert.equal(calls.length,0);
+  node('#reviewBasePrice').value='50000';
+  node('#reviewBasePrice').oninput();
+  node('#reviewRoomPrices').oninput({target:{dataset:{reviewRoom:'A1'},value:'65,000'}});
+  assert.equal(ctx.reviewDrafts.get(grouped.key).unit_prices.A1,'65,000');
+  node('#reviewRemovalConfirmed').checked=true;
+  const saveGrouped=dialog.actions.find(([label])=>label==='DB 수정 저장')[1];
+  ctx.api=async()=>{throw new Error('저장 실패');};
+  await assert.rejects(saveGrouped(),/저장 실패/);
+  assert.equal(ctx.reviewDrafts.get(grouped.key).rooms.split('\n').length,21);
+  assert.equal(ctx.reviewDrafts.get(grouped.key).unit_prices.A1,'65,000');
+  ctx.api=async(path,body)=>{calls.push(JSON.parse(JSON.stringify([path,body])));return {keys:[grouped.key]};};
+  await saveGrouped();
+  const savedEdit=calls.pop()[1];
+  assert.equal(savedEdit.collect_after,false);
+  assert.equal(savedEdit.review_edit,true);
+  assert.equal(savedEdit.edits[0].rooms.length,21);
+  assert.equal(savedEdit.edits[0].price_mode,'manual');
+  assert.equal(savedEdit.edits[0].price,'50000');
+  assert.deepEqual(savedEdit.edits[0].unit_prices,{A1:65000});
+  assert.equal(ctx.reviewDrafts.size,0);
+  assert.throws(()=>ctx.reviewEdit(grouped,{rooms:'A1',price:'',unit_prices:{A1:'-5'}}),/원 단위/);
+  const automatic=ctx.reviewEdit(grouped,{rooms:'A1',price:'',unit_prices:{}});
+  assert.equal(automatic.price_mode,'auto');
+  assert.equal(automatic.price,'');
+  console.log('PASS grouped inventory expands only on request, price edits persist on failure, save never recollects, and auto prices are not silently confirmed');
+  assert.equal(ctx.reviewDefaultPrice({...grouped,price:'5만원',price_amount:50000,price_policy:{mode:'manual'}}),'50000');
+  for(const invalid of ['0','100000001','-1']) assert.throws(()=>ctx.reviewPriceInput(invalid),/원 단위/);
+  assert.equal(ctx.reviewPriceInput('100000000'),100000000);
+  const originalData=ctx.data;
+  ctx.data=null;
+  assert.doesNotThrow(()=>ctx.renderChanges());
+  assert.doesNotThrow(()=>ctx.updateReviewControls());
+  assert.equal(ctx.reviewEntries().length,0);
+  vm.runInContext(app.slice(app.indexOf('function renderSummary('),app.indexOf('const historyDay =')),ctx);
+  assert.doesNotThrow(()=>ctx.renderSummary());
+  vm.runInContext(app.slice(app.indexOf('function setInitialLoading('),app.indexOf('function showView(')),ctx);
+  const enabled={disabled:false},disabled={disabled:true};
+  ctx.$$=()=>[enabled,disabled];
+  ctx.initialControls=null;
+  node('main').setAttribute=()=>{};
+  ctx.setInitialLoading(true);
+  assert.equal(enabled.disabled,true);assert.equal(disabled.disabled,true);
+  ctx.setInitialLoading(true);
+  ctx.setInitialLoading(false);
+  assert.equal(enabled.disabled,false);assert.equal(disabled.disabled,true);
+  ctx.data=originalData;
+  ctx.$$=()=>[];
+  console.log('PASS first-load navigation and direct filter renders stay safe, action states restore, legacy prices normalize, and input bounds match the server');
+
+
 })().catch(error=>{console.error(error);process.exitCode=1;});

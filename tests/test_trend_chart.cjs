@@ -84,7 +84,7 @@ test('zero is a chart point, unpriced or invalid dates are gaps, and isolated va
   assert.match(ctx.trendPointLabel(undefined,iso('2026-11-28'),'rate'), /2026-11-28.*정상 수집 기록 없음/);
 });
 
-test('unknown and closed are unplotted, legacy full remains separate, and a later unknown cannot replace a verified record', () => {
+test('unknown and closed are unplotted, legacy full remains separate, and a later failed attempt excludes the earlier same-day result', () => {
   const requested = range([
     point('2026-11-25',{reserved:2,total:2,occupancy_evidence:undefined}),
     point('2026-11-26',{occupancy_evidence:'closed'}),
@@ -92,26 +92,26 @@ test('unknown and closed are unplotted, legacy full remains separate, and a late
     point('2026-11-28'),
     point('2026-11-28',{occupancy_evidence:'unknown'}),
   ],7,'2026-12-01');
-  assert.deepEqual(Array.from(ctx.trendSeries(requested,'rate').values, sample => sample.kind), ['legacy','verified']);
+  assert.deepEqual(Array.from(ctx.trendSeries(requested,'rate').values, sample => sample.kind), ['legacy']);
   assert.equal(ctx.trendSeries(requested,'rate').segments.length,0);
   assert.match(ctx.trendPointLabel(requested.points[1],iso('2026-11-26'),'rate'), /영업 제외 확인/);
   assert.match(ctx.trendPointLabel(requested.points[2],iso('2026-11-27'),'rate'), /마감 관측 2\/2 · 실제 매진 미확인 · 선택 날짜의 매진 근거 부족/);
   assert.match(ctx.trendPointLabel(requested.points[0],iso('2026-11-25'),'rate'), /전체 마감 표시/);
 });
 
-test('company chart breaks lines across partial coverage and shows metric-specific denominators', () => {
+test('company chart excludes incomplete room or price coverage from both totals', () => {
   const records = [
     [point('2026-11-27',{reserved:0,total:2,revenue:0}),point('2026-11-28',{revenue:null}),point('2026-11-29')],
     [point('2026-11-28'),point('2026-11-29')],
   ].map(ctx.cleanHistory);
   const group = ctx.groupHistory(records,'raw');
   const requested = ctx.historyWindow(group,7,'2026-12-01');
-  assert.deepEqual(Array.from(ctx.trendSeries(requested,'rate').values, sample => sample.kind), ['partial','verified','verified']);
-  assert.deepEqual(Array.from(ctx.trendSeries(requested,'revenue').values, sample => sample.kind), ['partial','partial','verified']);
-  assert.equal(ctx.trendSeries(requested,'rate').segments.length,1);
+  assert.deepEqual(Array.from(ctx.trendSeries(requested,'rate').values, sample => sample.kind), ['verified']);
+  assert.deepEqual(Array.from(ctx.trendSeries(requested,'revenue').values, sample => sample.kind), ['verified']);
+  assert.equal(ctx.trendSeries(requested,'rate').segments.length,0);
   assert.equal(ctx.trendSeries(requested,'revenue').segments.length,0);
-  assert.match(ctx.trendPointLabel(group[0],group[0].stamp,'rate'), /마감 0\/2객실.*부분 집계 1\/2분류/);
-  assert.match(ctx.trendPointLabel(group[1],group[1].stamp,'revenue'), /부분 집계 1\/2분류/);
+  assert.match(ctx.trendPointLabel(group[0],group[0].stamp,'rate'), /가동률 확인값 없음.*캠핑장 집계 제외 · 객실 1\/2분류/);
+  assert.match(ctx.trendPointLabel(group[1],group[1].stamp,'revenue'), /캠핑장 집계 제외.*금액 1\/2분류/);
 });
 
 test('comparable legacy observations have measured segments and a separate missing-day guide', () => {
@@ -146,15 +146,14 @@ test('known closure, unknown record, missing metric, or changing capacity blocks
   assert.equal(ctx.trendSeries(changedBasis,'rate').guides.length,0);
 });
 
-test('company chart only joins consecutive partial observations with the same actual cohort', () => {
+test('company chart never joins incomplete campground observations', () => {
   const histories = [
     [point('2026-11-14'),point('2026-11-15'),point('2026-11-19')],
     [point('2026-11-16'),point('2026-11-17')],
   ].map(ctx.cleanHistory);
   const model = ctx.trendSeries(ctx.historyWindow(ctx.groupHistory(histories,'raw'),6,'2026-11-19'),'rate');
-  assert.deepEqual(Array.from(model.segments, ([a,b,style]) => [a.date,b.date,style]), [
-    ['2026-11-14','2026-11-15','partial'], ['2026-11-16','2026-11-17','partial'],
-  ]);
+  assert.equal(model.values.length,0);
+  assert.equal(model.segments.length,0);
   assert.equal(model.guides.length,0);
 });
 
@@ -166,7 +165,7 @@ test('company history retains an attempted unknown category and its reason on a 
   const [day] = ctx.groupHistory(histories,'raw');
   assert.equal(day.observed,1);
   assert.equal(day.unknownCount,1);
-  assert.match(ctx.trendPointLabel(day,day.stamp,'rate'), /부분 집계 1\/2분류.*수집했으나 미확인 1분류 · 선택 날짜 확인 실패/);
+  assert.match(ctx.trendPointLabel(day,day.stamp,'rate'), /캠핑장 집계 제외 · 객실 1\/2분류.*수집했으나 미확인 1분류 · 선택 날짜 확인 실패/);
 });
 
 test('compact canvas paints an isolated zero and selects the actual missing date under the pointer', () => {

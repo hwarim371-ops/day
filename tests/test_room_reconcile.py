@@ -152,7 +152,7 @@ class Changes(unittest.TestCase):
         self.assertEqual(p["rooms"], rooms[:-1])
         self.assertEqual(p["missing"], [])
         self.assertEqual(p["inactive"][0]["title"], "A-5")
-        self.assertIn("임시 보관", p["summary"])
+        self.assertIn("DB 제외 후보", p["summary"])
         s["roomCards"].append(card("A-5", "5"))
         restored = plan_changes(p["rooms"], s, {}, {}, automatic=True, inactive=p["inactive"])
         self.assertEqual(restored["rooms"], rooms)
@@ -190,13 +190,25 @@ class Integration(unittest.TestCase):
     tearDown = fixtures.Tests.tearDown
 
     def collect(self, m, entry, first, refreshed=None):
+        def dated_booking_snapshot(source):
+            current = copy.deepcopy(source)
+            current["occupancy_evidence"] = "verified" if current["listingStable"] else "unknown"
+            for item in current["roomCards"]:
+                # These integration fixtures exercise inventory changes with a
+                # confirmed selected-date amount on every real product.
+                amount = item.setdefault("priceAmount", 50000)
+                item["text"] += f"\n{amount:,}원"
+                closed = bool(item.get("statusLabels"))
+                item["availabilityEvidence"] = not closed
+                item["availabilityState"] = "closed" if closed else "available"
+            return current
         class Collector(fixtures.FakeCollector):
             calls = 0
             def get_snapshot(self, company):
-                return "https://m.place.naver.com", copy.deepcopy(first)
+                return "https://m.place.naver.com", dated_booking_snapshot(first)
             def refresh_snapshot(self, company):
                 Collector.calls += 1
-                return "https://m.place.naver.com", copy.deepcopy(refreshed if refreshed is not None else first)
+                return "https://m.place.naver.com", dated_booking_snapshot(refreshed if refreshed is not None else first)
         with patch.object(core, "BrowserCollector", Collector):
             m.start("collect", {"keys": [entry_key(entry)], "revision": m.store.entries()[1], "date": "2026-10-20"})
             m.worker.join(15)
@@ -204,17 +216,31 @@ class Integration(unittest.TestCase):
         self.assertNotEqual(m.job["state"], "failed", m.job)
         return Collector.calls
 
-    def test_rename_saved_with_backup_history_price_and_new_result(self):
+    def approve(self, m, entry, rooms):
+        saved = m.apply({"revision": m.store.entries()[1], "review_edit": True, "collect_after": False,
+                         "edits": [{"key": entry_key(entry), "rooms_only": True,
+                                    "rooms": rooms, "room_authority": "manual"}]})
+        self.assertIn(entry_key(entry), saved["review_recollection_pending"])
+        self.assertFalse(m.busy())
+        return next(e for e in m.store.entries()[0] if entry_key(e) == entry_key(entry))
+
+    def test_rename_waits_for_owner_save_then_recounts_with_backup_and_history(self):
         m = manager.Manager(self.folder)
         e = m.store.entries()[0][0]
         m.data["catalogs"][e.company_id] = {"snapshot": snapshot(card("A-1", "1"), card("A-2", "2"))}
         before = m.store.db.read_bytes()
         s = snapshot(card("숲속-1", "1", ["예약마감"]), card("A-2", "2"))
         self.assertEqual(self.collect(m, e, s), 1)
-        updated = m.store.entries()[0][0]
+        self.assertEqual(m.store.db.read_bytes(), before)
+        self.assertEqual(m.job["normal"], 0)
+        self.assertFalse(m.data["results"][entry_key(e)]["counting_eligible"])
+        self.assertEqual(m.data["proposals"][entry_key(e)]["proposed"], ["숲속-1", "A-2"])
+        self.assertFalse(list(m.store.home.glob("수정전_*/" + core.DB_FILENAME)))
+        updated = self.approve(m, e, ["숲속-1", "A-2"])
         self.assertEqual(updated.rooms, ["숲속-1", "A-2"])
         self.assertEqual(updated.price, e.price)
         self.assertEqual(updated.sheet_title, e.sheet_title)
+        self.collect(m, updated, s)
         self.assertEqual(m.job["normal"], 1)
         self.assertEqual(m.data["results"][entry_key(e)]["reserved"], 1)
         backups = list(m.store.home.glob("수정전_*/" + core.DB_FILENAME))
@@ -242,17 +268,27 @@ class Integration(unittest.TestCase):
         self.assertEqual(m.job["completed"], 1)
         self.assertEqual(m.job["issues"], 1)
         self.assertEqual(m.store.db.read_bytes(), before)
-        self.assertIn("DB 유지", m.data["results"][entry_key(e)]["status"])
+        result = m.data["results"][entry_key(e)]
+        self.assertEqual(result["missing_rooms"], ["A-2"])
+        self.assertEqual(result["occupancy_evidence"], "unknown")
+        self.assertFalse(result["counting_eligible"])
 
-    def test_new_numbered_room_saved_and_other_categories_unchanged(self):
+    def test_new_numbered_room_requires_owner_save_and_keeps_other_categories(self):
         m = manager.Manager(self.folder)
         e = m.store.entries()[0][2]
         s = snapshot(card("B-1", "1"), card("B-2", "2"), card("B-3", "3"))
         for item in s["roomCards"]:
             item["priceAmount"] = 50000
+        before = m.store.db.read_bytes()
         self.assertEqual(self.collect(m, e, s), 1)
-        self.assertEqual(m.store.entries()[0][2].rooms, ["B-1", "B-2", "B-3"])
+        self.assertEqual(m.store.db.read_bytes(), before)
+        self.assertEqual(m.data["proposals"][entry_key(e)]["proposed"], ["B-1", "B-2", "B-3"])
+        self.assertEqual(m.job["normal"], 0)
+        self.assertEqual(m.job["auto_changes"]["added"], 0)
         self.assertEqual(m.store.entries()[0][0].rooms, ["A-1", "A-2"])
+        updated = self.approve(m, e, ["B-1", "B-2", "B-3"])
+        self.collect(m, updated, s)
+        self.assertEqual(m.store.entries()[0][2].rooms, ["B-1", "B-2", "B-3"])
         self.assertEqual(m.job["normal"], 1)
 
     def test_normal_entries_not_refetched(self):
@@ -291,16 +327,23 @@ class Integration(unittest.TestCase):
         self.assertEqual(m.job["normal"], 0)
         self.assertIn("분류 간 동일 상품 중복", m.data["results"][entry_key(e)]["status"])
 
-    def test_noise_removal_is_backed_up_and_manual_include_is_preserved(self):
+    def test_non_room_removal_requires_owner_save_before_success(self):
         m = manager.Manager(self.folder)
         e = m.store.entries()[0][2]
         m.apply({"revision": m.store.entries()[1],
                  "edits": [{"key": entry_key(e), "rooms_only": True, "rooms": ["B-1", "쿠폰받기"]}]})
         e = m.store.entries()[0][2]
-        self.collect(m, e, snapshot(card("B-1", "1"), card("쿠폰받기", "2")))
+        current = snapshot(card("B-1", "1"), card("쿠폰받기", "2"))
+        before = m.store.db.read_bytes()
+        self.collect(m, e, current)
+        self.assertEqual(m.store.db.read_bytes(), before)
+        self.assertEqual(m.data["proposals"][entry_key(e)]["proposed"], ["B-1"])
+        self.assertFalse(m.data["results"][entry_key(e)]["counting_eligible"])
+        self.assertFalse(m.data["results"][entry_key(e)]["diagnosis"]["applied"])
+        updated = self.approve(m, e, ["B-1"])
+        self.collect(m, updated, current)
         self.assertEqual(m.store.entries()[0][2].rooms, ["B-1"])
         self.assertEqual(m.job["normal"], 1)
-        self.assertTrue(m.data["results"][entry_key(e)]["diagnosis"]["applied"])
 
     def prepare_inventory(self, m, manual=False):
         e = m.store.entries()[0][0]
@@ -309,7 +352,7 @@ class Integration(unittest.TestCase):
             "rooms_only": True, "rooms": rooms, "room_authority": "manual" if manual else "auto"}]})
         return m.store.entries()[0][0]
 
-    def test_inactive_inventory_roundtrip_cloud_and_restore(self):
+    def test_missing_inventory_waits_for_owner_through_cloud_roundtrip(self):
         from cloud.snapshot import pack, unpack
         m = manager.Manager(self.folder)
         e = self.prepare_inventory(m, manual=True)
@@ -317,27 +360,46 @@ class Integration(unittest.TestCase):
         s = snapshot(*(card(f"A-{i}", str(i), ["예약마감"] if i == 1 else []) for i in range(1, 5)))
         self.assertEqual(self.collect(m, e, s), 1)
         current = m.store.entries()[0][0]
-        self.assertEqual(current.rooms, ["A-1", "A-2", "A-3", "A-4"])
+        self.assertEqual(current.rooms, e.rooms)
+        self.assertEqual(m.store.db.read_bytes(), before)
         self.assertTrue(m.manual_rooms(current))
         self.assertEqual(current.price, e.price)
-        self.assertEqual(m.job["normal"], 1)
-        self.assertEqual(m.job["auto_changes"]["inactive"], 1)
+        self.assertEqual(m.job["normal"], 0)
+        self.assertEqual(m.job["auto_changes"]["inactive"], 0)
         r = m.data["results"][entry_key(e)]
-        self.assertEqual((r["reserved"], r["total"], r["missing"]), (1, 4, 0))
-        self.assertTrue(any(f.read_bytes() == before for f in m.store.home.glob("수정전_*/" + core.DB_FILENAME)))
+        self.assertFalse(r["counting_eligible"])
+        self.assertEqual(r["diagnosis"]["rooms"], e.rooms[:-1])
+        self.assertEqual(m.data["proposals"][entry_key(e)]["proposed"], e.rooms)
         with tempfile.TemporaryDirectory() as folder:
             unpack(pack(m), folder)
             reopened = manager.Manager(folder)
-            self.assertEqual(reopened.store.meta["auto_inactive_rooms"][entry_key(e)][0]["title"], "A-5")
-            s["roomCards"].append(card("A-5", "5", ["예약마감"]))
-            self.collect(reopened, reopened.store.entries()[0][0], s)
-            restored = reopened.store.entries()[0][0]
-            self.assertEqual(restored.rooms, e.rooms)
-            self.assertTrue(reopened.manual_rooms(restored))
+            self.assertEqual(reopened.store.entries()[0][0].rooms, e.rooms)
+            self.assertFalse(reopened.store.meta.get("auto_inactive_rooms", {}).get(entry_key(e)))
+            approved = self.approve(reopened, e, e.rooms[:-1])
+            self.collect(reopened, approved, s)
+            self.assertEqual(reopened.store.entries()[0][0].rooms, e.rooms[:-1])
             self.assertEqual(reopened.job["normal"], 1)
-            self.assertEqual(reopened.job["auto_changes"]["restored"], 1)
-            self.assertEqual(reopened.store.meta["auto_inactive_rooms"][entry_key(e)], [])
+            self.assertFalse(reopened.store.meta.get("review_recollection_pending", {}).get(entry_key(e)))
             self.assertEqual(len(reopened.store.history(entry_key(e))), 2)
+
+    def test_preexisting_inactive_return_requires_owner_acceptance(self):
+        m = manager.Manager(self.folder)
+        e = self.prepare_inventory(m, manual=True)
+        current = self.approve(m, e, e.rooms[:-1])
+        archived = [{"title": "A-5", "itemKey": "product:5", "index": 4}]
+        m.store.meta["auto_inactive_rooms"] = {entry_key(e): copy.deepcopy(archived)}
+        before = m.store.db.read_bytes()
+        s = snapshot(*(card(name, str(i)) for i, name in enumerate(e.rooms, 1)))
+        self.collect(m, current, s)
+        self.assertEqual(m.store.db.read_bytes(), before)
+        self.assertEqual(m.store.meta["auto_inactive_rooms"][entry_key(e)], archived)
+        self.assertEqual(m.data["results"][entry_key(e)]["diagnosis"]["rooms"], e.rooms)
+        self.assertFalse(m.data["results"][entry_key(e)]["counting_eligible"])
+        self.assertEqual(m.job["auto_changes"]["restored"], 0)
+        approved = self.approve(m, current, e.rooms)
+        self.collect(m, approved, s)
+        self.assertEqual(m.job["normal"], 1)
+        self.assertFalse(m.store.meta.get("auto_inactive_rooms", {}).get(entry_key(e)))
 
     def test_inventory_change_requires_both_complete_equal_reads(self):
         for different in (False, True):
@@ -369,23 +431,27 @@ class Integration(unittest.TestCase):
         e = self.prepare_inventory(m)
         self.collect(m, e, snapshot(*(card(f"A-{i}", str(i)) for i in range(1, 5))))
         current = m.store.entries()[0][0]
+        m.store.meta["auto_inactive_rooms"] = {entry_key(e): [{"title": "A-6", "itemKey": "product:6", "index": 5}]}
         m.apply({"revision": m.store.entries()[1], "edits": [{"key": entry_key(e),
             "rooms_only": True, "rooms": current.rooms, "room_authority": "manual"}]})
         self.assertNotIn(entry_key(e), m.store.meta["auto_inactive_rooms"])
 
-    def test_failed_inventory_write_restores_db_and_archive_together(self):
+    def test_collection_never_attempts_db_replace_even_when_files_are_locked(self):
         import booking_store
         m = manager.Manager(self.folder)
         e = self.prepare_inventory(m)
         before = m.store.db.read_bytes()
         replace = booking_store.os.replace
+        database_writes = []
         def fail_db(source, destination):
             if Path(destination) == m.store.db:
+                database_writes.append(destination)
                 raise PermissionError("locked DB")
             return replace(source, destination)
         with patch.object(booking_store.os, "replace", side_effect=fail_db):
             self.collect(m, e, snapshot(*(card(f"A-{i}", str(i)) for i in range(1, 5))))
         self.assertEqual(m.store.db.read_bytes(), before)
+        self.assertEqual(database_writes, [])
         self.assertEqual(m.store.meta.get("auto_inactive_rooms", {}).get(entry_key(e), []), [])
         self.assertEqual(m.job["normal"], 0)
         self.assertEqual(m.job["auto_changes"]["inactive"], 0)

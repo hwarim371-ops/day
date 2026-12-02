@@ -20,9 +20,24 @@ def valid_day(value):
 
 def valid_counts(row):
     total, reserved = row.get("total"), row.get("reserved")
-    return (row.get("occupancy_evidence") in (None, "", "verified")
+    return (not counting_blocked(row)
+            and row.get("occupancy_evidence") in (None, "", "verified")
             and type(total) is int and total > 0 and type(reserved) is int
             and 0 <= reserved <= total)
+
+
+def counting_blocked(row):
+    """Explicit verification failures also exclude plausible-looking old counts."""
+    return (row.get("counting_eligible") is False
+            or row.get("pricing_verified") is False
+            or row.get("review_recollection_pending") is True)
+
+
+def entry_counting_blocked(entry):
+    result = entry.get("result") or {}
+    return (entry.get("review_recollection_pending") is True or entry.get("changed")
+            or result.get("stale") or counting_blocked(result)
+            or (entry.get("proposal") or {}).get("changed"))
 
 
 def percent_number_format(value):
@@ -44,7 +59,9 @@ def normalize_history(rows):
         evidence = row.get("occupancy_evidence")
         if valid_counts(row):
             days[day] = {**row, "date": day.isoformat()}
-        elif evidence == "closed" or (evidence == "unknown" and day not in days):
+        elif evidence in ("closed", "unknown") or counting_blocked(row):
+            # Keep the original records intact, but never let an earlier success
+            # hide the latest failed check for the same check-in date.
             days[day] = {**row, "date": day.isoformat(), "reserved": None,
                          "total": None, "rate": None, "revenue": None}
     return [days[day] for day in sorted(days)]
@@ -53,7 +70,7 @@ def normalize_history(rows):
 def assess(history, current):
     day = valid_day(current.get("date"))
     evidence = current.get("occupancy_evidence")
-    excluded = evidence in ("closed", "unknown")
+    excluded = evidence in ("closed", "unknown") or counting_blocked(current)
     if not day or (not excluded and not valid_counts(current)):
         return None
     # Current observations replace the same day's last successful record. Future
@@ -74,8 +91,12 @@ def assess(history, current):
     pattern = (sufficient and weekday_reserved == weekday_total
                and weekend_reserved < weekend_total)
     weekend = is_weekend(day)
-    if evidence == "closed":
+    if current.get("review_recollection_pending") is True:
+        reason = "recollection_pending"
+    elif evidence == "closed":
         reason = "observed_closed"
+    elif counting_blocked(current):
+        reason = "verification_required"
     elif evidence == "unknown":
         reason = "observation_unknown"
     elif weekend:
@@ -110,11 +131,35 @@ def annotate_history(rows):
             for index, row in enumerate(normalized)]
 
 
+def reviewed_histories(histories, entries):
+    """Expose latest review failures without overwriting historical source cells."""
+    result = {key: annotate_history(rows) for key, rows in histories.items()}
+    for entry in entries:
+        current = entry.get("result") or {}
+        if not valid_day(current.get("date")) or entry.get("archived"):
+            continue
+        pending = entry.get("review_recollection_pending") is True
+        blocked = (entry_counting_blocked(entry)
+                   or current.get("status") not in (None, "정상"))
+        if not blocked and current.get("occupancy_evidence") not in ("closed", "unknown"):
+            continue
+        explicit_closure = (current.get("occupancy_evidence") == "closed" and not pending
+                            and not current.get("stale") and not entry.get("changed")
+                            and not (entry.get("proposal") or {}).get("changed"))
+        marker = {**current, "occupancy_evidence": "closed" if explicit_closure else "unknown",
+                  "counting_eligible": False, "review_recollection_pending": pending,
+                  "reserved": None, "total": None, "rate": None, "revenue": None}
+        result[entry["key"]] = annotate_history([*result.get(entry["key"], []), marker])
+    return result
+
+
 def reason_label(adjustment):
     if not adjustment:
         return "집계 제외"
     return {"weekend": "주말 · 원본 유지", "weekday_average_full": "평일 미영업 추정 · 평일 평균 100%",
             "observed_closed": "미영업 확인", "observation_unknown": "예약 상태 미확인",
+            "recollection_pending": "DB 수정 저장 · 재집계 대기",
+            "verification_required": "객실·금액 검증 필요 · 집계 제외",
             "insufficient": "비교 자료 부족 · 원본 유지", "unchanged": "보정 없음"}[adjustment["reason"]]
 
 
@@ -125,6 +170,7 @@ def workbook_bytes(path, state, histories):
     from openpyxl.utils import get_column_letter
     from naver_room_booking_upgraded import STATUS_SHEET_NAME, overview_columns
 
+    histories = reviewed_histories(histories, state["entries"])
     wb = load_workbook(path)
     headers = ["보정 가동률", "보정 예상매출", "영업 보정 사유", "평일 평균(28일)",
                "주말 평균(28일)", "평일 표본일", "주말 표본일", "보정 기준"]
@@ -176,7 +222,7 @@ def workbook_bytes(path, state, histories):
                 export_columns = report_columns(ws)
                 for row in range(2, ws.max_row + 1):
                     entry = entries.get(str(ws.cell(row, columns["section"]).value))
-                    a = entry.get("business_adjustment") if entry and not entry.get("archived") else None
+                    a = entry.get("business_adjustment") if entry and not entry.get("archived") and not entry_counting_blocked(entry) else None
                     raw = ws.cell(row, columns["date"]).value
                     row_date = raw.date().isoformat() if hasattr(raw, "hour") else raw.isoformat() if isinstance(raw, date) else str(raw)
                     write(ws, row, export_columns, a if a and a["date"] == row_date else None)
@@ -187,6 +233,10 @@ def workbook_bytes(path, state, histories):
             ws = wb[title]
             export_columns = report_columns(ws, minimum=7)
             records = {h["date"]: h.get("business_adjustment") for h in histories.get(entry["key"], [])}
+            current = entry.get("result") or {}
+            if current.get("date") and entry_counting_blocked(entry):
+                records[current["date"]] = assess([], {**current, "counting_eligible": False,
+                    "review_recollection_pending": entry.get("review_recollection_pending") is True})
             for row in range(2, ws.max_row + 1):
                 raw = ws.cell(row, 1).value
                 row_date = raw.date().isoformat() if hasattr(raw, "hour") else raw.isoformat() if isinstance(raw, date) else str(raw)

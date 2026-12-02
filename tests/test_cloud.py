@@ -156,7 +156,7 @@ class CloudTests(unittest.TestCase):
             self.manager.apply({'revision': state['revision'], 'edits': edits})
         self.assertEqual(before, self.manager.store.db.read_bytes())
 
-    def test_parser_upgrade_is_a_previous_record_only_in_the_cloud_viewer(self):
+    def test_parser_upgrade_excludes_unverified_current_totals_but_keeps_originals(self):
         from booking_business import workbook_bytes
         row = self.manager.state()['entries'][2]
         job = {'kind': 'collect', 'payload': {'date': '2026-12-02', 'keys': [row['key']],
@@ -174,11 +174,17 @@ class CloudTests(unittest.TestCase):
         self.assertEqual(export.call_args.args[1]['entries'][2]['result'], local['result'])
         with ZipFile(io.BytesIO(data)) as archive:
             public = json.loads(archive.read('state.json'))['entries'][2]
-            self.assertEqual(public['result'], {**local['result'], 'legacy': True, 'legacy_workbook': False})
+            self.assertEqual(public['result'], local['result'])
             self.assertTrue(public['result']['stale'])
+            self.assertFalse(public['result']['counting_eligible'])
+            self.assertNotIn('legacy', public['result'])
             self.assertEqual(json.loads(archive.read('workspace.json'))['results'][row['key']], record)
-            self.assertEqual(json.loads(archive.read('history.json')), history)
+            derived = json.loads(archive.read('history.json'))[row['key']]
+            last = next(h for h in derived if h['date'] == '2026-12-02')
+            self.assertIsNone(last['reserved'])
+            self.assertIsNone(last['revenue'])
             self.assertEqual(archive.read('db.xlsx'), db)
+        self.assertEqual(self.manager.store.histories(), history)
         self.assertEqual(self.manager.state()['entries'][2], local)
         self.assertEqual(self.manager.store.result.read_bytes(), result_book)
         with patch.object(core, 'BrowserCollector', FakeCollector):
@@ -196,6 +202,7 @@ class CloudTests(unittest.TestCase):
             row = {'result': old, **extra}
             self.assertIs(legacy_viewer_entry(row, 'current'), row)
         for extra in ({'status':'수집 실패'}, {'stale':False}, {'parser_stale_only':False}, {'parser_stale_only':'true'},
+                      {'counting_eligible':False}, {'pricing_verified':False},
                       {'superseded':True}, {'legacy':True}, {'parser_version':'current'}, {'parser_version':None}):
             row = {'review_kind':None, 'result':{**old, **extra}}
             self.assertIs(legacy_viewer_entry(row, 'current'), row)

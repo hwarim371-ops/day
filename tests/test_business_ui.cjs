@@ -9,11 +9,14 @@ vm.runInContext(section('function money(', 'function showView('), ctx);
 vm.runInContext(section('function occupancyEvidence(', 'function renderSummary('), ctx);
 vm.runInContext(section('function parsePlaceId(', 'function openAddCamp('), ctx);
 vm.runInContext(section('const historyDay =', 'async function openTrend('), ctx);
-const entry = {rooms:['A','B'], price_amount:50000, result:{status:'정상', date:'2026-09-27', total:2, reserved:1}};
+const entry = {rooms:['A','B'], price_amount:50000, result:{counting_eligible:true,pricing_verified:true,status:'정상', date:'2026-09-27', total:2, reserved:1}};
 assert.equal(ctx.businessValue(entry).rate, .5);
 assert.equal(ctx.businessValue(entry).revenue, 50000);
 for (const changed of [
-  {...entry, archived:true}, {...entry, changed:true},
+  {...entry, archived:true}, {...entry, changed:true}, {...entry,review_recollection_pending:true},
+  {...entry,result:{...entry.result,counting_eligible:false}},
+  {...entry,result:{...entry.result,pricing_verified:false}},
+  {...entry,result:{...entry.result,counting_eligible:undefined}},
   {...entry, proposal:{changed:true}},
   {...entry, result:{...entry.result, stale:true}},
   {...entry, result:{...entry.result, date:'2026-09-26'}},
@@ -68,3 +71,13 @@ assert.equal(g[1].expected,2);
 assert.equal(g[1].revenue,null);
 assert.equal(ctx.rollup([]).rate,null);
 console.log('PASS company identity, weighted occupancy, partial coverage and historical rates');
+
+const individual = {...entry,result:{...entry.result,revenue:65000,room_checks:[{room:'A',price_amount:65000,price_source:'selected_date',reserved:true},{room:'B',price_amount:85000,price_source:'selected_date',reserved:false}]}};
+assert.equal(ctx.businessValue(individual).revenue,65000);
+const good = ctx.businessValue(individual), bad = ctx.businessValue({...entry,review_recollection_pending:true});
+assert.equal(ctx.rollup([good,bad]).valid,false);
+assert.equal(ctx.rollup([good,bad]).rate,null);
+assert.equal(ctx.rollup([good,bad]).revenue,null);
+assert.equal(ctx.rollup([good,{valid:false,confirmedClosed:true}]).revenue,65000);
+assert.equal(ctx.rollup([good,{...good,revenue:null}]).valid,false);
+console.log('PASS per-room revenue and complete campground exclusion while pending or partially unpriced');
