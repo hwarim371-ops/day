@@ -1931,12 +1931,15 @@ dialog::backdrop {
               <p id="proposalSummary">변경 후보 없음</p>
             </div>
             <div class="button-group">
-              <button id="recollectVisible">
-                <i data-lucide="scan-line"></i>표시 대상 재수집</button
-              ><button id="applyChanges" class="primary">
-                <i data-lucide="save"></i><span id="applyLabel">확인한 변경 저장</span></button
-              ><button id="applyAndCollect" disabled>
-                <i data-lucide="play"></i><span id="batchCollectLabel">일괄 재수집 (0)</span>
+              <button id="applyChanges">
+                <i data-lucide="save"></i><span id="applyLabel">확인한 변경 저장</span>
+              </button>
+              <select id="batchCollectScope" aria-label="일괄 재수집 범위">
+                <option value="saved" selected>저장한 변경</option>
+                <option value="all">확인 필요 전체</option>
+              </select>
+              <button id="applyAndCollect" class="primary" disabled>
+                <i data-lucide="refresh-cw"></i><span id="batchCollectLabel">일괄 재수집 (0)</span>
               </button>
             </div>
           </div>
@@ -3544,44 +3547,74 @@ function openReviewApproval(entry, decisions, revision, rulesRevision) {
   const members = data.entries.filter(e => e.company_id === entry.company_id && !e.archived);
   const pendingDrafts = members.filter(e => reviewDrafts.has(e.key));
   const included = decisions.filter(item => item.mode === "include");
-  const normalize = value => value.replace(/[\s\u200b]/g, "");
+  const byProduct = new Map(included.map(item => [item.itemKey, item]));
+  const normalize = value => value.replace(/[\s\u200b]/g, "").toLowerCase();
   for (const item of included) {
-    const owners = members.filter(e => e.rooms.some(room => normalize(room) === normalize(item.title)));
+    item.room_name = item.room_name || item.title;
+    if (members.some(e => e.key === item.target_key)) continue;
+    const owners = members.filter(e => e.rooms.some(room => normalize(room) === normalize(item.room_name)));
     item.target_key = members.length === 1 ? members[0].key : owners.length === 1 ? owners[0].key : "";
   }
   const archives = new Set();
-  const targetRooms = e => included.filter(item => item.target_key === e.key).map(item => item.title);
-  openDialog("변경 확인 · DB 반영", `<div class="approval-summary"><strong>${esc(entry.major || entry.sheet_title)}</strong><span>객실 ${included.length}개 · 제외 ${decisions.length - included.length}개</span></div>${pendingDrafts.length ? `<p class="warning-note">미저장 직접 입력 ${pendingDrafts.length}개 분류: ${esc(pendingDrafts.map(e => e.sheet_title).join(", "))}. 저장 시 아래 확인 목록으로 대체됩니다.</p>` : ""}${members.length > 1 ? `<div class="approval-assignments">${included.map((item, i) => `<div class="approval-assignment"><strong>${esc(item.title)}</strong><div class="item-rule-options" role="radiogroup" aria-label="${esc(item.title)} 저장 분류">${members.map(e => `<label><input type="radio" name="assign-${i}" data-assign="${i}" value="${e.key}" ${item.target_key === e.key ? "checked" : ""}><span>${esc(e.sheet_title)}</span></label>`).join("")}</div></div>`).join("")}</div>` : ""}<div id="approvalPreview"></div><div id="approvalWarning" class="warning-note" role="status"></div><label class="manual-authority"><input type="checkbox" id="approveConfirmed">위 변경 내용과 저장할 객실 목록을 확인했습니다</label>`, [
+  const assigned = key => included.filter(item => item.target_key === key);
+  openDialog("변경 확인 · DB 반영", `<div class="approval-summary"><strong>${esc(entry.major || entry.sheet_title)}</strong><span>객실 ${included.length}개 · 제외 ${decisions.length - included.length}개</span></div>${pendingDrafts.length ? `<p class="warning-note">미저장 직접 입력 ${pendingDrafts.length}개 분류: ${esc(pendingDrafts.map(e => e.sheet_title).join(", "))}. 저장 시 아래 확인 목록으로 대체됩니다.</p>` : ""}${members.length > 1 ? `<div class="approval-assignments">${included.map((item, i) => `<div class="approval-assignment"><strong>${esc(item.title)}</strong><div class="item-rule-options" role="radiogroup" aria-label="${esc(item.title)} 저장 분류">${members.map(e => `<label><input type="radio" name="assign-${i}" data-assign="${esc(item.itemKey)}" value="${e.key}" ${item.target_key === e.key ? "checked" : ""}><span>${esc(e.sheet_title)}</span></label>`).join("")}</div></div>`).join("")}</div>` : ""}<div id="approvalPreview"></div><div id="approvalWarning" class="warning-note" role="status"></div><label class="manual-authority"><input type="checkbox" id="approveConfirmed">위 변경 내용과 저장할 객실 목록을 확인했습니다</label>`, [
     ["취소", () => $("#dialog").close()],
-    ["확인한 변경 저장", async () => {
+    ["변경수집 저장", async () => {
       if (!$("#approveConfirmed").checked) throw new Error("저장할 변경 목록을 확인해 주세요.");
       await saveReviewed("/api/approve-review", {
         key: entry.key, revision, rules_revision: rulesRevision, items_checked_at: entry.items_checked_at,
-        decisions: decisions.map(({itemKey, mode, target_key}) => ({itemKey, mode, target_key})),
-        archive_empty_keys: members.filter(e => !targetRooms(e).length && archives.has(e.key)).map(e => e.key),
+        decisions: decisions.map(({itemKey, mode, target_key, room_name}) => mode === "include"
+          ? {itemKey, mode, target_key, room_name: room_name.trim()} : {itemKey, mode}),
+        archive_empty_keys: members.filter(e => !assigned(e.key).length && archives.has(e.key)).map(e => e.key),
       }, members.map(e => e.key), true);
     }, true],
   ]);
+  const showDiff = entry => {
+    const names = assigned(entry.key).map(item => item.room_name.trim()).filter(Boolean);
+    const before = new Set(entry.rooms.map(name => name.trim())), after = new Set(names);
+    const added = names.filter(name => !before.has(name));
+    const removed = entry.rooms.filter(name => !after.has(name.trim()));
+    $(`[data-room-diff="${entry.key}"]`).innerHTML = diffNotes({added, removed});
+  };
   const renderPreview = () => {
     $("#approvalPreview").innerHTML = members.map(e => {
-      const rooms = targetRooms(e), before = new Set(e.rooms.map(normalize)), after = new Set(rooms.map(normalize));
-      const added = rooms.filter(room => !before.has(normalize(room))), removed = e.rooms.filter(room => !after.has(normalize(room)));
-      return `<section class="approval-preview"><h3>${esc(e.sheet_title)} <span>${e.rooms.length}개 → ${rooms.length}개</span></h3><div class="change-grid"><label>현재 DB<textarea readonly aria-label="${esc(e.sheet_title)} 변경 전">${esc(e.rooms.join("\n"))}</textarea></label><label>확인 후 저장할 DB<textarea readonly aria-label="${esc(e.sheet_title)} 변경 후">${esc(rooms.join("\n"))}</textarea></label></div>${diffNotes({added, removed})}${!rooms.length ? `<label class="manual-authority"><input type="checkbox" data-archive-empty="${e.key}" ${archives.has(e.key) ? "checked" : ""}>객실이 없는 이 분류를 보관 처리합니다</label>` : ""}</section>`;
+      const rooms = assigned(e.key);
+      const fields = rooms.map(item => `<li><label>원본 상품 · ${esc(item.title)}<input type="text"
+        data-review-room-name="${esc(item.itemKey)}" aria-label="${esc(item.title)} 저장할 객실명" value="${esc(item.room_name)}"></label></li>`).join("");
+      return `<section class="approval-preview"><h3>${esc(e.sheet_title)} <span>${e.rooms.length}개 → ${rooms.length}개</span></h3>
+        <div class="change-grid"><label>현재 DB<textarea readonly aria-label="${esc(e.sheet_title)} 변경 전">${esc(e.rooms.join("\n"))}</textarea></label>
+        <section><strong>저장할 객실명</strong>${fields ? `<ul class="review-room-list">${fields}</ul>` : "<p>배정된 객실이 없습니다.</p>"}</section></div>
+        <div data-room-diff="${e.key}"></div>${!rooms.length ? `<label class="manual-authority"><input type="checkbox" data-archive-empty="${e.key}" ${archives.has(e.key) ? "checked" : ""}>객실이 없는 이 분류를 보관 처리합니다</label>` : ""}</section>`;
     }).join("");
+    members.forEach(showDiff);
     updateApproval();
   };
   const updateApproval = () => {
     const missing = included.filter(item => !item.target_key).length;
-    const empty = members.filter(e => !targetRooms(e).length && !archives.has(e.key));
-    const warning = !included.length ? "확정할 객실이 없습니다. 먼저 수집 결과를 확인해 주세요." : missing ? `${missing}개 객실의 저장 분류를 선택해 주세요.` : empty.length ? "객실이 없는 분류의 보관 여부를 확인해 주세요." : "";
+    const empty = members.filter(e => !assigned(e.key).length && !archives.has(e.key));
+    const names = included.map(item => normalize(item.room_name));
+    const warning = !included.length ? "확정할 객실이 없습니다. 먼저 수집 결과를 확인해 주세요."
+      : missing ? `${missing}개 객실의 저장 분류를 선택해 주세요.`
+      : names.some(name => !name) ? "저장할 객실명을 입력해 주세요."
+      : included.some(item => [...item.room_name.trim()].length > 180) ? "객실명은 180자 이내로 입력해 주세요."
+      : new Set(names).size !== names.length ? "같은 업체의 객실명이 겹칩니다. 원본 상품별 이름을 확인해 주세요."
+      : empty.length ? "객실이 없는 분류의 보관 여부를 확인해 주세요." : "";
     $("#approvalWarning").textContent = warning;
     $("#approvalWarning").hidden = !warning;
     $("#dialogActions .primary").disabled = data.busy || !!warning || !$("#approveConfirmed").checked;
   };
+  $("#approvalPreview").oninput = event => {
+    const item = byProduct.get(event.target.dataset.reviewRoomName);
+    if (!item) return;
+    item.room_name = event.target.value;
+    $("#approveConfirmed").checked = false;
+    showDiff(members.find(e => e.key === item.target_key));
+    updateApproval();
+  };
   $("#dialogBody").onchange = event => {
     const input = event.target;
     if (input.matches("[data-assign]")) {
-      included[Number(input.dataset.assign)].target_key = input.value;
+      byProduct.get(input.dataset.assign).target_key = input.value;
       $("#approveConfirmed").checked = false;
       renderPreview();
     } else if (input.matches("[data-archive-empty]")) {
@@ -3657,18 +3690,23 @@ function visibleReviews() {
     && [e.major, e.sheet_title, e.company_id, ...e.rooms, ...reviewItems(e).map(item => item.title)].join(" ").toLocaleLowerCase().includes(query));
 }
 let reviewCollectionStarting = false, reviewSaving = false;
-function pendingReviewKeys() {
-  return data.entries.filter(e => !e.archived && e.review_recollection_pending === true).map(e => e.key);
+function reviewBatchKeys(scope = $("#batchCollectScope").value) {
+  const targets = data.entries.filter(e => !e.archived &&
+    (e.review_recollection_pending === true || (scope === "all" && needsAttention(e))));
+  return [...new Set(targets.map(e => e.key))];
 }
-async function recollectReviews(keys, savedBatch = false) {
+async function recollectReviews(keys, batchScope) {
   if (data.busy || reviewSaving || reviewCollectionStarting || !keys.length) return;
-  if (!savedBatch && reviewDrafts.size) throw new Error("직접 입력한 객실명은 먼저 저장하거나 수정 취소해 주세요.");
+  if (!batchScope && reviewDrafts.size) throw new Error("직접 입력한 객실명은 먼저 저장하거나 수정 취소해 주세요.");
   reviewCollectionStarting = true;
   try {
     updateReviewControls();
-    await start("collect", keys, false, {change_review: true, ...(savedBatch ? {review_batch: true} : {})});
+    const options = {change_review: true};
+    if (batchScope === "all") options.review_all = true;
+    if (batchScope === "saved") options.review_batch = true;
+    await start("collect", keys, false, options);
   } catch (error) {
-    if (savedBatch) await refresh(true);
+    if (batchScope) await refresh(true);
     throw error;
   } finally {
     reviewCollectionStarting = false;
@@ -3693,13 +3731,13 @@ function updateReviewControls() {
   $("#reviewSelectedCount").textContent = `${selectedEntries.length}개 선택 · 저장 전 수정 ${reviewDrafts.size}개`;
   $("#applyLabel").textContent = $("#reviewManual").checked ? "선택 강제 반영" : "확인한 변경 저장";
   const locked = data.busy || reviewSaving || reviewCollectionStarting;
-  const waiting = pendingReviewKeys().length;
-  $("#batchCollectLabel").textContent = `일괄 재수집 (${waiting})`;
-  $("#applyAndCollect").disabled = locked || !waiting;
+  const batchCount = reviewBatchKeys().length;
+  $("#batchCollectScope").disabled = locked;
+  $("#batchCollectLabel").textContent = `일괄 재수집 (${batchCount})`;
+  $("#applyAndCollect").disabled = locked || !batchCount;
   $("#applyChanges").disabled = locked || !selectedEntries.length || !selectedEntries.every(reviewCanSave);
   $("#reviewCollect").disabled = locked || !selectedEntries.length || !!reviewDrafts.size;
   $("#reviewDelete").disabled = data.busy || !selectedEntries.length;
-  $("#recollectVisible").disabled = locked || !visible.length || !!reviewDrafts.size;
   $("#selectReady").disabled = data.busy || !visible.some(proposalReady);
   $$("[data-apply]").forEach(el => el.checked = reviewSelected.has(el.dataset.apply));
 }
@@ -3729,7 +3767,7 @@ function clearSavedReview(submission) {
   proposalSignature = "";
 }
 function notifyReviewSaved(keys) {
-  toast(`DB 저장 완료 · 일괄 재수집 대기 ${pendingReviewKeys().length}개`);
+  toast(`DB 저장 완료 · 일괄 재수집 대상 ${reviewBatchKeys().length}개`);
   if (view !== "changes") return;
   const visible = new Set(visibleReviews().map(e => e.key));
   const last = data.entries.reduce((index, e, i) => keys.includes(e.key) ? i : index, -1);
@@ -3761,7 +3799,7 @@ async function saveReviewed(path, payload, keys, dismissDialog = false) {
     updateReviewControls();
   }
   if (savedNow) {
-    if (refreshed === false) toast("DB 저장 완료 · 연결을 복구하면 재수집 대기 건수를 표시합니다.");
+    if (refreshed === false) toast("DB 저장 완료 · 연결을 복구하면 재수집 대상 수를 표시합니다.");
     else notifyReviewSaved(keys);
   }
 }
@@ -3946,7 +3984,6 @@ $("#catalogRows").onkeydown = (e) => {
 $("#collectAll").onclick = guarded(() => start("collect", null, true));
 $("#collectSelected").onclick = guarded(() => start("collect", [...selected]));
 $("#scanSelected").onclick = guarded(() => start("scan", [...selected]));
-$("#recollectVisible").onclick = guarded(() => recollectReviews(visibleReviews().map(e => e.key)));
 $("#stop").onclick = guarded(async () => {
   const r = await api("/api/stop", {});
   toast(r.message);
@@ -3954,7 +3991,11 @@ $("#stop").onclick = guarded(async () => {
 $("#bulkEdit").onclick = () =>
   editModal(data.entries.filter((e) => selected.has(e.key)));
 $("#applyChanges").onclick = guarded(applyChanges);
-$("#applyAndCollect").onclick = guarded(() => recollectReviews(pendingReviewKeys(), true));
+$("#batchCollectScope").onchange = updateReviewControls;
+$("#applyAndCollect").onclick = guarded(() => {
+  const scope = $("#batchCollectScope").value;
+  return recollectReviews(reviewBatchKeys(scope), scope);
+});
 $("#reviewSearch").oninput = () => { renderChanges(); icons(); };
 $("#reviewManual").onchange = () => { proposalSignature = ""; renderChanges(); icons(); };
 $$("[data-review-filter]").forEach(button => button.onclick = () => {

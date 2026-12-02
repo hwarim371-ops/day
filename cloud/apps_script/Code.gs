@@ -6,6 +6,7 @@ const MAX_ZIP = 8000000;
 const MAX_EXPANDED = 24000000;
 const QUEUE_MAX_MS = 120 * 60 * 1000;
 const QUEUE_UNVERIFIED_MS = 45 * 60 * 1000;
+const EMPTY_JOB_GRACE_MS = 2 * 60 * 1000;
 const STARTUP_RETRY_CODES = ['INVALID_JSON', 'RESPONSE_URL_EXPIRED', 'TIMEOUT', 'NETWORK_ERROR',
   'CONNECTION_RESET', 'SERVICE_TEMPORARY', 'BUSY'];
 
@@ -23,6 +24,11 @@ function bridgeError_(code, message, retryable) {
   const error = new Error(message);
   error.bridgeCode = code;
   error.retryable = retryable === true;
+  return error;
+}
+function jobRecordError_(code, message, retryable) {
+  const error = bridgeError_(code, message, retryable);
+  error.jobRecordUnavailable = true;
   return error;
 }
 function locked_(fn) {
@@ -92,10 +98,44 @@ function findJob_(id) {
   const files = jobsFolder_().getFilesByName(id + '.json');
   if (!files.hasNext()) return null;
   const file = files.next();
-  if (files.hasNext()) throw new Error('중복 작업 기록. 관리자 확인 필요');
-  const job = JSON.parse(file.getBlob().getDataAsString('UTF-8'));
+  if (files.hasNext()) throw jobRecordError_('JOB_RECORD_INVALID', '중복 작업 기록. 관리자 확인 필요');
+  const read = () => file.getBlob().getDataAsString('UTF-8');
+  let text = read();
+  if (text === '') {
+    const modified = file.getLastUpdated().getTime();
+    if (file.getSize() === 0 && Date.now() - modified >= EMPTY_JOB_GRACE_MS) {
+      text = read();
+      if (text === '' && file.getSize() === 0 && file.getLastUpdated().getTime() === modified) {
+        throw jobRecordError_('JOB_RECORD_EMPTY', '작업 기록 파일이 비어 있어 이 작업의 실행을 확인할 수 없습니다.');
+      }
+    }
+    if (text === '') throw jobRecordError_('SERVICE_TEMPORARY', '작업 기록을 다시 확인 중입니다. 잠시 후 새로고침해 주세요.', true);
+  }
+  let job;
+  try { job = JSON.parse(text); } catch (_) { /* Invalid records stay fenced. */ }
+  if (!job || job.id !== id || !job.payload || typeof job.payload !== 'object' || Array.isArray(job.payload)
+      || !Array.isArray(job.nonces)
+      || !['queued', 'running', ...TERMINAL].includes(job.state)) {
+    throw jobRecordError_('JOB_RECORD_INVALID', '작업 기록 형식을 확인할 수 없습니다. 관리자 확인이 필요합니다.');
+  }
   job._fileId = file.getId();
   return job;
+}
+function trackedJob_(key, forMonitor = false) {
+  const props = props_(), id = props.getProperty(key);
+  if (!id) return null;
+  try { return findJob_(id); }
+  catch (error) {
+    if (error.bridgeCode === 'JOB_RECORD_EMPTY') {
+      // A verified empty file holds no usable lease. Preserve it and release only its pointers.
+      for (const name of ['ACTIVE_JOB_ID', 'STARTUP_RETRY_JOB_ID']) {
+        if (props.getProperty(name) === id) props.deleteProperty(name);
+      }
+      return null;
+    }
+    if (forMonitor && error.jobRecordUnavailable) return null;
+    throw error;
+  }
 }
 function saveJob_(job) {
   const value = Object.assign({}, job);
@@ -104,15 +144,32 @@ function saveJob_(job) {
   else job._fileId = saveJson_(jobsFolder_(), job.id + '.json', value);
   CacheService.getScriptCache().remove('job-summary:' + job.id);
 }
-function summaryJob_(id) {
+function displayJob_(id, recover, manifest) {
+  try {
+    const job = findJob_(id);
+    return publicJob_(recover ? recoverJob_(job) : job);
+  } catch (error) {
+    if (!error.jobRecordUnavailable) throw error;
+    return unreadableJob_(id, error, manifest || current_());
+  }
+}
+function unreadableJob_(id, error, manifest, active = false) {
+  const job = {id: id, kind: '작업 기록', payload: {}, state: active ? 'running' : 'interrupted', message: error.message};
+  if (manifest.job_id === id && manifest.outcome && ['completed', 'issues', 'stopped'].includes(manifest.outcome.state)) {
+    progress_(job, manifest.outcome, true);
+    Object.assign(job, {state: manifest.outcome.state, response: manifest.response, finished_at: manifest.created_at});
+  }
+  return {...publicJob_(job), job_record_unavailable: true};
+}
+function summaryJob_(id, manifest) {
   const cache = CacheService.getScriptCache();
   const cached = cache.get('job-summary:' + id);
   if (cached) return JSON.parse(cached);
-  const job = publicJob_(findJob_(id));
+  const job = displayJob_(id, false, manifest);
   delete job.logs;
   delete job.response;
   job.remote_log = true;
-  if (TERMINAL.includes(job.state)) cache.put('job-summary:' + id, JSON.stringify(job), 300);
+  if (TERMINAL.includes(job.state) && !job.job_record_unavailable) cache.put('job-summary:' + id, JSON.stringify(job), 300);
   return job;
 }
 function publicJob_(job) {
@@ -163,8 +220,7 @@ function recoverJob_(job) {
   return job;
 }
 function active_() {
-  const id = props_().getProperty('ACTIVE_JOB_ID');
-  const job = id ? recoverJob_(findJob_(id)) : null;
+  const job = recoverJob_(trackedJob_('ACTIVE_JOB_ID'));
   if (job && TERMINAL.includes(job.state)) props_().deleteProperty('ACTIVE_JOB_ID');
   return job;
 }
@@ -174,7 +230,7 @@ function compactState_(state) {
     Object.keys(entry.item_groups || {}).forEach(group => {
       entry.item_groups[group] = entry.item_groups[group].map(item => {
         const small = {};
-        ['itemKey', 'title', 'decision', 'reason', 'mode'].forEach(k => small[k] = item[k]);
+        ['itemKey', 'title', 'decision', 'reason', 'mode', 'room_name', 'target_key'].forEach(k => small[k] = item[k]);
         return small;
       });
     });
@@ -182,9 +238,16 @@ function compactState_(state) {
   return state;
 }
 function state_(knownManifest, knownJobs) {
-  const snapshot = locked_(() => ({job: active_(), manifestId: setting_('CURRENT_MANIFEST_ID'),
-    ids: JSON.parse(props_().getProperty('RECENT_JOB_IDS') || '[]'), order: listOrder_(),
-    dailyId: props_().getProperty('LAST_DAILY_COLLECTION_JOB_ID')}));
+  const snapshot = locked_(() => {
+    let job, unreadableActive;
+    try { job = active_(); } catch (error) {
+      if (!error.jobRecordUnavailable) throw error;
+      unreadableActive = {id: props_().getProperty('ACTIVE_JOB_ID'), error: error};
+    }
+    return {job: job, unreadableActive: unreadableActive, manifestId: setting_('CURRENT_MANIFEST_ID'),
+      ids: JSON.parse(props_().getProperty('RECENT_JOB_IDS') || '[]'), order: listOrder_(),
+      dailyId: props_().getProperty('LAST_DAILY_COLLECTION_JOB_ID'), dailyDate: props_().getProperty('DAILY_COLLECTION_DATE')};
+  });
   const {job, manifestId, ids} = snapshot;
   // Immutable snapshot files and old job summaries do not need the worker lock.
   const manifest = manifest_(manifestId);
@@ -193,18 +256,23 @@ function state_(knownManifest, knownJobs) {
   state.display_order = snapshot.order.keys;
   state.order_revision = snapshot.order.revision;
   state.jobs_key = JSON.stringify(ids);
-  if (knownJobs !== state.jobs_key) state.jobs = ids.slice(0, 1).map(id => summaryJob_(id));
+  if (knownJobs !== state.jobs_key) state.jobs = ids.slice(0, 1).map(id => summaryJob_(id, manifest));
   else delete state.jobs;
-  state.job = job ? publicJob_(job) : (ids.length ? summaryJob_(ids[0]) : publicJob_(null));
+  const blocked = snapshot.unreadableActive;
+  state.job = job ? publicJob_(job) : blocked ? unreadableJob_(blocked.id, blocked.error, manifest, true)
+    : (ids.length ? summaryJob_(ids[0], manifest) : publicJob_(null));
   delete state.job.logs;
   delete state.job.response;
   state.job.remote_log = !!state.job.id;
   state.daily_review_job = snapshot.dailyId && snapshot.dailyId !== state.job.id
-    ? summaryJob_(snapshot.dailyId) : state.job;
+    ? summaryJob_(snapshot.dailyId, manifest) : state.job;
+  if (state.daily_review_job.job_record_unavailable && snapshot.dailyId === state.daily_review_job.id && snapshot.dailyDate) {
+    state.daily_review_job = {...state.daily_review_job, scheduled_date: snapshot.dailyDate, kind: 'collect'};
+  }
   if (!state.daily_review_job.scheduled_date) state.daily_review_job = null;
-  state.busy = !!job && !TERMINAL.includes(job.state);
+  state.busy = !!blocked || !!job && !TERMINAL.includes(job.state);
   state.cloud = true;
-  state.version = '2.9.2';
+  if (!state.not_modified && !state.version) state.version = '2.9.2';
   state.folder = 'Google Drive';
   state.today = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd');
   state.drive_url = 'https://drive.google.com/drive/folders/' + setting_('ROOT_FOLDER_ID');
@@ -235,7 +303,7 @@ function uiRequest(path, payload, requestId) {
     }
     const value = locked_(() => {
       if (path === '/api/list-order') return saveListOrder_(payload);
-      if (path === '/api/job') return publicJob_(recoverJob_(findJob_(payload.id)));
+      if (path === '/api/job') return displayJob_(payload.id, true);
       if (path === '/api/stop') {
         const job = active_();
         if (!job || TERMINAL.includes(job.state)) return {message: '진행 중인 작업이 없습니다.'};
@@ -270,7 +338,15 @@ function dispatch_(kind, payload, requestId, origin) {
   const manualForce = kind === 'apply' && payload.force_manual === true && Array.isArray(payload.edits)
     && payload.edits.length > 0 && payload.edits.every(e => e && e.room_authority === 'manual');
   if (payload.revision !== state.revision && !manualForce) throw new Error('DB가 변경되었습니다. 새로고침 후 다시 선택해 주세요.');
-  if (kind === 'collect' && payload.review_batch === true) {
+  if (kind === 'collect' && payload.review_all === true) {
+    if (payload.review_batch === true || payload.all === true) throw new Error('일괄 재수집 범위를 하나만 선택해 주세요.');
+    // The worker resolves this scope from current inventory. Old snapshots lack review_kind.
+    const active = state.entries.filter(e => !e.archived);
+    if (active.every(e => e.review_kind !== undefined) &&
+        !active.some(e => e.review_recollection_pending === true || e.review_kind === 'source' || e.review_kind === 'inventory')) {
+      throw new Error('확인이 필요한 항목이 없습니다. 목록을 새로고침해 주세요.');
+    }
+  } else if (kind === 'collect' && payload.review_batch === true) {
     const requested = new Set(Array.isArray(payload.keys) ? payload.keys : []);
     if (payload.all === true || !state.entries.some(e => !e.archived && e.review_recollection_pending === true && requested.has(e.key))) {
       throw new Error('저장 후 재수집을 기다리는 항목이 없습니다. 목록을 새로고침해 주세요.');
@@ -360,10 +436,23 @@ function scheduledDailyCollection_() {
     // Stable job identity also prevents duplicates after a timeout or a partial write.
     const hash = sha_(Utilities.newBlob('daily-collection:' + date).getBytes()).slice(0, 32);
     const id = [hash.slice(0, 8), hash.slice(8, 12), hash.slice(12, 16), hash.slice(16, 20), hash.slice(20)].join('-');
-    const existing = findJob_(id);
+    let existing;
+    try { existing = findJob_(id); }
+    catch (error) {
+      // The scheduled ID already exists. Keep that day's record and never create a second one.
+      if (error.jobRecordUnavailable) return;
+      throw error;
+    }
     if (existing) {
-      const retry = existing.retry_job_id && findJob_(existing.retry_job_id);
-      props_().setProperty('LAST_DAILY_COLLECTION_JOB_ID', retry ? retry.id : id);
+      let lastId = id;
+      if (existing.retry_job_id) {
+        try { if (findJob_(existing.retry_job_id)) lastId = existing.retry_job_id; }
+        catch (error) {
+          if (!error.jobRecordUnavailable) throw error;
+          lastId = existing.retry_job_id;
+        }
+      }
+      props_().setProperty('LAST_DAILY_COLLECTION_JOB_ID', lastId);
       props_().setProperty('DAILY_COLLECTION_DATE', date);
       return;
     }
@@ -381,8 +470,8 @@ function scheduledDailyCollection_() {
 function monitorActiveJob_() {
   const snapshot = locked_(() => {
     props_().setProperty('JOB_MONITOR_AFTER', String(Date.now() + 120000));
-    const id = props_().getProperty('ACTIVE_JOB_ID') || props_().getProperty('STARTUP_RETRY_JOB_ID');
-    return id ? findJob_(id) : null;
+    const key = props_().getProperty('ACTIVE_JOB_ID') ? 'ACTIVE_JOB_ID' : 'STARTUP_RETRY_JOB_ID';
+    return trackedJob_(key, true);
   });
   if (!snapshot || (TERMINAL.includes(snapshot.state) && props_().getProperty('STARTUP_RETRY_JOB_ID') !== snapshot.id)) return;
   let run = null;
@@ -402,8 +491,9 @@ function monitorActiveJob_() {
     }
   } catch (_) { console.error(JSON.stringify({event: 'job_monitor_unavailable'})); }
   return locked_(() => {
-    if (props_().getProperty('ACTIVE_JOB_ID') !== snapshot.id && props_().getProperty('STARTUP_RETRY_JOB_ID') !== snapshot.id) return;
-    const job = findJob_(snapshot.id);
+    const key = props_().getProperty('ACTIVE_JOB_ID') === snapshot.id ? 'ACTIVE_JOB_ID' : 'STARTUP_RETRY_JOB_ID';
+    if (props_().getProperty(key) !== snapshot.id) return;
+    const job = trackedJob_(key, true);
     if (!job || job.execution !== snapshot.execution) return;
     // A published snapshot takes precedence over a runner/network failure.
     if (current_().job_id === job.id) {

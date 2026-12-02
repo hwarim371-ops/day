@@ -24,12 +24,17 @@ function harness() {
     setContentType(type) { this.type = type; return this; }
   }
   class File {
-    constructor(name, bytes) { this.id = String(++counter); this.name = name; this.bytes = Buffer.from(bytes); files.set(this.id, this); }
+    constructor(name, bytes) {
+      this.id = String(++counter); this.name = name; this.bytes = Buffer.from(bytes);
+      this.modified = clock; files.set(this.id, this);
+    }
     getId() { return this.id; }
+    getLastUpdated() { return new Date(this.modified); }
+    getSize() { return this.bytes.length; }
     getBlob() { reads.push({name: this.name, locked: lockHeld}); return new Blob(this.bytes, '', this.name); }
     setContent(text) {
       if (failJobWrite && this.name.endsWith('.json') && /^[a-f0-9]{8}-/.test(this.name)) throw Error('simulated write failure');
-      this.bytes = Buffer.from(text); return this;
+      this.bytes = Buffer.from(text); this.modified = clock; return this;
     }
   }
   class Folder extends File {
@@ -385,6 +390,22 @@ test('a batch dispatch requires a saved active review and an explicit selection'
   assert.equal(start().ok, true);
   assert.equal(h.dispatchInputs[0].needs_browser, 'true');
 });
+test('all outstanding reviews is distinct from a saved-only batch and from collecting every entry', () => {
+  const h = harness();
+  const file = h.files.get(h.context.current_().files['state.json']);
+  const entry = h.state.entries[0];
+  const put = (entries) => file.setContent(JSON.stringify({...h.state, entries}));
+  const payload = {kind:'collect', revision:h.state.revision, review_all:true, change_review:true, all:false, keys:[]};
+  const start = extra => h.context.uiRequest('/api/start', {...payload, ...extra}, requestId());
+  put([{...entry, review_kind:null}, {...entry, key:'b'.repeat(20), archived:true, review_kind:'source'}]);
+  assert.equal(start().ok, false);
+  put([{...entry, review_kind:'source'}]);
+  assert.equal(start({all:true}).ok, false);
+  assert.equal(start({review_batch:true}).ok, false);
+  assert.equal(h.dispatchCount(), 0);
+  assert.equal(start().ok, true);
+  assert.equal(h.dispatchCount(), 1);
+});
 test('business refresh is owner and revision protected, with one authenticated job', () => {
   const h = harness(), revision = h.context.uiRequest('/api/state').value.revision;
   h.setEmail('not-owner@example.com');
@@ -439,6 +460,15 @@ test('unchanged idle polling does not reread Drive history or snapshots', () => 
   assert.equal(next.job.remote_log, true);
   assert.equal(next.job.logs, undefined);
   assert.equal(h.reads.length, 0);
+});
+test('the cloud UI reports the published collector version across cached refreshes', () => {
+  const h = harness(), file = h.files.get(h.context.current_().files['state.json']);
+  file.setContent(JSON.stringify({...h.state, version: '2.12.3'}));
+  const first = h.context.uiRequest('/api/state').value;
+  assert.equal(first.version, '2.12.3');
+  const cached = h.context.uiRequest('/api/state', {manifest:first.manifest, jobs_key:first.jobs_key}).value;
+  assert.equal(cached.not_modified, true);
+  assert.equal(cached.version, undefined);
 });
 test('compact editor projection keeps identity and removes large raw page text', () => {
   const h = harness();
@@ -595,6 +625,153 @@ test('crash after publication recovers outcome without replacing cloud job ID', 
   assert.equal(state.job.state, 'issues');
   assert.equal(state.busy, false);
 });
+const storedJobFile = (h, id) => [...h.files.values()].find(file => file.name === id + '.json');
+
+test('an empty active job is fenced during the grace period and unrelated owner operations recover afterward', () => {
+  const h = harness(), pointer = h.props.get('CURRENT_MANIFEST_ID');
+  const previous = h.start().id;
+  h.action(previous, h.claim(previous).value.lease, 'fail', {message: '이전 작업 기록'});
+  const {id, payload} = h.start(), file = storedJobFile(h, id);
+  file.setContent('');
+  h.props.set('STARTUP_RETRY_JOB_ID', id);
+  h.props.set('LAST_DAILY_COLLECTION_JOB_ID', id);
+  h.props.set('DAILY_COLLECTION_DATE', '2026-09-11');
+  const fresh = h.context.uiRequest('/api/state').value;
+  assert.equal(fresh.busy, true); assert.equal(fresh.job.id, id);
+  assert.equal(h.claim(id).code, 'SERVICE_TEMPORARY');
+  assert.equal(h.start().result.ok, false);
+  assert.equal(h.props.get('ACTIVE_JOB_ID'), id);
+
+  h.advance(121000);
+  const claim = h.claim(id);
+  assert.equal(claim.code, 'JOB_RECORD_EMPTY'); assert.equal(claim.stage, 'load_job');
+  assert.equal(claim.retryable, false);
+  assert.equal(h.props.get('ACTIVE_JOB_ID'), id, 'closed worker requests do not alter authority');
+  const recovered = h.context.uiRequest('/api/state').value;
+  assert.equal(recovered.busy, false); assert.equal(recovered.job.id, id);
+  assert.equal(recovered.job.state, 'interrupted'); assert.equal(recovered.job.job_record_unavailable, true);
+  assert.equal(recovered.daily_review_job.id, id); assert.equal(recovered.daily_review_job.scheduled_date, '2026-09-11');
+  assert.equal(h.props.has('ACTIVE_JOB_ID'), false); assert.equal(h.props.has('STARTUP_RETRY_JOB_ID'), false);
+  assert.deepEqual(Array.from(h.context.uiRequest('/api/jobs').value.jobs, job => job.id), [id, previous]);
+  assert.equal(h.context.uiRequest('/api/job', {id}).value.job_record_unavailable, true);
+  assert.equal(h.context.uiRequest('/api/start', payload, id).ok, false);
+  const next = h.start();
+  assert.equal(next.result.ok, true);
+  assert.equal(h.claim(next.id).ok, true);
+  assert.equal(h.claim(id).code, 'JOB_RECORD_EMPTY');
+  assert.equal(h.props.get('ACTIVE_JOB_ID'), next.id);
+  assert.equal(h.props.get('CURRENT_MANIFEST_ID'), pointer);
+  assert.equal(file.getSize(), 0); assert.equal(h.dispatchCount(), 3);
+});
+
+test('a brief zero-byte observation or ambiguous record never releases a live job', () => {
+  const h = harness(), {id} = h.start(), file = storedJobFile(h, id);
+  const blob = file.getBlob.bind(file), size = file.getSize.bind(file);
+  h.advance(121000);
+  let readCount = 0;
+  file.getBlob = () => ++readCount === 1 ? {getDataAsString: () => ''} : blob();
+  file.getSize = () => 0;
+  assert.equal(h.context.uiRequest('/api/state').value.busy, true);
+  assert.equal(h.props.get('ACTIVE_JOB_ID'), id);
+  assert.equal(h.start().result.ok, false);
+  file.getSize = size;
+  file.getBlob = () => {throw new Error('Drive temporarily unavailable');};
+  assert.equal(h.claim(id).code, 'SERVICE_TEMPORARY');
+  assert.throws(() => h.context.monitorActiveJob_(), /temporarily unavailable/);
+  assert.equal(h.props.get('ACTIVE_JOB_ID'), id);
+  file.getBlob = blob;
+  file.setContent('{invalid');
+  assert.equal(h.claim(id).code, 'JOB_RECORD_INVALID');
+  assert.equal(h.context.uiRequest('/api/state').value.busy, true);
+  assert.equal(h.start().result.ok, false);
+  assert.equal(h.props.get('ACTIVE_JOB_ID'), id);
+});
+
+test('recent or scheduled unreadable history is isolated from a healthy live job', () => {
+  const h = harness();
+  h.setClock('2026-10-08T22:00:00+09:00');
+  const {job_id: old} = h.context.scheduledDailyCollection_();
+  h.action(old, h.claim(old).value.lease, 'fail', {message:'테스트 종료'});
+  storedJobFile(h, old).setContent('');
+  h.advance(121000);
+  const newJob = h.start();
+  assert.equal(newJob.result.ok, true); assert.equal(h.claim(newJob.id).ok, true);
+  const state = h.context.uiRequest('/api/state').value;
+  assert.equal(state.busy, true); assert.equal(state.job.id, newJob.id);
+  assert.equal(state.daily_review_job.id, old); assert.equal(state.daily_review_job.job_record_unavailable, true);
+  assert.equal(state.daily_review_job.scheduled_date, '2026-10-08');
+  assert.equal(h.context.uiRequest('/api/jobs').value.jobs[1].job_record_unavailable, true);
+  assert.equal(h.props.get('ACTIVE_JOB_ID'), newJob.id);
+});
+
+test('an empty prior record permits an official next-day job without recreating the scheduled ID', () => {
+  const h = harness(), pointer = h.props.get('CURRENT_MANIFEST_ID');
+  h.setClock('2026-10-08T22:00:00+09:00');
+  const {job_id: old} = h.context.scheduledDailyCollection_();
+  storedJobFile(h, old).setContent('');
+  h.props.delete('DAILY_COLLECTION_DATE');
+  h.advance(121000);
+  h.context.scheduledDailyCollection_();
+  assert.equal(h.dispatchCount(), 1); assert.equal(h.props.get('DAILY_COLLECTION_DATE'), undefined);
+  h.setClock('2026-10-09T22:00:00+09:00');
+  const next = h.context.scheduledDailyCollection_();
+  assert.ok(next.job_id && next.job_id !== old);
+  assert.equal(h.dispatchCount(), 2); assert.equal(h.claim(next.job_id).ok, true);
+  assert.equal(storedJobFile(h, old).getSize(), 0);
+  assert.equal(h.props.get('CURRENT_MANIFEST_ID'), pointer);
+});
+
+test('the scheduled trigger can start a separate job after confirming an empty earlier record', () => {
+  const h = harness(), pointer = h.props.get('CURRENT_MANIFEST_ID');
+  h.setClock('2026-10-08T21:55:00+09:00');
+  const {id: old} = h.start(), lease = h.claim(old).value.lease;
+  const file = storedJobFile(h, old), oldRecord = file.getBlob().getDataAsString();
+  file.setContent('');
+  h.setClock('2026-10-08T22:00:00+09:00');
+  const next = h.context.scheduledDailyCollection_();
+  assert.ok(next.job_id && next.job_id !== old);
+  assert.equal(h.dispatchCount(), 2); assert.equal(h.claim(next.job_id).ok, true);
+  assert.equal(file.getSize(), 0);
+
+  // Even an externally restored job can no longer publish under an earlier lease.
+  file.setContent(oldRecord);
+  const priorCommit = h.action(old, lease, 'commit', commitPayload(h));
+  assert.ok(['JOB_NOT_ACTIVE', 'INVALID_LEASE'].includes(priorCommit.code));
+  assert.equal(h.props.get('ACTIVE_JOB_ID'), next.job_id);
+  assert.equal(h.props.get('CURRENT_MANIFEST_ID'), pointer);
+});
+
+test('published manifest supplies outcome for an empty job without reconstructing lease or job payload', () => {
+  const h = harness(), {id} = h.start(), lease = h.claim(id).value.lease;
+  const commit = commitPayload(h);
+  assert.equal(h.action(id, lease, 'commit', commit).value.saved, true);
+  const pointer = h.props.get('CURRENT_MANIFEST_ID');
+  const file = storedJobFile(h, id);
+  file.setContent('');
+  h.props.set('ACTIVE_JOB_ID', id);
+  h.advance(121000);
+  const status = h.context.uiRequest('/api/state').value.job;
+  assert.equal(status.state, commit.progress.state);
+  assert.equal(status.completed, commit.progress.completed);
+  assert.equal(status.job_record_unavailable, true);
+  assert.equal(h.context.uiRequest('/api/job', {id}).value.state, commit.progress.state);
+  assert.equal(h.claim(id).code, 'JOB_RECORD_EMPTY');
+  assert.equal(h.action(id, lease, 'commit', commit).code, 'JOB_RECORD_EMPTY');
+  assert.equal(h.props.get('CURRENT_MANIFEST_ID'), pointer);
+  assert.equal(file.getSize(), 0);
+});
+
+test('cloud state retains approved aliases with product ID while omitting raw page content', () => {
+  const h = harness(), manifest = h.context.current_();
+  const room = {itemKey:'product:/booking/3/bizes/123/items/456', title:'출처 A-2', decision:'room',
+    reason:'사용자가 객실로 확인한 상품', mode:'include', room_name:'저장 별칭', target_key:'a'.repeat(20)};
+  h.files.get(manifest.files['state.json']).setContent(JSON.stringify({...h.state, entries:[{
+    ...h.state.entries[0], item_groups:{room:[{...room, text:'private text', itemUrl:'private URL'}]},
+  }]}));
+  const state = h.context.uiRequest('/api/state').value;
+  assert.deepEqual({...state.entries[0].item_groups.room[0]}, room);
+});
+
 test('missing heartbeat invalidates late worker commits', () => {
   const h = harness(), {id} = h.start(), lease = h.claim(id).value.lease, pointer = h.props.get('CURRENT_MANIFEST_ID');
   h.advance(6 * 60 * 1000);
