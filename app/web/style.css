@@ -1745,3 +1745,122 @@ dialog::backdrop {
 .approval-assignment { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 12px 0; border-top: 1px solid #e0e6e5; }
 .approval-assignment strong { font-size: 12px; overflow-wrap: anywhere; }
 .approval-assignment .item-rule-options { flex-wrap: wrap; }
+
+#changesView > .section-toolbar {
+  align-items: flex-start;
+}
+#reviewGuide,
+#reviewBatchHint {
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.review-batch {
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+.review-batch .button-group {
+  flex-wrap: wrap;
+}
+#reviewBatchHint {
+  text-align: end;
+}
+#changesView [data-review-count] {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+#changesView [aria-pressed="true"] [data-review-count] {
+  color: inherit;
+}
+.review-extra {
+  margin-inline-start: auto;
+}
+.review-extra summary {
+  cursor: pointer;
+  padding: 5px 0;
+  color: var(--ink);
+}
+.review-extra > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding-top: 6px;
+}
+.review-row .review-guidance {
+  margin: 10px 0 6px 28px;
+  overflow-wrap: anywhere;
+}
+.review-guidance strong {
+  color: var(--ink);
+}
+.review-guidance p {
+  margin-top: 3px;
+}
+.review-row-actions a.primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 6px 11px;
+  border-radius: var(--radius);
+  background: var(--green);
+  color: white;
+  font-weight: 600;
+}
+.review-row-actions a.primary:hover {
+  background: #0c6240;
+}
+.review-row .review-match,
+.review-editor small,
+.review-editor .help {
+  color: var(--muted);
+  font-size: 12px;
+}
+.review-editor label {
+  display: block;
+  font-weight: 600;
+}
+.review-editor > label,
+.review-editor > p:last-child {
+  margin-top: 12px;
+}
+.review-editor > p {
+  color: var(--muted);
+}
+#reviewRoomDiff .manual-authority {
+  display: flex;
+  font-weight: 500;
+}
+#reviewRoomNames {
+  display: block;
+  min-height: 10rem;
+  margin: 6px 0;
+  font-weight: 400;
+}
+#reviewRoomDiff {
+  margin-top: 12px;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 740px) {
+  .review-batch {
+    width: 100%;
+  }
+  .review-batch .button-group {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .review-batch #applyChanges {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+  #reviewBatchHint {
+    text-align: start;
+  }
+  .review-extra[open] {
+    flex: 1 0 100%;
+  }
+  .review-row .review-guidance {
+    margin-inline-start: 0;
+  }
+}
