@@ -41,7 +41,7 @@ from room_reconcile import exact_bindings, plan_changes, catalog_signature
 from booking_pricing import nightly_max, only_price_changed
 from booking_business import POLICY, assess, valid_counts
 
-VERSION = "2.12.2"
+VERSION = "2.12.3"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -178,6 +178,7 @@ class Manager:
             archived = set(self.store.meta["archived"])
             overlapping = set().union(*overlapping_rooms(entries, archived).values())
             review_pending = self.store.meta.get("review_recollection_pending", {})
+            capture_choices = self.capture_choices(e for e in entries if entry_key(e) not in archived)
             rows = []
             for e in entries:
                 key = entry_key(e)
@@ -217,6 +218,9 @@ class Manager:
                 proposal = review_proposal(proposal, e.rooms, manual=manual, excluded=groups.get("excluded", []))
                 groups = {name: [{k: item.get(k) for k in ("itemKey", "title", "decision", "reason", "mode")}
                                  for item in items] for name, items in groups.items()}
+                for items in groups.values():
+                    for item in items:
+                        item.update(capture_choices.get((e.company_id, item["itemKey"]), {}))
                 rows.append({**asdict(e), "key": key, "region": self.store.meta["regions"].get(key, ""),
                     "archived": key in archived, "changed": pending, "pending_collection": pending,
                     "review_recollection_pending": bool(review_token and key not in archived),
@@ -245,7 +249,16 @@ class Manager:
             raise ValueError("DB가 바뀌었습니다. 새로고침 후 다시 선택해 주세요.")
         active = [e for e in entries if entry_key(e) not in self.store.meta["archived"]]
         keys = payload.get("keys")
-        if payload.get("all") is True:
+        if payload.get("review_all") is True:
+            if payload.get("all") is True or payload.get("review_batch") is True:
+                raise ValueError("확인 필요 전체 수집은 다른 수집 범위와 함께 요청할 수 없습니다.")
+            # The open page can have an older subset of the review queue even with the same DB revision.
+            scope = {row["key"] for row in self.state()["entries"] if not row["archived"]
+                     and (needs_change_review(row) or row.get("review_recollection_pending"))}
+            selected = [e for e in active if entry_key(e) in scope]
+            if not selected:
+                raise ValueError("수집할 확인 필요 항목이 없습니다.")
+        elif payload.get("all") is True:
             selected = active
         elif isinstance(keys, list) and keys:
             selected = [e for e in active if entry_key(e) in keys]
@@ -262,7 +275,10 @@ class Manager:
             if self.busy():
                 raise ValueError("작업 중입니다. 완료 또는 중지 후 다시 실행해 주세요.")
             checkin = core.parse_date(payload.get("date") or date.today().isoformat())
-            if kind == "collect" and payload.get("review_batch") is True:
+            review_all = payload.get("review_all") is True
+            if review_all and kind != "collect":
+                raise ValueError("확인 필요 전체 범위는 수집에서만 사용할 수 있습니다.")
+            if kind == "collect" and not review_all and payload.get("review_batch") is True:
                 keys = payload.get("keys")
                 if payload.get("all") is True or not isinstance(keys, list) or any(not isinstance(key, str) for key in keys):
                     raise ValueError("재수집할 저장 항목을 선택해 주세요.")
@@ -278,10 +294,10 @@ class Manager:
                 raise ValueError("알 수 없는 작업입니다.")
             if kind == "verify" and not payload.get("links", "").strip():
                 raise ValueError("네이버 플레이스 링크 또는 업체번호를 입력해 주세요.")
-            reviews = None
+            reviews = {entry_key(e) for e in selected} if review_all else None
             requested_review = any(payload.get(flag) is True for flag in ("all", "auto_review", "change_review"))
             published = published_state and published_state.get("revision") == payload.get("revision")
-            if kind == "collect" and (requested_review or published):
+            if kind == "collect" and reviews is None and (requested_review or published):
                 state = published_state if published else self.state()
                 scope = {entry_key(e) for e in selected}
                 pending = {r["key"] for r in state["entries"] if needs_change_review(r)}
@@ -350,12 +366,28 @@ class Manager:
         saved = self.store.meta.get("manual_rooms", {}).get(entry_key(entry), {})
         return bool(saved) and saved.get("rooms") == entry.rooms
 
+    def capture_names(self, entry):
+        saved = self.store.meta.get("manual_rooms", {}).get(entry_key(entry), {})
+        return saved.get("capture_names", {}) if saved.get("rooms") == entry.rooms else {}
+
+    def capture_choices(self, entries):
+        return {(entry.company_id, identity): {"room_name": name, "target_key": entry_key(entry)}
+                for entry in entries for identity, name in self.capture_names(entry).items()}
+
+    def capture_aliases(self, entry):
+        # A name-only card can be stored but cannot establish occupancy on a later page.
+        return {normalize(name): {"itemKey": identity if core.BOOKING_ITEM.fullmatch(identity) else None}
+                for identity, name in self.capture_names(entry).items()}
+
+    def matching_aliases(self, entry, extra=None):
+        return {**self.data["room_bindings"].get(entry_key(entry), {}), **(extra or {}),
+                **self.capture_aliases(entry)}
+
     def entry_snapshot(self, entry, snapshot):
         rules = self.rules(entry.company_id)
         key = entry_key(entry)
-        aliases = self.data["room_bindings"].get(key, {})
+        aliases = self.matching_aliases(entry, snapshot.get("manualSourceAliases", {}).get(key))
         if self.manual_rooms(entry):
-            aliases = {**aliases, **snapshot.get("manualSourceAliases", {}).get(key, {})}
             # User-confirmed rooms win over all automatic and older product decisions.
             cards = snapshot.get("roomCards", [])
             keys = core.normalized_room_list(entry.rooms)
@@ -371,16 +403,18 @@ class Manager:
         key = entry_key(entry)
         dated_products = manual_products(snapshot)
         from_dated = manual_product_bindings(entry.rooms, dated_products)
-        aliases = self.data["room_bindings"].get(key, {})
+        captures = {normalize(name): identity for identity, name in self.capture_names(entry).items()}
+        aliases = {**self.data["room_bindings"].get(key, {}),
+                   **{name: identity for name, identity in captures.items() if core.BOOKING_ITEM.fullmatch(identity)}}
         cards = snapshot.get("roomCards", [])
         keys = core.normalized_room_list(entry.rooms)
         dated_ids = Counter(item_key(card) for card in cards)
         claimed = {identity for identity in aliases.values() if dated_ids[identity]}
         extra = {room: identity for room, identity in from_dated.items()
-                 if not dated_ids[aliases.get(room)] and identity not in claimed}
+                 if room not in captures and not dated_ids[aliases.get(room)] and identity not in claimed}
 
         def missing_names():
-            combined = {**aliases, **extra}
+            combined = self.matching_aliases(entry, extra)
             matched = [core.choose_best_room_card(room, cards, [], keys, combined)[0] for room in keys]
             counts = Counter(item_key(card) for card in matched if card is not None)
             return [name for name, card in zip(entry.rooms, matched)
@@ -417,7 +451,7 @@ class Manager:
                                       if room in before and counts[identity] == 1}
                             used = set(extra.values()) | {identity for identity in aliases.values() if dated_ids[identity]}
                             for room, identity in proven.items():
-                                if dated_ids[identity] == 1 and identity not in used:
+                                if room not in captures and dated_ids[identity] == 1 and identity not in used:
                                     extra[room] = identity
                                     used.add(identity)
                             missing = missing_names()
@@ -449,6 +483,7 @@ class Manager:
                 old_rules = self.entry_snapshot(peer, previous)["roomRules"] if self.manual_rooms(peer) else rules
                 peer_aliases = exact_bindings(peer.rooms, previous.get("roomCards", []), old_rules,
                                              self.data["room_bindings"].get(entry_key(peer)))
+                peer_aliases = self.matching_aliases(peer, peer_aliases)
                 peer_cards = current.get("roomCards", []) if self.manual_rooms(peer) else partition(current, rules)["room"]
                 peer_keys = core.normalized_room_list(peer.rooms)
                 for name in peer_keys:
@@ -457,12 +492,13 @@ class Manager:
                         other_ids.add(item_key(card))
             plan = plan_changes(entry.rooms, current, scoped_rules, bindings,
                                 manual=self.manual_rooms(entry), split=bool(peers), other_item_keys=other_ids,
-                                automatic=not incomplete_catalog(current),
+                                captured=self.capture_aliases(entry), automatic=not incomplete_catalog(current),
                                 inactive=self.store.meta.get("auto_inactive_rooms", {}).get(key, []), withdrawn=withdrawn)
             if plan["changed"] or plan["identity_changed"]:
                 cards = partition(current, scoped_rules)["room"]
                 names = core.normalized_room_list(plan["rooms"])
-                matched = [core.choose_best_room_card(name, cards, [], names, plan["bindings"])[0] for name in names]
+                match_aliases = {**plan["bindings"], **self.capture_aliases(entry)}
+                matched = [core.choose_best_room_card(name, cards, [], names, match_aliases)[0] for name in names]
                 identities = [item_key(card) for card in matched if card is not None]
                 conflict = len(identities) != len(set(identities)) or bool(other_ids.intersection(identities))
                 uncertain = any(card.get("availabilityState") in {"unknown", "not_operating"} for card in cards)
@@ -553,7 +589,7 @@ class Manager:
         manual = self.manual_rooms(entry)
         for member in group:
             keys = core.normalized_room_list(member.rooms)
-            aliases = snapshot["roomAliases"] if member.excel_row == entry.excel_row else self.data["room_bindings"].get(entry_key(member))
+            aliases = snapshot["roomAliases"] if member.excel_row == entry.excel_row else self.matching_aliases(member)
             for room in member.rooms:
                 card, _ = core.choose_best_room_card(core.normalize_name(room), filtered["roomCards"], [], keys, aliases)
                 if card is not None:
@@ -1044,7 +1080,7 @@ class Manager:
                 self.log(verified["name"] + ": " + verified["status"])
                 self.persist()
 
-    def apply(self, payload, *, room_rules=None, archive_keys=()):
+    def apply(self, payload, *, room_rules=None, archive_keys=(), capture_names=None):
         with self.lock:
             if self.busy():
                 raise ValueError("작업 중에는 DB를 저장할 수 없습니다. 중지 후 저장해 주세요.")
@@ -1094,7 +1130,8 @@ class Manager:
                             and previous.get("rules_revision") == self.rules_revision(old.company_id)):
                         price_rows[key] = previous
             result = self.store.apply(payload, room_rules=room_rules, archive_keys=archive_keys,
-                                      _price_policy=price_policy, _price_rows=price_rows, _review_edit_keys=review_keys)
+                                      _price_policy=price_policy, _price_rows=price_rows, _review_edit_keys=review_keys,
+                                      _capture_names=capture_names)
             after_entries = {entry_key(e): e for e in self.store.entries()[0]}
             queued = set(result.get("review_recollection_pending", []))
             for edit, new_key in zip(edits, result["keys"]):
@@ -1149,9 +1186,14 @@ class Manager:
             cards = {item_key(c): c for c in catalog["snapshot"].get("roomCards", [])}
             decisions = payload.get("decisions", [])
             if (not cards or not isinstance(decisions, list) or len(decisions) != len(cards)
-                    or {v.get("itemKey") for v in decisions} != set(cards)):
+                    or not all(isinstance(v, dict) and isinstance(v.get("itemKey"), str) for v in decisions)
+                    or {v["itemKey"] for v in decisions} != set(cards)):
                 raise ValueError("모든 수집 상품의 확인 결과가 필요합니다. 목록을 다시 열어 주세요.")
             rooms = {key: [] for key in targets}
+            capture_names = {key: {} for key in targets}
+            previous_choices = self.capture_choices(group)
+            assigned_names = set()
+            confirmed_at = datetime.now().isoformat(timespec="microseconds")
             rules = copy.deepcopy(self.rules(company))
             for choice in decisions:
                 card = cards[choice["itemKey"]]
@@ -1162,19 +1204,33 @@ class Manager:
                     target = choice.get("target_key")
                     if target not in targets:
                         raise ValueError("새 객실이 들어갈 분류를 선택해 주세요.")
-                    if not str(card.get("title", "")).strip():
+                    source_name = str(card.get("title") or "").strip()
+                    if not source_name:
                         raise ValueError("이름을 확인할 수 없는 상품은 제외하거나 다시 수집해 주세요.")
-                    rooms[target].append(card["title"])
-                rules[choice["itemKey"]] = {"mode": mode, "title": card["title"], "updated_at": now()}
+                    identity = item_key(card)
+                    previous = previous_choices.get((company, identity), {})
+                    name = choice.get("room_name", previous.get("room_name", source_name))
+                    if (not isinstance(name, str) or not normalize(name) or len(name.strip()) > 180
+                            or len(name.strip().splitlines()) != 1 or any(ord(c) < 32 for c in name.strip())):
+                        raise ValueError("각 상품의 저장 객실명을 1~180자의 한 줄 텍스트로 입력해 주세요.")
+                    name = name.strip()
+                    normalized = normalize(unicodedata.normalize("NFC", name))
+                    if normalized in assigned_names:
+                        raise ValueError("한 업체에서 같은 객실명을 두 상품 또는 여러 분류에 지정할 수 없습니다.")
+                    assigned_names.add(normalized)
+                    rooms[target].append(name)
+                    if name != source_name or previous.get("room_name") == name:
+                        capture_names[target][identity] = name
+                rules[choice["itemKey"]] = {"mode": mode, "title": card["title"], "updated_at": confirmed_at}
             empty = {key for key in targets if not rooms[key]}
             if set(payload.get("archive_empty_keys", [])) != empty:
                 raise ValueError("객실이 없는 분류의 보관 여부를 확인해 주세요.")
             if len(empty) == len(targets):
                 raise ValueError("확정할 객실이 없습니다. 수집 오류인지 확인해 주세요.")
             edits = [{**asdict(e), "key": key, "rooms": rooms[key] or e.rooms,
-                      "room_authority": "auto"} for key, e in targets.items()]
+                      "room_authority": "manual" if capture_names[key] else "auto"} for key, e in targets.items()]
             result = self.apply({"revision": revision, "edits": edits, "review_edit": True},
-                                room_rules={company: rules}, archive_keys=empty)
+                                room_rules={company: rules}, archive_keys=empty, capture_names=capture_names)
             result["keys"] = [key for key in result["keys"] if key not in empty]
             result["archived_keys"] = sorted(empty)
             result["approved_rooms"] = {key: value for key, value in rooms.items() if value}

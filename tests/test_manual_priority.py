@@ -64,6 +64,85 @@ class ManualPriorityTests(unittest.TestCase):
         proposal = self.manager._proposal(entry, snapshot, self.manager.store.entries()[1])
         self.assertEqual((proposal['added'], proposal['removed'], proposal['changed']), ([], [], False))
 
+    def capture_fixture(self):
+        state = self.manager.state()
+        owner, peer = state['entries'][:2]
+        cards = [{'itemKey': f'product:/booking/3/bizes/777/items/{i}', 'title': title, 'schemaVersion': 3,
+                  'unitEvidence': True, 'overnightEvidence': True, 'availabilityEvidence': True,
+                  'availabilityState': 'available', 'statusLabels': []}
+                 for i, title in enumerate(['A동(가야산뷰)', 'B동(논/산/하천 뷰)', 'G-1'], 1)]
+        catalog = {'roomCards': cards, 'listingStable': True, 'occupancy_evidence': 'verified', 'strictRoomCards': True}
+        self.manager.data['catalogs'][owner['company_id']] = {'snapshot': catalog, 'checked_at': '2026-12-03T05:49:00'}
+        choices = [{'itemKey': card['itemKey'], 'mode': 'include', 'target_key': row['key']}
+                   for card, row in zip(cards, [owner, owner, peer])]
+        payload = {'key': owner['key'], 'revision': state['revision'], 'rules_revision': owner['rules_revision'],
+                   'items_checked_at': '2026-12-03T05:49:00', 'decisions': choices, 'archive_empty_keys': []}
+        return owner, peer, catalog, payload
+
+    def test_capture_name_survives_reload_source_rename_and_batch_collection(self):
+        owner, peer, catalog, payload = self.capture_fixture()
+        payload['decisions'][0]['room_name'] = ' 가야산 별채 '
+        saved = self.manager.approve_review(payload)
+        self.assertEqual(saved['approved_rooms'][owner['key']], ['가야산 별채', 'B동(논/산/하천 뷰)'])
+        self.assertEqual(set(saved['review_recollection_pending']), {owner['key'], peer['key']})
+        self.manager = Manager(self.folder)
+        rows = self.manager.state()['entries']
+        self.assertEqual([r['room_authority'] for r in rows[:2]], ['manual', 'auto'])
+        captured = next(card for card in rows[1]['item_groups']['room'] if card['itemKey']==catalog['roomCards'][0]['itemKey'])
+        self.assertEqual((captured['title'], captured['room_name'], captured['target_key']),
+                         ('A동(가야산뷰)', '가야산 별채', owner['key']))
+        # An older page that omits the optional field must preserve the owner's name.
+        payload['decisions'][0].pop('room_name')
+        payload.update(revision=saved['revision'], rules_revision=rows[0]['rules_revision'])
+        again = self.manager.approve_review(payload)
+        self.assertEqual(again['approved_rooms'][owner['key']], saved['approved_rooms'][owner['key']])
+        catalog['roomCards'][0]['title'] = '새 상품 제목'
+        catalog['roomCards'][0].update(availabilityState='closed', reserved=True, statusLabels=['예약완료'], availabilityEvidence=False)
+        with patch.object(core, 'BrowserCollector', FakeCollector), patch.object(FakeCollector, 'get_snapshot',
+                return_value=('https://m.place.naver.com', catalog)):
+            execute(FakeBridge(), self.manager, {'kind':'collect','payload':{
+                'keys': [owner['key']], 'review_batch': True, 'revision': again['revision'], 'date': '2026-12-03'}})
+        row = self.manager.state()['entries'][0]
+        self.assertFalse(row['review_recollection_pending'])
+        self.assertEqual(row['rooms'], ['가야산 별채', 'B동(논/산/하천 뷰)'])
+        self.assertEqual((row['result']['reserved_rooms'], row['result']['matched']), (['가야산 별채'], 2))
+
+    def test_named_capture_requires_unique_confirmed_identity_for_later_observation(self):
+        owner, _, catalog, payload = self.capture_fixture()
+        identity = catalog['roomCards'][0]['itemKey']
+        catalog['roomCards'][1].update(itemKey='name:b동', overnightEvidence=False)
+        payload['decisions'][1].update(itemKey='name:b동', room_name='직접 등록한 방')
+        payload['decisions'][0]['room_name'] = '객실 A'
+        self.manager.approve_review(payload)
+        entry = self.manager.store.entries()[0][0]
+        # Another product with the same display name and a weak card cannot substitute for an approved ID.
+        wrong = {**catalog['roomCards'][0], 'itemKey': identity + '99', 'title': '객실 A'}
+        weak = {**catalog['roomCards'][1], 'title': '직접 등록한 방'}
+        sample = {**catalog, 'roomCards': [wrong, weak]}
+        view, coverage = self.manager._manual_source_recheck(entry, sample, object())
+        result = core.analyze_entry_snapshot(entry, self.manager.entry_snapshot(entry, view), [], 'matched', '')
+        self.assertEqual((coverage['dated_missing'], result.matched_count, result.missing_count), (2, 0, 2))
+        self.assertEqual(result.missing_rooms, ['객실 A', '직접 등록한 방'])
+        _, _, changes = self.manager._reconcile_entry(entry, sample, catalog, object(), {}, 'scan')
+        self.assertEqual(changes['missing'], ['객실 A', '직접 등록한 방'])
+        self.assertEqual(changes['renamed'], [])
+        self.assertNotIn('직접등록한방', changes['bindings'])
+        self.assertEqual(changes['bindings']['객실a'], identity)
+        repeated = {**catalog, 'roomCards': [catalog['roomCards'][0], dict(catalog['roomCards'][0])]}
+        _, _, changes = self.manager._reconcile_entry(entry, repeated, catalog, object(), {}, 'scan')
+        self.assertIn('객실 A', changes['missing'])
+
+    def test_invalid_capture_name_never_changes_workbook_or_review_queue(self):
+        _, _, _, payload = self.capture_fixture()
+        db = self.manager.store.db.read_bytes()
+        for name in ('', '   ', '\u200b', None, [], 'x'*181, '두\n줄', 'b동(논/산/하천 뷰)', 'g-1'):
+            with self.subTest(name=name):
+                payload['decisions'][0]['room_name'] = name
+                with self.assertRaises(ValueError):
+                    self.manager.approve_review(payload)
+                self.assertEqual(self.manager.store.db.read_bytes(), db)
+                self.assertFalse(self.manager.store.meta.get('review_recollection_pending'))
+
     def test_forced_stale_rooms_only_preserves_latest_metadata_and_other_rows(self):
         state = self.manager.state()
         old = state['entries'][0]

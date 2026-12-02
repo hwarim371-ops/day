@@ -179,6 +179,47 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(result["review_recollection_pending"], [key])
         self.assertEqual(self.manager.store.entries()[0][0].rooms, ["다른 객실"])
 
+    def test_review_all_collects_latest_active_review_queue_despite_client_filters(self):
+        self.save_review_rows(0, 3)
+        revision = self.manager.store.entries()[1]
+        self.manager.archive({"revision": revision, "keys": self.keys[3:5], "archived": True})
+        published = self.manager.state()
+        published["entries"][5]["proposal"] = {"changed": True}
+        self.seed([self.keys[1], self.keys[4]])
+        self.manager.data["proposals"][self.keys[2]] = {"changed": False, "collection_review": True}
+        payload = {"review_all": True, "change_review": True, "all": False, "revision": revision, "date": "2026-12-01",
+                   "keys": [self.keys[3], self.keys[5], self.keys[0], self.keys[0]]}
+        with patch.object(core, "BrowserCollector", self.collector):
+            _, progress = execute(FakeBridge(), self.manager, {"kind": "collect", "payload": payload}, published)
+        self.assertEqual((progress["total"], progress["completed"]), (3, 3))
+        self.assertEqual(progress["change_review"], {"pending": 3, "auto_handled": 3, "needs_action": 0,
+                                                   "collection_failed": 0, "new": 0})
+        self.assertEqual(self.visited, [e.company_id for e in self.entries[:3]])
+        self.assertEqual(self.review_pending(), [])
+
+    def test_review_all_uses_no_browser_for_empty_stale_or_conflicting_request(self):
+        payload = {"review_all": True, "all": False, "revision": self.rev, "date": "2026-12-01", "keys": self.keys[:1]}
+        with patch.object(core, "BrowserCollector", side_effect=AssertionError("no collection expected")) as collector:
+            for kind, update, message in [
+                ("collect", {}, "수집할 확인 필요 항목이 없습니다"),
+                ("collect", {"revision": "stale"}, "DB가 바뀌었습니다"),
+                ("collect", {"all": True}, "다른 수집 범위"),
+                ("collect", {"review_batch": True}, "다른 수집 범위"),
+                ("scan", {}, "수집에서만"),
+            ]:
+                with self.subTest(kind=kind, update=update), self.assertRaisesRegex(ValueError, message):
+                    self.manager.start(kind, {**payload, **update})
+            collector.assert_not_called()
+
+    def test_saved_review_batch_stays_separate_from_entire_review_queue(self):
+        self.save_review_rows(0, 2)
+        self.seed([self.keys[1]])
+        _, progress = self.collect_keys(self.keys[:2])
+        self.assertEqual((progress["total"], progress["completed"]), (1, 1))
+        self.assertEqual(self.visited, [self.entries[0].company_id])
+        self.assertEqual(self.review_pending(), [self.keys[2]])
+        self.assertTrue(manager.needs_change_review(self.manager.state()["entries"][1]))
+
     def test_same_legacy_scheduled_payload_checks_seven_and_rerun(self):
         # Start with a healthy first row: the seven dashboard entries should be visited first.
         self.seed(self.keys[1:])

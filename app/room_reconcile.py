@@ -48,7 +48,8 @@ def rename_score(before, after):
 
 
 def plan_changes(rooms, snapshot, rules, bindings, *, manual=False, split=False,
-                 other_item_keys=(), automatic=False, inactive=(), withdrawn=None):
+                 other_item_keys=(), automatic=False, inactive=(), withdrawn=None, captured=None):
+    captured = captured or {}
     groups = partition(snapshot, rules)
     raw = snapshot.get("roomCards", [])
     counts = Counter(stable_id(c) for c in raw)
@@ -62,19 +63,24 @@ def plan_changes(rooms, snapshot, rules, bindings, *, manual=False, split=False,
     for name in rooms:
         key = normalize(name)
         bound = bindings.get(key)
-        exact = [c for c in groups["room"] if normalize(c.get("title")) == key]
-        target = eligible.get(bound) if bound else None
-        if target is None and len(exact) == 1:
-            target = exact[0]
-        if target is None:
-            target, _ = choose_best_room_card(normalize_name(name), groups["room"], [],
-                                             [normalize_name(n) for n in rooms])
+        if key in captured:
+            target, _ = choose_best_room_card(normalize_name(name), groups["room"], [], [], captured)
+            if counts[captured[key]["itemKey"]] > 1:
+                target = None
+        else:
+            exact = [c for c in groups["room"] if normalize(c.get("title")) == key]
+            target = eligible.get(bound) if bound else None
+            if target is None and len(exact) == 1:
+                target = exact[0]
+            if target is None:
+                target, _ = choose_best_room_card(normalize_name(name), groups["room"], [],
+                                                 [normalize_name(n) for n in rooms])
         excluded = [c for c in groups["excluded"] if normalize(c.get("title")) == key]
         if target is not None and item_key(target) not in used:
             used.add(item_key(target))
             matched.append(target)
             title = target["title"].strip()
-            if title != name and bound and target is eligible.get(bound):
+            if key not in captured and title != name and bound and target is eligible.get(bound):
                 renamed.append({"before": name, "after": title, "itemKey": bound})
                 next_rooms.append(name if manual else title)
             else:
@@ -88,6 +94,8 @@ def plan_changes(rooms, snapshot, rules, bindings, *, manual=False, split=False,
     inferred = {}
     if automatic and snapshot.get("listingStable") is True:
         for name in list(missing):
+            if normalize(name) in captured:
+                continue
             candidates = sorted([(rename_score(name, c["title"]), stable_id(c), c) for c in added
                                  if stable_id(c) in eligible], key=lambda v: v[0], reverse=True)
             if not candidates or candidates[0][0] < .88:
@@ -195,6 +203,11 @@ def plan_changes(rooms, snapshot, rules, bindings, *, manual=False, split=False,
         reasons.append(f"상품 판별 확인 {len(groups['review'])}개")
     next_bindings = exact_bindings(next_rooms, raw, rules, bindings)
     next_bindings.update(inferred)
+    for key, alias in captured.items():
+        if alias["itemKey"]:
+            next_bindings[key] = alias["itemKey"]
+        else:
+            next_bindings.pop(key, None)
     return {"rooms": next_rooms, "renamed": renamed, "added": [c["title"] for c in accepted],
             "inactive_new": inactive_new, "inactive": remaining_inactive, "restored": restored,
             "identity_changed": bool(inferred),

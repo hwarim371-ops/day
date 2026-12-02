@@ -183,12 +183,15 @@
               <p id="proposalSummary">변경 후보 없음</p>
             </div>
             <div class="button-group">
-              <button id="recollectVisible">
-                <i data-lucide="scan-line"></i>표시 대상 재수집</button
-              ><button id="applyChanges" class="primary">
-                <i data-lucide="save"></i><span id="applyLabel">확인한 변경 저장</span></button
-              ><button id="applyAndCollect" disabled>
-                <i data-lucide="play"></i><span id="batchCollectLabel">일괄 재수집 (0)</span>
+              <button id="applyChanges">
+                <i data-lucide="save"></i><span id="applyLabel">확인한 변경 저장</span>
+              </button>
+              <select id="batchCollectScope" aria-label="일괄 재수집 범위">
+                <option value="saved" selected>저장한 변경</option>
+                <option value="all">확인 필요 전체</option>
+              </select>
+              <button id="applyAndCollect" class="primary" disabled>
+                <i data-lucide="refresh-cw"></i><span id="batchCollectLabel">일괄 재수집 (0)</span>
               </button>
             </div>
           </div>

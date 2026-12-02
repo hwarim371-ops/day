@@ -1560,13 +1560,18 @@ def choose_best_room_card(
     room_keys: list[str],
     aliases: dict | None = None,
 ) -> tuple[dict | None, bool]:
-    identity = (aliases or {}).get(room_key.casefold())
+    alias = (aliases or {}).get(room_key.casefold())
+    # A name chosen for a captured product belongs only to that product.
+    pinned = isinstance(alias, dict)
+    identity = alias.get("itemKey") if pinned else alias
     if identity:
         identified = [c for c in room_cards if c.get("itemKey") == identity or identity in c.get("memberItemKeys", [])]
         if len(identified) == 1:
             card = identified[0]
             reserved = any(normalize_name(label) in status_words for label in card.get("statusLabels", []))
             return card, reserved
+    if pinned:
+        return None, False
     room_key = normalize_name(unit_title(room_key))
     scored = []
     for card in room_cards:

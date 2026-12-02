@@ -223,7 +223,7 @@ class Store:
         return latest
 
     def apply(self, payload, *, room_rules=None, archive_keys=(), _collection_locked=False, _inventory=None,
-              _price_policy=None, _price_rows=None, _review_edit_keys=()):
+              _price_policy=None, _price_rows=None, _review_edit_keys=(), _capture_names=None):
         with nullcontext() if _collection_locked else core.collection_run_lock(self.folder):
             entries, rev = self.entries()
             edits = payload.get("edits", [])
@@ -309,7 +309,13 @@ class Store:
                     authority = edit.get("room_authority")
                     if authority == "manual":
                         entry = next(e for e in final if entry_key(e) == key)
-                        self.meta.setdefault("manual_rooms", {})[key] = {"rooms": entry.rooms, "saved_at": now()}
+                        manual = self.meta.setdefault("manual_rooms", {})
+                        existing = manual.get(key, {}).get("capture_names", {})
+                        names = (_capture_names or {}).get(key, existing)
+                        manual[key] = {"rooms": entry.rooms, "saved_at": now()}
+                        retained = {identity: name for identity, name in names.items() if name in entry.rooms}
+                        if retained:
+                            manual[key]["capture_names"] = retained
                     elif authority == "auto":
                         self.meta.setdefault("manual_rooms", {}).pop(key, None)
                     if _inventory is None and edit.get("key") in by_key:
