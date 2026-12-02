@@ -183,8 +183,8 @@
               <p id="proposalSummary">변경 후보 없음</p>
             </div>
             <div class="button-group">
-              <button id="scanAll">
-                <i data-lucide="scan-line"></i>확인 대상 재점검</button
+              <button id="recollectVisible">
+                <i data-lucide="scan-line"></i>표시 대상 재수집</button
               ><button id="applyChanges" class="primary">
                 <i data-lucide="save"></i><span id="applyLabel">확인한 변경 저장</span></button
               ><button id="applyAndCollect">
@@ -200,8 +200,8 @@
             <label class="search-field"><i data-lucide="search"></i><input id="reviewSearch" type="search" placeholder="캠핑장, 객실명 검색" aria-label="확인 대상 검색"></label>
             <div class="review-filters" role="group" aria-label="확인 대상 필터">
               <button data-review-filter="all" aria-pressed="true">전체</button>
-              <button data-review-filter="ready" aria-pressed="false">반영 가능</button>
-              <button data-review-filter="manual" aria-pressed="false">직접 확인</button>
+              <button data-review-filter="inventory" aria-pressed="false">객실 변경</button>
+              <button data-review-filter="source" aria-pressed="false">수집원 확인</button>
             </div>
           </div>
           <div class="review-selection">
@@ -209,7 +209,6 @@
             <label><input id="reviewSelectAll" type="checkbox">표시 항목 전체 선택</label>
             <span id="reviewSelectedCount" aria-live="polite">0개 선택</span>
             <button id="selectReady"><i data-lucide="list-checks"></i>반영 가능 항목 선택</button>
-            <button id="reviewScan"><i data-lucide="scan-line"></i>선택 재점검</button>
             <button id="reviewCollect"><i data-lucide="play"></i>선택 재수집</button>
             <button id="reviewDelete" class="danger"><i data-lucide="trash-2"></i>선택 삭제</button>
           </div>

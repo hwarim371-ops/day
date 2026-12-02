@@ -1,13 +1,15 @@
 """Classify sale items, not every piece of text on the room page."""
 import re
 from collections import defaultdict
+from urllib.parse import parse_qs, urlsplit
 
-PARSER_VERSION = "room-items-5"
+PARSER_VERSION = "room-items-6"
 
 _PROMOTION = re.compile(r"쿠폰|프로모션|이벤트|할인|혜택|특가")
 _PROMO_PREFIX = re.compile(r"^\[([^\[\]]+)\]\s*")
 _NUMBERED_SLOT = re.compile(r"(?:(?:사이트|객실|글램핑|카라반|텐트|캐빈)[-_]?\d+|[a-z가-힣]+[-_]\d+|\d+(?:번|호|동))$")
 _BOOKING_PRODUCT = re.compile(r"product:(/booking/\d+/bizes/\d+)/items/\d+")
+_PLACE_INTRO = re.compile(r"/accommodation/\d+/room/(\d+)")
 
 
 def normalize(value):
@@ -18,12 +20,37 @@ def item_key(card):
     return card.get("itemKey") or "name:" + normalize(card.get("title"))
 
 
+def non_booking_card(card):
+    try:
+        link = urlsplit(str(card.get("itemUrl") or ""))
+    except ValueError:
+        return ""
+    intro = _PLACE_INTRO.fullmatch(link.path)
+    if (link.hostname in {"m.place.naver.com", "place.naver.com"} and intro
+            and parse_qs(link.query).get("reviewItem") == [intro[1]]):
+        return "예약 상품과 별개인 네이버 장소 소개 카드"
+    text = str(card.get("text", ""))
+    if not card.get("itemUrl") and item_key(card).startswith("name:") and not card.get("statusLabels"):
+        if (not card.get("overnightEvidence")
+                and re.search(r"(?:^|\n)\s*\d{4}년\s*\d{1,2}월\s*\d{1,2}일\s*[월화수목금토일]요일\s*(?:\n|$)", text)
+                and re.search(r"(?:^|\n)\s*이미지\s*수\s*\n\s*\d+", text)):
+            return "예약 상품과 별개인 방문 후기 카드"
+        if (normalize(card.get("title")) == "사이트정보" and re.match(r"^\s*사이트\s*정보\s*[:：]", text)
+                and card.get("priceAmount") is None and not card.get("availabilityEvidence") and not card.get("reserved")
+                and card.get("availabilityState") not in {"available", "closed"}):
+            return "판매 정보가 없는 캠핑장 소개 카드"
+    return ""
+
+
 def classify(card, rules=None):
     title = str(card.get("title", "")).strip()
     key = normalize(title)
     rule = (rules or {}).get(item_key(card), {})
     if rule.get("mode") == "exclude":
         return "excluded", "사용자가 제외한 상품"
+    category = non_booking_card(card)
+    if category:
+        return "excluded", category
     if not key:
         return "review", "상품명 확인 불가"
     if rule.get("mode") == "include":
@@ -72,6 +99,77 @@ def _identity(card, title):
     if not _NUMBERED_SLOT.search(slot):
         return None
     return (product.group(1), slot), normalize(description).rstrip(")")
+
+
+def _package_specs(card):
+    if (card.get("schemaVersion") != 3 or not card.get("unitEvidence")
+            or not card.get("overnightEvidence") or card.get("stayMembers")):
+        return None
+    # Use the provider's structured specification lines, never sales copy or just an equal price.
+    lines = [normalize(line) for line in str(card.get("text", "")).splitlines()]
+    capacity = [line for line in lines if re.fullmatch(r"[^,]+,기준\d+인\(최대\d+인\)", line)]
+    layout = [line for line in lines if re.fullmatch(r"침실\d+,침대\d+,욕실\d+,최소1박", line)]
+    if len(capacity) == len(layout) == 1:
+        return capacity[0], layout[0]
+    return None
+
+
+def _package_state(card):
+    state = card.get("availabilityState")
+    if state in {"unknown", "not_operating"}:
+        return "unknown"
+    closed = state == "closed" or card.get("reserved") is True
+    available = state == "available" or card.get("availabilityEvidence") is True
+    if available == closed:
+        return "unknown"
+    return "available" if available else "closed"
+
+
+def _package_options(cards):
+    standards, offers = defaultdict(list), defaultdict(list)
+    for card in cards:
+        if card["decision"] != "room" and card["reason"] != "할인 객실인지 독립 혜택 상품인지 확인 필요":
+            continue
+        product = _BOOKING_PRODUCT.fullmatch(card["itemKey"])
+        specs = _package_specs(card)
+        if not product or not specs:
+            continue
+        name, _, detail = card["title"].replace("：", ":").partition(":")
+        prefix = _PROMO_PREFIX.match(name)
+        if prefix:
+            if (card["mode"] != "auto" or not re.search(r"(?<![a-z])(?:pkg|package)(?![a-z])|패키지", prefix[1], re.I)
+                    or re.search(r"\d+\s*박|당일|대실", prefix[1]) or detail):
+                continue
+            name = name[prefix.end():]
+            group = offers
+        else:
+            if card["decision"] != "room" or re.search(r"\d+\s*(?:호|동|번)|\d+\s*[-~]\s*\d+", detail):
+                continue
+            group = standards
+        name = normalize(name)
+        if not re.fullmatch(r"[가-힣a-z][가-힣a-z0-9-]*(?:카라반|글램핑|캐빈|객실|룸|빌라|코티지|방갈로)", name):
+            continue
+        group[(product[1], name)].append((card, specs))
+    decisions = {}
+    for identity, packages in offers.items():
+        if len(standards[identity]) != 1:
+            continue
+        original, specs = standards[identity][0]
+        matching = [card for card, shape in packages if shape == specs]
+        if not matching:
+            continue
+        plans = [original, *matching]
+        evidence = [{"itemKey": card["itemKey"], "title": card["title"], "state": _package_state(card)}
+                    for card in plans]
+        states = [plan["state"] for plan in evidence]
+        state = "available" if "available" in states else "closed" if all(v == "closed" for v in states) else "unknown"
+        original.update(occupancyScope="room_type", ratePlanEvidence=evidence, saleConfirmed=False,
+                        availabilityState=state, reserved=state == "closed", availabilityEvidence=state == "available")
+        if state != "closed":
+            original["statusLabels"] = []
+        for card in matching:
+            decisions[card["itemKey"]] = "excluded", "같은 객실형의 패키지 요금제 · 판매상태는 기본형과 함께 확인"
+    return decisions
 
 
 def _promotion_exclusions(cards):
@@ -133,6 +231,7 @@ def partition(snapshot, rules=None):
                       "decision": decision, "reason": reason,
                       "mode": (rules or {}).get(key, {}).get("mode", "auto")})
     decisions = _promotion_exclusions(cards)
+    decisions.update(_package_options(cards))
     result = {"room": [], "excluded": [], "review": []}
     for card in cards:
         if card["itemKey"] in decisions:

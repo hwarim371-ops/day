@@ -107,8 +107,59 @@ class ManualPriorityTests(unittest.TestCase):
         self.assertFalse(row['changed'])
         self.assertFalse(row['pending_collection'])
         self.assertFalse(row['result']['stale'])
+        self.assertTrue(row['proposal']['collection_review'])
+        self.assertEqual(row['proposal']['manual_missing'], ['NOT-ON-PAGE'])
+        self.assertEqual(row['proposal']['removed'], [])
+        self.assertEqual(row['proposal']['proposed'], row['rooms'])
+        self.assertFalse(row['proposal']['changed'])
         self.assertNotIn(key, self.manager.store.meta['changed'])
         self.assertEqual(self.manager.store.history(key)[-1]['date'], '2026-08-01')
+
+    def test_manual_reference_catalog_only_resolves_same_product_present_on_dated_page(self):
+        self.save(rooms=['파쇄석5 (4M*9M)', 'A-2'])
+        entry = self.manager.store.entries()[0][0]
+        url = 'https://m.place.naver.com/accommodation/12345/room'
+
+        def card(title, product, business=31415, **details):
+            return {'title': title, 'itemKey': f'product:/booking/3/bizes/{business}/items/{product}',
+                    'schemaVersion': 3, 'unitEvidence': True, 'overnightEvidence': True,
+                    'statusLabels': [], **details}
+
+        other = card('A-2', 2)
+        generic = card('새 안내 상품명', 5, statusLabels=['예약마감'])
+        own = card('파쇄석5번 [4m×9m]', 5)
+        dated = {'roomCards': [generic, other], 'strictRoomCards': True}
+        original = self.manager.store.db.read_bytes()
+        aliases = dict(self.manager.data['room_bindings'])
+
+        class Source:
+            def __init__(self, cards, stable=True):
+                self.cards = cards
+                self.stable = stable
+
+            def get_price_snapshot(self, company_id):
+                return url, {'url': url, 'listingStable': self.stable, 'roomCards': self.cards}
+
+        picked, proof = self.manager._manual_source_recheck(entry, dated, Source([own, other]))
+        result = core.analyze_entry_snapshot(entry, self.manager.entry_snapshot(entry, picked),
+            core.normalize_words(core.DEFAULT_STATUS_WORDS), 'matched', '')
+        self.assertEqual((result.status, result.matched_count, result.reserved_count), ('정상', 2, 1))
+        self.assertEqual((proof['dated_matched'], proof['catalog_only']), (2, 0))
+        self.assertEqual(self.manager._proposal(entry, picked, self.manager.store.entries()[1])['manual_missing'], [])
+
+        no_dated_card = {**dated, 'roomCards': [other]}
+        scoped, proof = self.manager._manual_source_recheck(entry, no_dated_card, Source([own, other]))
+        result = core.analyze_entry_snapshot(entry, self.manager.entry_snapshot(entry, scoped), [], 'matched', '')
+        self.assertEqual((result.matched_count, result.missing_count, result.reserved_count), (1, 1, 0))
+        self.assertEqual((proof['catalog_only'], proof['dated_missing']), (1, 1))
+
+        for source in (Source([card('파쇄석5번 [4m×9m]', 5, business=27182)]), Source([own], stable=False),
+                       Source([own, card('파쇄석5 (4m*9m)', 6)])):
+            scoped, proof = self.manager._manual_source_recheck(entry, dated, source)
+            self.assertEqual(proof['dated_missing'], 1)
+            self.assertEqual(scoped['manualSourceAliases'][entry_key(entry)], {'a-2': other['itemKey']})
+        self.assertEqual(self.manager.store.db.read_bytes(), original)
+        self.assertEqual(self.manager.data['room_bindings'], aliases)
 
     def test_collection_failure_after_apply_can_still_publish_manual_db(self):
         state = self.manager.state()

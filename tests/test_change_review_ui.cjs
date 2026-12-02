@@ -46,3 +46,60 @@ assert.equal(ctx.proposalReady({proposal}),false);
 assert.equal(ctx.proposalReady({proposal:{...proposal,verified_change:true}}),true);
 assert.equal(ctx.proposalReady({proposal:{...proposal,verified_change:true,error:'오류'}}),false);
 console.log('PASS published review counts, scheduled recovery label, unknown results, confirmed closures and guarded candidate approval');
+
+const item = (key, extra) => ({key,major:'캠핑장',sheet_title:key,company_id:'1',rooms:['A'],...extra});
+const inventory = item('new_room',{review_kind:'inventory',proposal:{...proposal,verified_change:true},result:{status:'신규 객실 2개 확인 필요'}});
+const source = item('read_again',{review_kind:'source',proposal:{...proposal,verified_change:true},result:{status:'조회 날짜 미확인'}});
+assert.equal(ctx.proposalReady(inventory),true);
+assert.equal(ctx.proposalReady(source),false);
+assert.equal(ctx.reviewKind({...inventory,archived:true}),null);
+assert.equal(ctx.needsAttention({...inventory,review_kind:null}),false);
+assert.equal(ctx.reviewKind(item('manual',{room_authority:'manual',proposal:{changed:true,removed:['A'],added:['X']}})),'source');
+assert.equal(ctx.reviewKind(item('missing',{proposal:{changed:true,removed:['A']},result:{status:'일부 매칭 실패',missing:1}})),'source');
+assert.equal(ctx.reviewKind(item('pending',{proposal:{changed:false,collection_review:true,manual_missing:['A']}})),'source');
+assert.equal(ctx.reviewKind(item('candidate',{proposal:{changed:true,added:['A']}})),'inventory');
+assert.equal(ctx.reviewKind(item('nonroom',{proposal:{changed:true,added:['쿠폰']},item_groups:{excluded:[{title:'쿠폰'}]}})),'source');
+assert.equal(ctx.reviewKind(item('unknown_shop',{proposal:{changed:true,review:[{title:'unknown'}]},result:{status:'객실명 매칭 실패',matched:0}})),'source');
+assert.equal(ctx.reviewKind(item('duplicate',{result:{status:'객실 배정 중복'}})),'inventory');
+const typeOnly = item('type',{result:{status:'실별 수량 미확인',occupancy_evidence:'unknown',occupancy_scope:'room_type',inventory_verified:true,missing:0}});
+assert.equal(ctx.needsAttention(typeOnly),false);
+assert.equal(ctx.needsAttention({...typeOnly,result:{...typeOnly.result,missing:1}}),true);
+assert.equal(ctx.status(typeOnly)[0],'객실 유형 기준 · 실별 예약 미확인');
+
+(async ()=>{
+  const nodes=new Map(), calls=[];
+  const node = key => {if (!nodes.has(key)) nodes.set(key,{value:'',checked:false});return nodes.get(key);};
+  Object.assign(ctx,{$:node, $$:()=>[], reviewItems:()=>[], reviewSelected:new Set(),
+    reviewFilter:'all',guarded:fn=>fn,start:async (...args)=>calls.push(JSON.parse(JSON.stringify(args)))});
+  ctx.data.entries=[inventory,source,{...inventory,key:'cleared',review_kind:null}];
+  vm.runInContext(app.slice(app.indexOf('function visibleReviews('),app.indexOf('async function applyChanges(')),ctx);
+  for(const id of ['recollectVisible','reviewCollect','reviewSelectAll']) {
+    const start=app.indexOf('$("#'+id+'").on');
+    assert.notEqual(start,-1);
+    const tail=app.slice(start),end=tail.search(/\n\$\(/);
+    vm.runInContext(tail.slice(0,end),ctx);
+  }
+  ctx.reviewFilter='inventory';
+  assert.deepEqual(Array.from(ctx.visibleReviews(),e=>e.key),['new_room']);
+  node('#reviewSelectAll').onchange({target:{checked:true}});
+  ctx.reviewFilter='source';
+  assert.deepEqual(Array.from(ctx.visibleReviews(),e=>e.key),['read_again']);
+  ctx.updateReviewControls();
+  assert.equal(node('#reviewCollect').disabled,true);
+  await node('#reviewCollect').onclick();
+  assert.equal(calls.length,0);
+  node('#reviewSelectAll').onchange({target:{checked:true}});
+  node('#reviewManual').checked=true;
+  assert.equal(ctx.reviewCanSave(source),false);
+  await node('#reviewCollect').onclick();
+  assert.deepEqual(calls.pop(),['collect',['read_again'],false,{change_review:true}]);
+  await node('#recollectVisible').onclick();
+  assert.deepEqual(calls.pop(),['collect',['read_again'],false,{change_review:true}]);
+  ctx.reviewFilter='all';
+  await node('#reviewCollect').onclick();
+  assert.deepEqual(calls.pop(),['collect',['new_room','read_again'],false,{change_review:true}]);
+  ctx.data.busy=true;
+  await node('#recollectVisible').onclick();
+  assert.equal(calls.length,0);
+  console.log('PASS actionable inventory vs source, old snapshots, selection scope and one review-enabled collection per click');
+})().catch(error=>{console.error(error);process.exitCode=1;});

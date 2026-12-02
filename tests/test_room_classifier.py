@@ -18,6 +18,29 @@ def card(title, item='one', labels=(), text=None):
 
 
 class ClassificationTests(unittest.TestCase):
+    def test_place_introduction_with_a_price_cannot_become_a_bookable_site(self):
+        path = "/accommodation/123456789/room/3"
+        intro = {**card("D 사이트 (D1-D7)", path), "overnightEvidence": False, "availabilityEvidence": True,
+                 "itemUrl": "https://m.place.naver.com" + path + "?checkin=20261202&reviewItem=3"}
+        rules = {intro["itemKey"]: {"mode": "include"}}
+        self.assertEqual(classify(intro, rules), ("excluded", "예약 상품과 별개인 네이버 장소 소개 카드"))
+        booking = {**card("D1 캠핑사이트", "/booking/3/bizes/123/items/4", ["매진"]),
+                   "itemUrl": "https://m.booking.naver.com/booking/3/bizes/123/items/4"}
+        self.assertEqual(classify(booking)[0], "room")
+
+    def test_unstructured_visit_review_with_date_and_gallery_cannot_become_inventory(self):
+        review = {**card("방문객", text="방문객\n방문 후기 및 체크인 동선\n2026년 10월 26일 월요일\n이미지 수\n71"),
+                  "itemKey": "name:visitor", "overnightEvidence": False}
+        self.assertEqual(classify(review, {"name:visitor": {"mode": "include"}}),
+                         ("excluded", "예약 상품과 별개인 방문 후기 카드"))
+
+    def test_site_description_with_overnight_terms_requires_sale_evidence(self):
+        description = {**card("사이트 정보", text="사이트 정보: 사이트는 파쇄석으로 되어 있습니다.\n+2"),
+                       "itemKey": "name:사이트정보", "itemUrl": "", "availabilityEvidence": False}
+        self.assertEqual(classify(description), ("excluded", "판매 정보가 없는 캠핑장 소개 카드"))
+        self.assertEqual(classify({**description, "priceAmount": 30000})[0], "room")
+        self.assertEqual(classify({**description, "statusLabels": ["매진"]})[0], "room")
+
     def test_notice_with_price_and_capacity_is_not_room(self):
         for title in ['공지사항', '입실안내 및 이용수칙', '장박문의 선착순 예약중', '단체&워크샵(구릉지 전체이용)문의', '예약안내', '쿠폰받기']:
             self.assertEqual(classify(card(title, labels=['예약마감']))[0], 'excluded', title)

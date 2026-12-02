@@ -256,6 +256,35 @@ class StayUnits(unittest.TestCase):
                 self.assertEqual(result.status, reason)
                 self.assertIsNone(result.raw_observation)
 
+    def test_place_intros_empty_listing_and_external_redirect_remain_unknown(self):
+        intro_url = "https://m.place.naver.com/accommodation/1038800159/room/0?reviewItem=0"
+        intro = {**product(), "title": "A 사이트 (A1-A6)", "overnightEvidence": False, "statusLabels": [],
+                 "itemKey": "product:/accommodation/1038800159/room/0", "itemUrl": intro_url,
+                 "availabilityEvidence": True}
+        cases = [
+            (view([intro], roomEvidenceFiltered=True), "네이버 소개·후기 화면 · 예약 상품 미확인"),
+            (view([], roomEvidenceFiltered=True), "네이버 판매 상품 목록 미확인"),
+            (view([product()], roomEvidenceFiltered=True, url="https://example.invalid/booking"),
+             "네이버 예약 목록 대신 외부 페이지 연결 · 예약 재고 미확인"),
+        ]
+        entry = core.DbEntry(2, "1038800159", "camp", "camp", "80000", [intro["title"]])
+        for snapshot, reason in cases:
+            with self.subTest(reason=reason):
+                collector = core.BrowserCollector(DAY, WORDS, False, 25, lambda _: None)
+                with patch.object(collector, "_read_snapshot", return_value=snapshot) as read:
+                    url, checked = collector.get_snapshot(entry.company_id)
+                read.assert_called_once()
+                result = core.analyze_entry_snapshot(entry, checked, WORDS, "matched", url)
+                self.assertEqual((result.occupancy_evidence, result.matched_count, result.status), ("unknown", 0, reason))
+                self.assertEqual(result.missing_rooms, entry.rooms)
+
+    def test_room_type_sale_cannot_assert_physical_occupancy(self):
+        room_type = {**product(), "statusLabels": ["예약완료"], "occupancyScope": "room_type"}
+        result = self.collect_view([room_type])
+        self.assertEqual(result.status, "객실형 판매상태 확인 · 실물 객실 수 미확인")
+        self.assertEqual((result.occupancy_scope, result.occupancy_evidence, result.matched_count,
+                          result.reserved_count, result.saved_total), ("room_type", "unknown", 1, 0, 0))
+
     def test_generic_full_closure_is_a_raw_observation_but_confirmed_tuesday_sale_is_100(self):
         items = [product(unit=1), product(unit=2)]
         weak = self.collect_view(items)

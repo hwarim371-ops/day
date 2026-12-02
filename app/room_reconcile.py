@@ -48,7 +48,7 @@ def rename_score(before, after):
 
 
 def plan_changes(rooms, snapshot, rules, bindings, *, manual=False, split=False,
-                 other_item_keys=(), automatic=False, inactive=()):
+                 other_item_keys=(), automatic=False, inactive=(), withdrawn=None):
     groups = partition(snapshot, rules)
     raw = snapshot.get("roomCards", [])
     counts = Counter(stable_id(c) for c in raw)
@@ -110,7 +110,7 @@ def plan_changes(rooms, snapshot, rules, bindings, *, manual=False, split=False,
     for record in inactive:
         name = record["title"]
         target = eligible.get(record.get("itemKey"))
-        if target is None:
+        if target is None and record.get("reason") != "verified_listing_absence":
             matches = [c for c in eligible.values() if normalize(c["title"]) == normalize(name)]
             target = matches[0] if len(matches) == 1 else None
         if automatic and target is not None and stable_id(target) not in used and stable_id(target) not in other_item_keys:
@@ -129,12 +129,19 @@ def plan_changes(rooms, snapshot, rules, bindings, *, manual=False, split=False,
     baseline = len(rooms) + len(inactive)
     unverified_stays = any(c.get("stayEvidence") and c.get("availabilityState") == "unknown"
                            for c in groups["room"])
-    if (automatic and snapshot.get("listingStable") is True and missing and not unverified_stays
-            and not added and not groups["review"] and len(matched) >= 2
-            and len(eligible) == len(groups["room"])
-            and (len(remaining_inactive) + len(missing)) / max(baseline, 1) <= .25):
-        inactive_new = [{"title": name, "itemKey": bindings.get(normalize(name), ""),
-                         "index": rooms.index(name), "reason": "stable_listing_absence"} for name in missing]
+    healthy = (automatic and snapshot.get("listingStable") is True and missing and not unverified_stays
+               and not added and not groups["review"] and len(matched) >= 2 and len(eligible) == len(groups["room"]))
+    within_limit = (len(remaining_inactive) + len(missing)) / max(baseline, 1) <= .25
+    ids = [bindings.get(normalize(name), "") for name in missing]
+    check_withdrawals = (healthy and not within_limit and not manual and not split
+                         and len(missing) / max(len(rooms), 1) <= .25
+                         and len(set(ids)) == len(missing) and all(ids))
+    verified_withdrawal = check_withdrawals and all((withdrawn or {}).get(identity) for identity in ids)
+    if healthy and (within_limit or verified_withdrawal):
+        inactive_new = [{"title": name, "itemKey": identity, "index": rooms.index(name),
+                         "reason": "verified_listing_absence" if verified_withdrawal else "stable_listing_absence",
+                         **({"evidence": withdrawn[identity]} if verified_withdrawal else {})}
+                        for name, identity in zip(missing, ids)]
         next_rooms = [name for name in next_rooms if name not in missing]
         remaining_inactive.extend(inactive_new)
         missing = []
@@ -144,7 +151,9 @@ def plan_changes(rooms, snapshot, rules, bindings, *, manual=False, split=False,
     common_price = prices[0] if prices and all(isinstance(p, (int, float)) and p > 0 and p == prices[0] for p in prices) else None
     safe_additions = (not manual and not split and not missing and not groups["review"]
                       and common is not None and common_price is not None and snapshot.get("listingStable") is True)
-    accepted = [c for c in added if safe_additions and family(c["title"]) == common
+    unresolved_ids = {normalize(record["title"]) for record in remaining_inactive
+                      if record.get("reason") == "verified_listing_absence"}
+    accepted = [c for c in added if normalize(c["title"]) not in unresolved_ids and safe_additions and family(c["title"]) == common
                 and c.get("schemaVersion") == 3 and c.get("unitEvidence")
                 and c.get("overnightEvidence") and stable_id(c) in eligible and c.get("priceAmount") == common_price]
     # Even one ambiguous new product could be an alternative tariff for the same unit.
@@ -167,6 +176,10 @@ def plan_changes(rooms, snapshot, rules, bindings, *, manual=False, split=False,
         reasons.append(f"DB 비객실 후보 {len(noise)}개")
     if inactive_new:
         reasons.append(f"현재 판매목록 미노출 {len(inactive_new)}개 임시 보관 · 재등장 시 자동 복원")
+    if verified_withdrawal:
+        reasons.append("날짜 미지정 목록 미노출 · 날짜 지정/미지정 상세가 업체 목록으로 돌아감")
+    elif check_withdrawals:
+        reasons.append("기존 보관 수와 합산한 자동 보관 한도 초과 · 상품별 날짜 미지정 판매목록·상세 확인 필요")
     if restored:
         reasons.append(f"다시 판매되는 객실 {len(restored)}개 자동 복원")
     if automatic_exclusions:
@@ -185,6 +198,7 @@ def plan_changes(rooms, snapshot, rules, bindings, *, manual=False, split=False,
     return {"rooms": next_rooms, "renamed": renamed, "added": [c["title"] for c in accepted],
             "inactive_new": inactive_new, "inactive": remaining_inactive, "restored": restored,
             "identity_changed": bool(inferred),
+            "withdrawal_candidates": ids if check_withdrawals and not verified_withdrawal else [],
             "excluded_db": noise, "missing": missing, "uncertain_new": uncertain_new,
             "excluded_count": len(groups["excluded"]), "review_count": len(groups["review"]),
             "automatic_exclusions": len(automatic_exclusions), "selected_exclusions": len(selected_exclusions),

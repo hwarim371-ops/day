@@ -72,14 +72,22 @@ class QueueTests(unittest.TestCase):
         self.views[self.entries[5].company_id] = self.catalog()
         self.manager.store.meta["manual_rooms"] = {self.keys[6]: {"rooms": ["A-1", "A-2"]}}
         self.views[self.entries[6].company_id] = self.catalog("A-1")
-        # Last two outstanding room names need a user's decision on complete source/approved list.
+        # An extra candidate needs a DB decision, while a missing manual room needs a fresh source read.
         job = self.run_daily()
         self.assertEqual(job["change_review"], {
-            "pending": 7, "auto_handled": 3, "needs_action": 2, "collection_failed": 2, "new": 0})
+            "pending": 7, "auto_handled": 3, "needs_action": 1, "collection_failed": 3, "new": 0})
         self.assertIn("변경 점검 7건 중 자동 처리 3건", job["message"])
         self.assertEqual(self.visited[0], self.entries[1].company_id)
         self.assertEqual(self.manager.store.entries()[0][2].rooms, ["A-1", "A-2", "A-3"])
         self.assertEqual(self.manager.store.entries()[0][6].rooms, ["A-1", "A-2"])
+        manual = self.manager.data["proposals"][self.keys[6]]
+        result = self.manager.data["results"][self.keys[6]]
+        self.assertTrue(manual["collection_review"])
+        self.assertFalse(manual["changed"])
+        self.assertEqual(manual["removed"], [])
+        self.assertEqual(manual["manual_missing"], ["A-2"])
+        self.assertEqual((manual["manual_source"]["dated_matched"], manual["manual_source"]["dated_missing"]), (1, 1))
+        self.assertEqual((result["matched"], result["missing"], result["total"]), (1, 1, None))
         for index in (4, 5):
             p = self.manager.data["proposals"][self.keys[index]]
             self.assertEqual(p["added"], ["이전 후보"])
@@ -89,7 +97,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(len(pending), 4)
         job = self.run_daily()
         self.assertEqual(job["change_review"], {
-            "pending": 4, "auto_handled": 0, "needs_action": 2, "collection_failed": 2, "new": 0})
+            "pending": 4, "auto_handled": 0, "needs_action": 1, "collection_failed": 3, "new": 0})
         self.assertEqual(len(self.manager.store.history(self.keys[2])), 1)
 
     def test_empty_queue_reports_new_and_respects_published_queue_after_upgrade(self):
@@ -101,6 +109,50 @@ class QueueTests(unittest.TestCase):
         job = self.run_daily(published)
         self.assertEqual(job["change_review"], {
             "pending": 0, "auto_handled": 0, "needs_action": 0, "collection_failed": 0, "new": 1})
+
+    def test_legacy_absence_and_excluded_review_project_as_source_without_erasing_saved_rooms(self):
+        entry, key = self.entries[0], self.keys[0]
+        title = "구역 안내"
+        source = dict(card(title, "notice"), itemUrl="https://m.place.naver.com/accommodation/123450000/room/0?reviewItem=0")
+        self.manager.data["catalogs"][entry.company_id] = {"snapshot": {"roomCards": [source]}}
+        old = {"before": entry.rooms, "proposed": entry.rooms[:1], "removed": entry.rooms[1:],
+               "added": [], "review": [{"title": title}], "changed": True, "safe": False}
+        self.manager.data["proposals"][key] = old
+        row = self.manager.state()["entries"][0]
+        self.assertEqual(row["review_kind"], "source")
+        self.assertEqual(row["proposal"]["source_missing"], entry.rooms[1:])
+        self.assertEqual(row["proposal"]["proposed"], entry.rooms)
+        self.assertEqual((row["proposal"]["removed"], row["proposal"]["review"]), ([], []))
+        self.assertEqual(old["proposed"], entry.rooms[:1])
+
+    def test_package_review_resolves_inventory_without_storing_an_occupancy_rate(self):
+        from test_inventory_evidence import offer
+        names = ["가든 카라반", "언덕 카라반"]
+        key = self.keys[0]
+        self.manager.store.apply({"revision": self.rev, "edits": [{
+            "key": key, "rooms_only": True, "room_authority": "auto", "rooms": names}]})
+        package = offer("[아침 PKG] 가든 카라반", 2)
+        source = self.views[self.entries[0].company_id]
+        source["roomCards"] = [offer(names[0], 1), package, offer(names[1], 3)]
+        self.manager.data["proposals"][key] = {"changed": True, "added": [package["title"]]}
+        job = self.run_daily()
+        self.assertEqual(job["change_review"]["auto_handled"], 1)
+        row = self.manager.state()["entries"][0]
+        self.assertIsNone(row["review_kind"])
+        self.assertFalse(manager.needs_change_review(row))
+        self.assertTrue(row["result"]["inventory_verified"])
+        self.assertIsNone(row["result"]["reserved"])
+        self.assertIsNone(self.manager.store.history(key)[-1]["rate"])
+        self.assertEqual(self.manager.store.entries()[0][0].rooms, names)
+
+    def test_existing_webapp_can_recollect_all_seven_by_key_without_new_ui(self):
+        self.seed(self.keys[1:])
+        published = self.manager.state()
+        with patch.object(core, "BrowserCollector", self.collector):
+            for selection, expected in [([self.keys[0]], None), (self.keys[1:], 7)]:
+                _, job = execute(FakeBridge(), self.manager, {"kind": "collect", "payload": {
+                    "keys": selection, "revision": self.rev, "date": "2026-12-01"}}, published)
+                self.assertEqual((job.get("change_review") or {}).get("auto_handled"), expected)
 
     def test_unvisited_rows_fail_closed_and_last_known_details_survive(self):
         self.seed(self.keys[1:])
