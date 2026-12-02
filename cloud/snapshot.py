@@ -43,6 +43,20 @@ def unpack(data, folder, expected_hash=None):
     return state
 
 
+def legacy_viewer_entry(row, parser_version):
+    result = row.get("result") or {}
+    # Older viewers use stale for totals and stale && !legacy for the review queue.
+    # Mark only a healthy observation from a previous parser as a previous record.
+    if (row.get("review_kind", False) is None and not row.get("archived") and not row.get("changed")
+            and not row.get("review_recollection_pending") and not row.get("pending_collection")
+            and result.get("status") == "정상" and result.get("stale") is True
+            and result.get("parser_stale_only") is True and not result.get("superseded")
+            and not result.get("legacy") and parser_version and result.get("parser_version")
+            and result["parser_version"] != parser_version):
+        return {**row, "result": {**result, "legacy": True, "legacy_workbook": False}}
+    return row
+
+
 def pack(manager):
     from booking_business import workbook_bytes
     manager.persist()
@@ -54,12 +68,13 @@ def pack(manager):
     state["job"] = dict(state["job"])
     state["job"].pop("csv", None)
     history = manager.store.histories()
+    viewer_state = {**state, "entries": [legacy_viewer_entry(row, state["parser_version"]) for row in state["entries"]]}
     values = {
         "db.xlsx": manager.store.db.read_bytes(),
         "result.xlsx": workbook_bytes(manager.store.result, state, history),
         "catalog.json": manager.store.meta_path.read_bytes(),
         "workspace.json": manager.state_path.read_bytes(),
-        "state.json": json.dumps(state, ensure_ascii=False).encode("utf-8"),
+        "state.json": json.dumps(viewer_state, ensure_ascii=False).encode("utf-8"),
         "history.json": json.dumps(history, ensure_ascii=False).encode("utf-8"),
     }
     if sum(map(len, values.values())) > MAX_EXPANDED:

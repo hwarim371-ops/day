@@ -15,7 +15,7 @@ from test_manager import fixture, FakeCollector
 from booking_manager import Manager
 import booking_file_lock
 import naver_room_booking_upgraded as core
-from cloud.snapshot import digest, pack, unpack, FILES
+from cloud.snapshot import digest, pack, unpack, FILES, legacy_viewer_entry
 from cloud.runner import Bridge, BridgeRequestError, envelope, execute, run
 from cloud.build import APP_FILES, web_html
 
@@ -155,6 +155,50 @@ class CloudTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.manager.apply({'revision': state['revision'], 'edits': edits})
         self.assertEqual(before, self.manager.store.db.read_bytes())
+
+    def test_parser_upgrade_is_a_previous_record_only_in_the_cloud_viewer(self):
+        from booking_business import workbook_bytes
+        row = self.manager.state()['entries'][2]
+        job = {'kind': 'collect', 'payload': {'date': '2026-12-02', 'keys': [row['key']],
+                                               'revision': self.manager.store.entries()[1]}}
+        with patch.object(core, 'BrowserCollector', FakeCollector):
+            execute(FakeBridge(), self.manager, job)
+        record = self.manager.data['results'][row['key']]
+        record['parser_version'] = 'previous-parser'
+        local = self.manager.state()['entries'][2]
+        self.assertEqual((local['review_kind'], local['result']['parser_stale_only']), (None, True))
+        db, result_book = self.manager.store.db.read_bytes(), self.manager.store.result.read_bytes()
+        history = self.manager.store.histories()
+        with patch('booking_business.workbook_bytes', wraps=workbook_bytes) as export:
+            data = pack(self.manager)
+        self.assertEqual(export.call_args.args[1]['entries'][2]['result'], local['result'])
+        with ZipFile(io.BytesIO(data)) as archive:
+            public = json.loads(archive.read('state.json'))['entries'][2]
+            self.assertEqual(public['result'], {**local['result'], 'legacy': True, 'legacy_workbook': False})
+            self.assertTrue(public['result']['stale'])
+            self.assertEqual(json.loads(archive.read('workspace.json'))['results'][row['key']], record)
+            self.assertEqual(json.loads(archive.read('history.json')), history)
+            self.assertEqual(archive.read('db.xlsx'), db)
+        self.assertEqual(self.manager.state()['entries'][2], local)
+        self.assertEqual(self.manager.store.result.read_bytes(), result_book)
+        with patch.object(core, 'BrowserCollector', FakeCollector):
+            execute(FakeBridge(), self.manager, job)
+        with ZipFile(io.BytesIO(pack(self.manager))) as archive:
+            fresh = json.loads(archive.read('state.json'))['entries'][2]['result']
+            self.assertFalse(fresh['stale'])
+            self.assertNotIn('legacy', fresh)
+
+    def test_legacy_viewer_requires_explicit_healthy_parser_only_evidence(self):
+        old = {'parser_version': 'older', 'status': '정상', 'stale': True, 'parser_stale_only': True}
+        for extra in ({}, {'review_kind':'source'}, {'review_kind':'inventory'}, {'review_kind':None,'changed':True},
+                      {'review_kind':None,'review_recollection_pending':True}, {'review_kind':None,'pending_collection':True},
+                      {'review_kind':None,'archived':True}):
+            row = {'result': old, **extra}
+            self.assertIs(legacy_viewer_entry(row, 'current'), row)
+        for extra in ({'status':'수집 실패'}, {'stale':False}, {'parser_stale_only':False}, {'parser_stale_only':'true'},
+                      {'superseded':True}, {'legacy':True}, {'parser_version':'current'}, {'parser_version':None}):
+            row = {'review_kind':None, 'result':{**old, **extra}}
+            self.assertIs(legacy_viewer_entry(row, 'current'), row)
 
     def test_editor_state_omits_raw_card_text_but_preserves_snapshot(self):
         state = self.manager.state()
