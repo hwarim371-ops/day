@@ -122,6 +122,7 @@ def execute(bridge, manager, job, published_state=None):
     kind, payload = job["kind"], job["payload"]
     response = {}
     if kind == "business-refresh":
+        from booking_store import now
         from naver_room_booking_upgraded import parse_date
         day = parse_date(payload.get("date", "")).isoformat()
         if bridge.call("progress", progress={"message": "저장 자료 영업 보정 재계산 중"})["stopRequested"]:
@@ -132,10 +133,15 @@ def execute(bridge, manager, job, published_state=None):
         entries = [e for e in state["entries"] if not e["archived"]]
         valid = [e for e in entries if e.get("business_adjustment") and e["business_adjustment"]["date"] == day]
         closed = sum(e["business_adjustment"]["assumed_closed"] for e in valid)
-        response = {"date": day, "normal": len(valid), "assumed_closed": closed}
-        return response, {"state": "completed", "completed": len(entries), "total": len(entries),
-            "normal": len(valid), "issues": len(entries)-len(valid),
-            "message": f"영업 보정 재계산 완료: {len(entries)}항목, 평일 미영업 추정 {closed}항목 · 원본 보존"}
+        total = len(entries)
+        dated = sum((e.get("result") or {}).get("date") == day for e in entries)
+        missing = total - len(valid)
+        response = {"date": day, "normal": len(valid), "assumed_closed": closed, "reviewed": total,
+                    "selected_date_results": dated, "available_adjustments": len(valid), "missing_adjustments": missing}
+        message = (f"영업 보정 재계산 완료 · 전체 {total}건 확인 · 최근 수집일이 {day}인 항목 {dated}건"
+                   f" · 보정 자료 있음 {len(valid)}건, 없음 {missing}건 · 평일 미영업 추정 {closed}건")
+        return response, {"state": "completed", "completed": total, "total": total, "normal": len(valid), "issues": 0,
+                          "message": message, "logs": [{"time": now(), "text": message}]}
     if kind in {"apply", "archive", "room-rules", "approve-review"}:
         collect_after = kind == "apply" and payload.get("collect_after") and payload.get("review_edit") is not True
         if collect_after:

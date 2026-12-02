@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -16,6 +16,7 @@ from booking_manager import Manager
 from booking_store import entry_key
 from openpyxl import load_workbook
 from cloud.snapshot import pack, unpack
+from cloud.runner import execute
 import naver_room_booking_upgraded as core
 
 
@@ -187,6 +188,32 @@ class ExportTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_refresh_job_counts_successful_checks_separately_from_available_adjustments(self):
+        day = "2026-12-03"
+        latest = {"date": day}
+        previous = {"date": "2026-12-02"}
+        adjustment = {"date": day, "assumed_closed": True}
+        def row(result, adjusted=None, archived=False):
+            return {"result": result, "business_adjustment": adjusted, "archived": archived}
+        bridge = Mock()
+        bridge.call.return_value = {"stopRequested": False}
+        for rows, expected in [
+            ([row(None), row(previous), row(latest)], (3, 1, 0, 3, 0)),
+            ([row(latest, adjustment), row(previous), row(latest), row(latest, adjustment, archived=True)], (3, 2, 1, 2, 1)),
+            ([], (0, 0, 0, 0, 0)),
+        ]:
+            with self.subTest(expected=expected), patch.object(self.manager, "state",
+                    return_value={"revision": "saved", "entries": rows}):
+                result, job = execute(bridge, self.manager, {"kind": "business-refresh",
+                                                            "payload": {"date": day, "revision": "saved"}})
+                reviewed, dated, available, missing, closed = expected
+                self.assertEqual(result, {"date": day, "normal": available, "assumed_closed": closed, "reviewed": reviewed,
+                    "selected_date_results": dated, "available_adjustments": available, "missing_adjustments": missing})
+                self.assertEqual((job["state"], job["completed"], job["total"], job["normal"], job["issues"]),
+                                 ("completed", reviewed, reviewed, available, 0))
+                self.assertIn(f"보정 자료 있음 {available}건, 없음 {missing}건", job["message"])
+                self.assertEqual(job["logs"][0]["text"], job["message"])
 
     def test_cache_loads_workbook_once_and_returns_independent_values(self):
         from booking_store import load_workbook as loader
