@@ -70,7 +70,27 @@ def clean_rooms(value):
     return rooms
 
 
+def overlapping_rooms(entries, archived):
+    owners = {}
+    for entry in entries:
+        if entry_key(entry) in archived:
+            continue
+        for room in entry.rooms:
+            identity = (entry.company_id, core.normalize_name(room))
+            owners.setdefault(identity, set()).add(entry.excel_row)
+    return {room: rows for room, rows in owners.items() if len(rows) > 1}
+
+
+def validate_room_ownership(before, old_archived, after, new_archived):
+    previous = overlapping_rooms(before, old_archived)
+    for room, current in overlapping_rooms(after, new_archived).items():
+        if not current.issubset(previous.get(room, set())):
+            raise ValueError("같은 업체의 여러 분류에 동일 객실이 겹칩니다. 객실을 나눠서 저장해 주세요.")
+
+
 def exact_price(text):
+    if type(text) in (int, float) and 0 <= text < 1000 and int(text) == text:
+        return int(text)
     text = str(text or "").replace(",", "").replace(" ", "")
     if re.fullmatch(r"\d+(?:\.\d+)?만(?:원)?", text):
         return round(float(re.sub(r"만원?$", "", text)) * 10000)
@@ -227,16 +247,8 @@ class Store:
             titles = [e.sheet_title.casefold() for e in final]
             if len(titles) != len(set(titles)):
                 raise ValueError("중분류/시트명이 중복됩니다. 분류별로 다른 이름을 입력해 주세요.")
-            # Permit repairing old overlaps, but never introduce a new double-counted room.
-            def overlaps(items):
-                owners = {}
-                for e in items:
-                    for room in e.rooms:
-                        owners.setdefault((e.company_id, core.normalize_name(room)), set()).add(e.excel_row)
-                return {(key, tuple(sorted(rows))) for key, rows in owners.items() if len(rows) > 1}
-            archived = set(self.meta["archived"]) | set(archive_keys)
-            if overlaps([e for e in final if entry_key(e) not in archived]) - overlaps([e for e in entries if entry_key(e) not in self.meta["archived"]]):
-                raise ValueError("같은 업체의 여러 분류에 동일 객실이 겹칩니다. 객실을 나눠서 저장해 주세요.")
+            archived = set(self.meta["archived"])
+            validate_room_ownership(entries, archived, final, archived | set(archive_keys))
             backup = self.home / ("수정전_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
             backup.mkdir()
             self.save_meta()
@@ -312,15 +324,19 @@ class Store:
                                     history.cell(row, 6).value = revenue
                         if core.STATUS_SHEET_NAME in result_wb.sheetnames:
                             overview = result_wb[core.STATUS_SHEET_NAME]
+                            columns = core.overview_columns(overview)
+                            if not {"company", "section", "date", "status", "price", "revenue"} <= columns.keys():
+                                continue
                             for row in range(2, overview.max_row + 1):
-                                if (str(overview.cell(row, 1).value) == entry.company_id
-                                        and overview.cell(row, 3).value == entry.sheet_title
-                                        and core.same_day(overview.cell(row, 4).value, core.parse_date(record["date"]))
-                                        and overview.cell(row, 11).value == "정상"):
-                                    overview.cell(row, 9).value = amount if amount is not None else entry.price
+                                if (str(overview.cell(row, columns["company"]).value) == entry.company_id
+                                        and overview.cell(row, columns["section"]).value == entry.sheet_title
+                                        and core.same_day(overview.cell(row, columns["date"]).value, core.parse_date(record["date"]))
+                                        and overview.cell(row, columns["status"]).value == "정상"):
+                                    cell = overview.cell(row, columns["price"])
+                                    cell.value = amount if amount is not None else entry.price
                                     if amount is None:
-                                        overview.cell(row, 9).data_type = "s"
-                                    overview.cell(row, 10).value = revenue
+                                        cell.data_type = "s"
+                                    overview.cell(row, columns["revenue"]).value = revenue
                 self.meta["changed"] = sorted(set(self.meta["changed"] + touched))
                 if room_rules is not None:
                     self.meta.setdefault("room_rules", {}).update(room_rules)

@@ -30,7 +30,7 @@ if (SUPPORT / "ms-playwright").exists():
     os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(SUPPORT / "ms-playwright"))
 
 import naver_room_booking_upgraded as core
-from booking_store import Store, atomic_json, read_json, entry_key, fingerprint, exact_price, now
+from booking_store import Store, atomic_json, read_json, entry_key, fingerprint, exact_price, now, overlapping_rooms, validate_room_ownership
 from booking_discovery import search_places, verify_place, place_id
 from openpyxl import load_workbook, Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
@@ -87,6 +87,7 @@ class Manager:
             entries, rev = self.store.entries()
             histories = self.store.histories()
             archived = set(self.store.meta["archived"])
+            overlapping = set().union(*overlapping_rooms(entries, archived).values())
             rows = []
             for e in entries:
                 key = entry_key(e)
@@ -103,7 +104,10 @@ class Manager:
                         or result.get("parser_version") != PARSER_VERSION
                         or result.get("rules_revision") != self.rules_revision(e.company_id)
                         or pending)
-                    if result.get("superseded"):
+                    if e.excel_row in overlapping:
+                        result["stale"] = True
+                        result["status"] = "분류 간 객실 중복: 객실 배정 확인 필요"
+                    elif result.get("superseded"):
                         result["previous_status"] = result["status"]
                         result["status"] = "수정 저장 완료 · 재수집 대기"
                 catalog = self.data["catalogs"].get(e.company_id)
@@ -596,14 +600,18 @@ class Manager:
             ws.unmerge_cells(str(merged))
         ws.delete_rows(1, ws.max_row)
         ws.append(["업체번호", "대분류", "중분류", "체크인", "마감 객실", "매칭 객실", "DB 객실", "마감률", "입력 금액", "추정 매출", "수집 상태", "확인 시각"])
-        for entry in self.store.entries()[0]:
+        entries = self.store.entries()[0]
+        overlapping = set().union(*overlapping_rooms(entries, self.store.meta["archived"]).values())
+        for entry in entries:
             key = entry_key(entry)
             if key in self.store.meta["archived"]:
                 continue
             result = self.data["results"].get(key, {})
             status = result.get("status", "미수집")
             current = result.get("date") == checkin.isoformat() and result.get("fingerprint") == fingerprint(entry)
-            if result and not current:
+            if entry.excel_row in overlapping:
+                status = "분류 간 객실 중복: 객실 배정 확인 필요"
+            elif result and not current:
                 status = "이전 기록 / 재수집 필요"
             valid = current and status == "정상"
             amount = exact_price(entry.price)
@@ -855,7 +863,10 @@ class Manager:
                 if not keys or not keys <= {entry_key(e) for e in entries}:
                     raise ValueError("보관할 항목을 선택해 주세요.")
                 archived = set(self.store.meta["archived"])
-                self.store.meta["archived"] = sorted(archived | keys if payload.get("archived", True) else archived - keys)
+                updated = archived | keys if payload.get("archived", True) else archived - keys
+                if archived - updated:
+                    validate_room_ownership(entries, archived, entries, updated)
+                self.store.meta["archived"] = sorted(updated)
                 self.store.save_meta()
                 return {"count": len(keys)}
 

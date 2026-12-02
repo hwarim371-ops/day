@@ -94,7 +94,7 @@ def workbook_bytes(path, state, histories):
     from openpyxl import load_workbook
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
-    from naver_room_booking_upgraded import STATUS_SHEET_NAME
+    from naver_room_booking_upgraded import STATUS_SHEET_NAME, overview_columns
 
     wb = load_workbook(path)
     headers = ["보정 가동률", "보정 예상매출", "영업 보정 사유", "평일 평균(28일)",
@@ -123,13 +123,17 @@ def workbook_bytes(path, state, histories):
         entries = {e["sheet_title"]: e for e in state["entries"]}
         if STATUS_SHEET_NAME in wb.sheetnames:
             ws = wb[STATUS_SHEET_NAME]
-            for row in range(2, ws.max_row + 1):
-                entry = entries.get(str(ws.cell(row, 3).value))
-                a = entry.get("business_adjustment") if entry and not entry.get("archived") else None
-                raw = ws.cell(row, 4).value
-                row_date = raw.date().isoformat() if hasattr(raw, "hour") else raw.isoformat() if isinstance(raw, date) else str(raw)
-                write(ws, row, 13, a if a and a["date"] == row_date else None)
-            heading(ws, 13)
+            columns = overview_columns(ws)
+            if {"section", "date"} <= columns.keys():
+                existing = next((cell.column for cell in ws[1] if cell.value == headers[0]), None)
+                start = existing or ws.max_column + 1
+                for row in range(2, ws.max_row + 1):
+                    entry = entries.get(str(ws.cell(row, columns["section"]).value))
+                    a = entry.get("business_adjustment") if entry and not entry.get("archived") else None
+                    raw = ws.cell(row, columns["date"]).value
+                    row_date = raw.date().isoformat() if hasattr(raw, "hour") else raw.isoformat() if isinstance(raw, date) else str(raw)
+                    write(ws, row, start, a if a and a["date"] == row_date else None)
+                heading(ws, start)
         for title, entry in entries.items():
             if title not in wb.sheetnames or title == STATUS_SHEET_NAME:
                 continue

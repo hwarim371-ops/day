@@ -287,6 +287,8 @@ def db_room_start_col(ws) -> int:
 
 
 def normalize_price(value: object) -> str:
+    if type(value) in (int, float) and 0 <= value < 1000 and int(value) == value:
+        return f"{int(value)}원"
     if value is None:
         return ""
     text = str(value).strip()
@@ -296,7 +298,7 @@ def normalize_price(value: object) -> str:
 
 
 def parse_price_amount(value: object) -> float | None:
-    text = str(value or "").replace(",", "").replace(" ", "")
+    text = normalize_price(value).replace(",", "").replace(" ", "")
     if re.fullmatch(r"\d+(?:\.\d+)?만(?:원)?", text):
         return float(re.sub(r"만원?$", "", text)) * 10000
     if re.fullmatch(r"\d+(?:\.0+)?원?", text):
@@ -516,13 +518,11 @@ def get_or_create_result_sheet(wb, title: str):
 def write_result_row(wb, result: EntryResult, target_date: date) -> None:
     ws = get_or_create_result_sheet(wb, result.entry.sheet_title)
 
-    found_row = None
-    for row in range(2, ws.max_row + 1):
-        if same_day(ws[f"A{row}"].value, target_date):
-            found_row = row
-            break
-
-    write_row = found_row or ws.max_row + 1
+    matches = [row for row in range(2, ws.max_row + 1)
+               if same_day(ws.cell(row, 1).value, target_date)]
+    write_row = matches[0] if matches else ws.max_row + 1
+    for duplicate in reversed(matches[1:]):
+        ws.delete_rows(duplicate)
     ws[f"A{write_row}"] = target_date
     ws[f"A{write_row}"].number_format = "yyyy-mm-dd"
     ws[f"B{write_row}"] = result.reserved_count
@@ -541,13 +541,19 @@ def write_result_row(wb, result: EntryResult, target_date: date) -> None:
 
 
 def read_result_history_from_ws(ws) -> list[dict[str, object]]:
-    history: list[dict[str, object]] = []
+    days = {}
     for values in ws.iter_rows(min_row=2, max_col=6, values_only=True):
         day = values[0]
         if day in (None, ""):
             continue
-        reserved = safe_int(values[1])
-        total = safe_int(values[2])
+        # An unanswered count is unknown. Only completed whole-room counts
+        # contribute to occupancy, revenue and operating-day assumptions.
+        counts = [re.fullmatch(r"(\d+)(?:\.0+)?", str(v).strip()) for v in values[1:3]]
+        if not all(counts):
+            continue
+        reserved, total = (int(match[1]) for match in counts)
+        if total <= 0 or reserved > total:
+            continue
         rate = values[3]
         if rate in (None, ""):
             rate = calc_rate(reserved, total)
@@ -556,19 +562,12 @@ def read_result_history_from_ws(ws) -> list[dict[str, object]]:
         if revenue in (None, ""):
             amount = parse_price_amount(price)
             revenue = reserved * amount if amount is not None else None
-        history.append(
-            {
-                "date": day,
-                "date_text": format_date_text(day),
-                "reserved": reserved,
-                "total": total,
-                "rate": rate,
-                "price": price,
-                "revenue": revenue,
-            }
-        )
-    history.sort(key=lambda item: item["date_text"])
-    return history
+        date_text = format_date_text(day)
+        days[date_text] = {
+            "date": day, "date_text": date_text, "reserved": reserved,
+            "total": total, "rate": rate, "price": price, "revenue": revenue,
+        }
+    return [days[key] for key in sorted(days)]
 
 
 def latest_history_item(wb, sheet_title: str) -> dict[str, object] | None:
@@ -576,6 +575,17 @@ def latest_history_item(wb, sheet_title: str) -> dict[str, object] | None:
         return None
     history = read_result_history_from_ws(wb[sheet_title])
     return history[-1] if history else None
+
+
+def overview_columns(ws):
+    """Match both the desktop and collection workbook by their headings."""
+    labels = {normalize_name(cell.value): cell.column for cell in ws[1] if cell.value}
+    aliases = {
+        "company": ("업체번호", "고유인덱스"), "section": ("중분류",),
+        "date": ("체크인", "최근일자"), "status": ("수집상태", "상태"),
+        "price": ("입력금액", "금액"), "revenue": ("추정매출",),
+    }
+    return {key: labels[name] for key, names in aliases.items() for name in names if name in labels}
 
 
 def write_status_sheet(wb, entries: list[DbEntry]) -> None:
@@ -616,9 +626,9 @@ def write_status_sheet(wb, entries: list[DbEntry]) -> None:
         status = "정상" if latest else "수집전"
         reserved = safe_int(latest["reserved"]) if latest else 0
         total = safe_int(latest["total"]) if latest else len(entry.rooms)
-        rate = calc_rate(reserved, total)
+        rate = calc_rate(reserved, total) if latest else None
         price = parse_price_amount(entry.price)
-        revenue = reserved * price if price is not None else None
+        revenue = reserved * price if latest and price is not None else None
         values = [
             status,
             entry.excel_row,

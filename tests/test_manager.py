@@ -249,6 +249,89 @@ class Tests(unittest.TestCase):
         self.assertIn("목록 응답 지연", m.data["results"][entry_key(e[0])]["status"])
         self.assertEqual(m.store.history(entry_key(e[2]))[-1]["date"], "2026-11-25")
 
+    def test_restore_rejects_overlap_created_while_classification_was_archived(self):
+        m = manager.Manager(self.folder)
+        old, rev = m.store.entries()
+        key = entry_key(old[0])
+        m.archive({"revision": rev, "keys": [key]})
+        added = m.apply({"revision": rev, "edits": [
+            {**asdict(old[0]), "sheet_title": "새 분류", "room_authority": "manual"}]})
+        rev = m.store.entries()[1]
+        with self.assertRaisesRegex(ValueError, "겹칩니다"):
+            m.archive({"revision": rev, "keys": [key], "archived": False})
+        self.assertEqual(m.store.meta["archived"], [key])
+        m.archive({"revision": rev, "keys": added["keys"]})
+        m.archive({"revision": rev, "keys": [key], "archived": False})
+        self.assertEqual(m.store.meta["archived"], added["keys"])
+
+    def test_existing_overlapping_classifications_are_excluded_until_corrected(self):
+        m = manager.Manager(self.folder)
+        old, rev = m.store.entries()
+        key = entry_key(old[0])
+        with patch.object(core, "BrowserCollector", FakeCollector):
+            m.start("collect", {"revision": rev, "keys": [key], "date": "2026-12-02"})
+            m.worker.join(10)
+        m.archive({"revision": rev, "keys": [key]})
+        added = m.apply({"revision": rev, "edits": [
+            {**asdict(old[0]), "sheet_title": "다른 분류", "room_authority": "manual"}]})
+        with patch.object(core, "BrowserCollector", FakeCollector):
+            m.start("collect", {"revision": m.store.entries()[1], "keys": added["keys"], "date": "2026-12-02"})
+            m.worker.join(10)
+        m.store.meta["archived"] = []  # Simulate a restoration saved by older versions.
+        m.store.save_meta()
+        conflicting = [row for row in m.state()["entries"] if row["key"] in [key, *added["keys"]]]
+        self.assertEqual(len(conflicting), 2)
+        for row in conflicting:
+            self.assertIn("중복", row["result"]["status"])
+            self.assertIsNone(row["business_adjustment"])
+        m.archive({"revision": m.store.entries()[1], "keys": added["keys"]})
+        self.assertEqual(m.state()["entries"][0]["business_adjustment"]["revenue"], 50000)
+
+    def test_recollection_repairs_duplicate_day_and_excludes_missing_counts(self):
+        db, _ = self.store.entries()
+        day = date(2026, 8, 1)
+        wb = load_workbook(self.store.result)
+        ws = wb[db[0].sheet_title]
+        ws.append([day, 0, 2, 0, 50000, 0])  # Duplicate of the fixture's first day.
+        ws.append([date(2026, 8, 2), None, 2, None, 50000, None])
+        ws.append([date(2026, 8, 3), 0, 2, 0, 50000, 0])
+        wb.save(self.store.result)
+        wb.close()
+        m = manager.Manager(self.folder)
+        key = entry_key(db[0])
+        with patch.object(core, "BrowserCollector", FakeCollector):
+            m.start("collect", {"revision": m.store.entries()[1], "keys": [key], "date": day.isoformat()})
+            m.worker.join(10)
+        self.assertEqual(m.job["normal"], 1)
+        self.assertEqual([(r["date"], r["reserved"], r["revenue"]) for r in m.store.history(key)],
+                         [("2026-08-01", 1, 50000), ("2026-08-03", 0, 0)])
+        wb = load_workbook(self.store.result, read_only=True)
+        try:
+            raw = list(wb[db[0].sheet_title].values)[1:]
+            self.assertEqual(sum(core.same_day(row[0], day) for row in raw), 1)
+            self.assertIsNone(raw[1][1])
+        finally:
+            wb.close()
+
+    def test_unit_won_amount_round_trip_to_history(self):
+        e = self.store.entries()[0][0]
+        m = manager.Manager(self.folder)
+        key = entry_key(e)
+        day = "2026-12-02"
+        with patch.object(core, "BrowserCollector", FakeCollector):
+            m.start("collect", {"revision": m.store.entries()[1], "keys": [key], "date": day})
+            m.worker.join(10)
+        for amount in (0, 500, 1000):
+            e = m.store.entries()[0][0]
+            price = f"{amount}원" if amount < 1000 else str(amount)
+            m.apply({"revision": m.store.entries()[1],
+                     "edits": [{**asdict(e), "key": key, "price": price}]})
+            row = m.state()["entries"][0]
+            self.assertEqual(row["price_amount"], amount)
+            self.assertEqual(row["business_adjustment"]["revenue"], amount)
+            self.assertEqual(m.store.history(key)[-1]["revenue"], amount)
+        self.assertIsNone(exact_price("25"))  # Unitless small legacy strings are ambiguous.
+
     def test_count_room_scope(self):
         e = core.DbEntry(2, "123456789", "Test", "Test", "50000", [f"ROOM-{i}" for i in range(8)])
         snap = {"roomCards": [{"title": r, "text": r + (" 예약마감" if i < 4 else " 예약 가능")} for i, r in enumerate(e.rooms)]}

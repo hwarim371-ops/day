@@ -34,9 +34,9 @@ def build(output, refresh=False):
     files = [*(('app/' + f) for f in APP_FILES), *(('app/web/' + f) for f in WEB_FILES),
         'cloud/__init__.py', 'cloud/runner.py', 'cloud/snapshot.py', 'cloud/requirements.txt',
         'cloud/apps_script/Code.gs', 'cloud/apps_script/appsscript.json', 'cloud/apps_script/transport.js',
-        'cloud/README.md', 'cloud/build.py', 'cloud/seed.py', 'cloud/preview.py', 'cloud/repository.gitignore',
-        'cloud/workflows/collect.yml', 'tests/test_cloud.py', 'tests/test_apps_script.cjs',
-        'tests/test_manager.py', 'tests/test_room_classifier.py', 'tests/test_room_reconcile.py', 'tests/test_cloud_ui.py']
+        'cloud/build.py', 'cloud/workflows/collect.yml', '.gitignore',
+        *(p.relative_to(ROOT) for p in sorted((ROOT / 'tests').glob('test_*.py'))),
+        *(p.relative_to(ROOT) for p in sorted((ROOT / 'tests').glob('test_*.cjs')))]
     for rel in files:
         target = output / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -45,8 +45,7 @@ def build(output, refresh=False):
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / 'cloud/workflows/collect.yml', target)
     (output / 'cloud/apps_script/Index.html').write_text(web_html(), encoding='utf-8')
-    shutil.copy2(ROOT / 'cloud/repository.gitignore', output / '.gitignore')
-    (output / 'README.md').write_text('# Camping Booking Cloud\n\nGoogle Apps Script + GitHub Actions + Google Drive.\n\n[Deployment guide](cloud/README.md)\n\nNo operational data or credentials belong in this repository.\n', encoding='utf-8')
+    (output / 'README.md').write_text('# Camping Booking Cloud\n\nGoogle Apps Script + GitHub Actions + Google Drive.\n\nNo operational data or credentials belong in this repository.\n', encoding='utf-8')
     print(output)
 
 

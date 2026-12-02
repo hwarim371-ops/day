@@ -210,6 +210,34 @@ class ExportTests(unittest.TestCase):
             self.manager.data["results"][key]["superseded"] = True
             self.assertIsNone(self.manager.state()["entries"][0]["business_adjustment"])
 
+    def test_export_matches_both_overview_layouts_by_heading(self):
+        e = self.manager.store.entries()[0][0]
+        day = date(2026, 8, 1)
+        state = self.manager.state()
+        state["entries"][0]["business_adjustment"] = assess([], {
+            "date": day.isoformat(), "reserved": 1, "total": 2, "revenue": 50000})
+        for heading, row in [
+            (["업체번호", "대분류", "중분류", "체크인"], [e.company_id, e.major, e.sheet_title, day]),
+            (["상태", "DB행", "고유인덱스", "대분류", "중분류", "금액", "최근일자"],
+             ["정상", 2, e.company_id, e.major, e.sheet_title, 50000, day]),
+        ]:
+            wb = load_workbook(self.manager.store.result)
+            if core.STATUS_SHEET_NAME in wb.sheetnames:
+                del wb[core.STATUS_SHEET_NAME]
+            ws = wb.create_sheet(core.STATUS_SHEET_NAME)
+            ws.append(heading); ws.append(row)
+            ws.cell(1, 13, "사용자 메모"); ws.cell(2, 13, "보존")
+            wb.save(self.manager.store.result)
+            wb.close()
+            exported = load_workbook(io.BytesIO(workbook_bytes(self.manager.store.result, state, self.manager.store.histories())))
+            try:
+                ws = exported[core.STATUS_SHEET_NAME]
+                columns = {cell.value: cell.column for cell in ws[1]}
+                self.assertEqual(ws.cell(2, columns["보정 예상매출"]).value, 50000)
+                self.assertEqual(ws.cell(2, columns["사용자 메모"]).value, "보존")
+            finally:
+                exported.close()
+
     def test_export_recalculates_legacy_adjustments_from_raw_records(self):
         entry = self.manager.store.entries()[0][0]
         wb = load_workbook(self.manager.store.result)

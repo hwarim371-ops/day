@@ -524,7 +524,7 @@ function editUnitPrice(e, i) {
     [["취소",()=>$("#dialog").close()], [split ? "분리 저장 후 선택 수집" : "단가 저장", async ()=>{
       const input = $("#unitAmount"), amount = input.valueAsNumber;
       if (!input.value || !Number.isSafeInteger(amount) || amount < 0) throw new Error("0 이상의 원 단위 금액을 입력해 주세요.");
-      const price = String(amount);
+      const price = amount < 1000 ? amount + "원" : String(amount);
       let edits = [{...source,key:e.key,price}];
       if (split) {
         const base = (e.sheet_title+" "+room).replace(/[:\\/?*\[\]]/g," ").trim();
