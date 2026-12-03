@@ -52,6 +52,22 @@ class GroupedInventoryTests(unittest.TestCase):
             with self.subTest(title=title):
                 self.assertEqual(grouped_room_inventory(title)["units"], units)
 
+    def test_shindam_cabin_number_list_requires_physical_unit_confirmation(self):
+        # Observed 2026-12-03: a separate listing titled "산촌마을 캐빈 3,4"
+        # advertises two bedrooms while "산촌마을 캐빈3" is also on the page.
+        # Neither its rental count nor its overlap can be assumed from the name.
+        title = "산촌마을 캐빈 3,4"
+        hint = grouped_room_inventory(title)
+        self.assertEqual(hint["units"], ["산촌마을 캐빈3", "산촌마을 캐빈4"])
+        self.assertEqual(hint["count"], 2)
+        actual = card(title)
+        actual["text"] = "예약마감\n" + title + "\n일반객실, 기준 4인 (최대 6인)\n침실 2, 침대 2, 욕실 2, 최소 1박"
+        self.assertEqual(classify(actual)[0], "review")
+        self.assertEqual(classify(actual, {actual["itemKey"]: {"mode": "include"}})[0], "review")
+        for text in ["캐빈 3,3", "캐빈 3,4인", "캐빈 3,4박", "캐빈 50,000", "객실 4,500", "캐빈 03,4", "캐빈 3,4m"]:
+            with self.subTest(title=text):
+                self.assertIsNone(grouped_room_inventory(text))
+
     def test_ambiguous_reversed_or_non_room_ranges_are_not_expanded(self):
         for title in ["A-1", "A1-A1", "A6-A1", "A1-B6", "A01-A6", "A-01~A03", "A1-A999",
                       "A1-A6, A8", "A1-A6~A8", "A1-A6/B1-B2", "사이트 4~6인", "객실 1~3박",

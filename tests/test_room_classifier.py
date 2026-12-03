@@ -119,6 +119,25 @@ class ClassificationTests(unittest.TestCase):
         numbered = {**student,"title":"수험생 특별 할인 글램핑 B-2(수험표 필수)"}
         self.assertFalse(partition({"roomCards":[regular,numbered]})["excluded"])
 
+    def test_long_stay_offer_does_not_become_a_second_numbered_room(self):
+        standard = {**card("4번 패밀리룸", "/booking/3/bizes/1/items/2",
+                           text="4번 패밀리룸\n200,000원\n일반객실, 기준 4인 (최대 5인)"),
+                    "availabilityState": "available"}
+        offer = {**card("[연박특가] 4번 패밀리룸", "/booking/3/bizes/1/items/3", ["예약마감"],
+                        "예약마감\n[연박특가] 4번 패밀리룸\n일반객실, 기준 4인 (최대 5인)"),
+                 "availabilityState": "closed"}
+        rules = {offer["itemKey"]: {"mode": "include"}}
+        groups = partition({"roomCards": [standard, offer]}, rules)
+        self.assertEqual([c["title"] for c in groups["room"]], [standard["title"]])
+        self.assertIn("연박특가 · 중복 제외", groups["excluded"][0]["reason"])
+        different_business = {**offer, "itemKey": "product:/booking/3/bizes/9/items/3"}
+        self.assertFalse(partition({"roomCards": [standard, different_business]})["excluded"])
+        different_capacity = {**offer, "text": offer["text"].replace("최대 5인", "최대 6인")}
+        self.assertEqual(len(partition({"roomCards": [standard, different_capacity]})["review"]), 1)
+        conflict = [{**standard, "availabilityState": "closed"},
+                    {**offer, "availabilityState": "available", "statusLabels": []}]
+        self.assertEqual(len(partition({"roomCards": conflict})["review"]), 1)
+
 
 class RulePersistenceTests(unittest.TestCase):
     setUp = fixtures.Tests.setUp

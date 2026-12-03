@@ -88,3 +88,36 @@ def nightly_exact(card, *, confirmed_room=False):
     if type(value) is int and value > 0 and stay_length(card) == 1:
         return value
     return None
+
+
+PRICE_ISSUE_LABELS = {
+    "closed_hidden": "마감 상품 · 원본에 금액 미표시",
+    "missing": "원본에 금액 미표시",
+    "range": "가격 범위만 표시 · 선택 날짜 단가 미확인",
+    "duration": "숙박기간별 1박 단가 미확인",
+    "unconfirmed": "선택 날짜의 확정 단가 미확인",
+    "source": "객실 예약 원본 미확인",
+}
+
+
+def nightly_price_check(card, *, confirmed_room=False):
+    """Explain a missing quote without substituting another room, day or range ceiling."""
+    if not card:
+        return {"amount": None, "issue": "source"}
+    amount = nightly_exact(card, confirmed_room=confirmed_room)
+    if amount is not None:
+        return {"amount": amount, "issue": None}
+    text = str(card.get("text", ""))
+    has_price = bool(re.search(rf"{NUMBER}\s*원", text)) or type(card.get("priceAmount")) is int
+    closed = card.get("availabilityState") == "closed" or any(
+        label in {"예약마감", "예약 마감", "매진", "예약완료", "판매완료", "예매완료"}
+        for label in card.get("statusLabels", []))
+    if not has_price:
+        issue = "closed_hidden" if closed else "missing"
+    elif re.search(rf"{NUMBER}\s*(?:원)?\s*[~～–-]", text) or re.search(r"(?m)^\s*(?:[~～–-]|부터)\s*$", text) or re.search(rf"{NUMBER}\s*원\s*부터", text):
+        issue = "range"
+    elif stay_length(card) > 1:
+        issue = "duration"
+    else:
+        issue = "unconfirmed"
+    return {"amount": None, "issue": issue}

@@ -9,6 +9,62 @@ from company_report import add_company_views
 
 
 class CompanyReport(unittest.TestCase):
+    def test_review_sheet_separates_observed_closure_and_price_gaps_for_both_schemas(self):
+        day = "2026-12-31"
+        checks = [dict(room="A1", matched=True, reserved=False, price_amount=60000, sale_confirmed=False),
+                  dict(room="A2", matched=True, reserved=True, price_amount=None, sale_confirmed=False)]
+        base = dict(key="price", company_id="123", major="캠핑장", sheet_title="가격 점검", rooms=["A1", "A2"],
+                    review_kind="source", review_reason_type="pricing",
+                    result=dict(date=day, status="객실 금액 미확인 1개 · DB 금액 점검 필요", matched=2,
+                                pricing_verified=False, counting_eligible=False, priced_rooms=1, room_checks=checks,
+                                diagnosis={"bindings": {"a1": "product:/booking/3/bizes/456/items/789"}}))
+        missing = dict(key="source", company_id="456", major="원본 점검", sheet_title="원본 점검", rooms=["=2+2"],
+                       review_kind="source", result=dict(date=day, status="예약 상품 미확인", matched=0, priced_rooms=0,
+                       counting_eligible=False, room_checks=[dict(room="=2+2", matched=False, reserved=None, price_amount=None)]))
+        closed = dict(key="closed", company_id="789", major="마감 점검", sheet_title="마감 점검", rooms=["C1"],
+                      review_kind="source", result=dict(date=day, status="예약마감 관측 · 실제 매진 미확인", matched=1,
+                      counting_eligible=False, raw_observation={"closed": 1, "total": 1, "confirmed_sold": 0}))
+        normal = dict(key="normal", company_id="000", major="정상", sheet_title="정상", rooms=[], result={"status": "정상"})
+        for modern in (True, False):
+            with self.subTest(modern=modern):
+                price = copy.deepcopy(base)
+                if not modern:
+                    price.pop("review_reason_type")
+                    for check in price["result"]["room_checks"]:
+                        check.pop("sale_confirmed")
+                wb = Workbook()
+                add_company_views(wb, dict(entries=[price, missing, closed, normal, {**missing, "archived": True}], today=day), {})
+                sheet = wb["점검 목록"]
+                self.assertEqual(sheet.max_row, 4)
+                row = list(sheet.values)[1]
+                self.assertEqual(row[4:11], ("금액 확인", 2, 2, 1, 1, 0 if modern else "미확인", 1))
+                self.assertEqual(row[11:13], ("A2", ""))
+                self.assertIn("금액 미확인 객실", row[15])
+                self.assertIn("checkin=20261231&checkout=20270101", sheet.cell(2, 17).hyperlink.target)
+                self.assertIn("/booking/3/bizes/456/items/789?startDate=2026-12-31&endDate=2027-01-01", sheet.cell(2, 18).hyperlink.target)
+                self.assertIn("현재 미검증", sheet.cell(1, 18).value)
+                self.assertEqual(sheet.cell(3, 13).value, "=2+2")
+                self.assertEqual(sheet.cell(3, 13).data_type, "s")
+                self.assertEqual(sheet.cell(4, 9).value, 1)
+                self.assertEqual(sheet.cell(4, 10).value, 0)
+                wb.close()
+
+    def test_review_sheet_preserves_user_sheet_and_rebuilds_only_generated_copy(self):
+        wb = Workbook()
+        wb.active.title = "점검 목록"
+        wb.active["A1"] = "사용자 메모"
+        entry = dict(key="saved", company_id="123", major="캠핑장", sheet_title="객실", rooms=["A1"],
+                     review_recollection_pending=True, result={"status": "정상", "date": "2026-12-03"})
+        state = dict(entries=[entry], today="2026-12-03")
+        for _ in range(2):
+            add_company_views(wb, state, {})
+            self.assertEqual(len(wb.sheetnames), 5)
+            self.assertEqual(wb["점검 목록"]["A1"].value, "사용자 메모")
+            review = wb["점검 목록1"]
+            self.assertEqual(review.cell(2, 14).value, "DB 저장 완료 · 재집계 대기")
+            self.assertEqual(review.cell(2, 16).value, "수정 캠핑장 일괄 재집계")
+        wb.close()
+
     def test_current_revenue_and_room_prices_use_verified_individual_checks(self):
         day = "2026-12-03"
         result = dict(date=day, status="정상", occupancy_evidence="verified", reserved=1, total=2,
@@ -103,7 +159,7 @@ class CompanyReport(unittest.TestCase):
         state = dict(entries=entries,today=day)
         for _ in range(2):
             add_company_views(wb,state,history)
-            self.assertEqual(len(wb.sheetnames),4)
+            self.assertEqual(len(wb.sheetnames),5)
             self.assertEqual(wb.active["A1"].value,"user owned")
             row = list(wb["업체별 일별 추이"].values)[1]
             self.assertEqual(row[5:12],(2,2,None,None,None,None,0))

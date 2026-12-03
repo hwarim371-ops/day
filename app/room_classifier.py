@@ -15,16 +15,30 @@ _NUMBERED_RANGE = re.compile(
     r"(?P<start>\d{1,3})\s*[~～〜–—-]\s*"
     r"(?:(?P<end_prefix>[a-zA-Z]{1,4})(?P<end_join>[-_ ]?))?"
     r"(?P<end>\d{1,3})(?P<suffix>번|호|동|사이트)?(?![\w])")
+_NUMBERED_LIST = re.compile(
+    r"(?P<prefix>.*(?:사이트|객실|글램핑|카라반|캐빈|방갈로))\s*"
+    r"(?P<numbers>\d{1,3}(?:\s*[,，]\s*\d{1,3}){1,19})(?P<suffix>번|호|동)?")
 
 
 def grouped_room_inventory(title):
-    """Return a name's explicit unit range as a review hint, never observed inventory.
+    """Return explicit room numbers as review hints, never observed inventory.
 
-    A product named ``A 사이트 (A1-A6)`` represents a group, not one physical
-    site.  Its title can help the owner split a DB list but cannot establish
-    any member's availability or price. Ambiguous ranges are left untouched.
+    ``A 사이트 (A1-A6)`` or ``캐빈 3,4`` may name several units or a combined
+    rental. The numbers help the owner check the DB, but do not establish the
+    actual physical unit count, availability, or price on their own.
     """
     title = str(title or "").strip()
+    numbered_list = _NUMBERED_LIST.fullmatch(title)
+    if numbered_list:
+        tokens = re.split(r"\s*[,，]\s*", numbered_list["numbers"])
+        numbers = [int(token) for token in tokens]
+        padded = any(token.startswith("0") for token in tokens)
+        if (not all(number > 0 for number in numbers) or len(set(numbers)) != len(numbers)
+                or padded and len({len(token) for token in tokens}) != 1
+                or not numbered_list["suffix"] and re.fullmatch(r"\d{1,3}(?:,\d{3})+", numbered_list["numbers"])):
+            return None
+        units = [numbered_list["prefix"].rstrip() + token + (numbered_list["suffix"] or "") for token in tokens]
+        return {"units": units, "count": len(units), "range": numbered_list["numbers"]}
     matches = list(_NUMBERED_RANGE.finditer(title))
     if len(matches) != 1:
         return None
@@ -124,7 +138,7 @@ def classify(card, rules=None):
     if re.match(r"^(?:캠핑사이트|글램핑|카라반|펜션|방갈로|객실)?[,，]?(?:기준|최대)\d+인", key):
         return "excluded", "상품명이 아닌 객실 사양 설명"
     if grouped:
-        return "review", f"번호 범위로 묶인 상품 · 개별 객실 {grouped['count']}개의 예약·금액 확인 필요"
+        return "review", f"객실 번호 {grouped['count']}개가 함께 표시됨 · 개별 객실 수·예약·금액 확인 필요"
     if re.search(r"공사중|운영중단|운영중지|준비중|오픈예정|전체이용|전체대관|[a-z]~[a-z]구역|구역\d+박예약", key):
         return "review", "공사·묶음·대체 상품 여부 확인 필요"
     text = str(card.get("text", ""))
@@ -270,6 +284,44 @@ def _promotion_exclusions(cards):
     return excluded
 
 
+def _long_stay_options(cards):
+    """Detect a named unit sold again as a long-stay offer in the same storefront."""
+    standard, offers = defaultdict(list), defaultdict(list)
+    for card in cards:
+        product = _BOOKING_PRODUCT.fullmatch(card["itemKey"])
+        if (not product or card["decision"] == "excluded" or card.get("schemaVersion") != 3
+                or not card.get("unitEvidence") or not card.get("overnightEvidence") or card.get("stayMembers")):
+            continue
+        name = card["title"].strip()
+        prefix = _PROMO_PREFIX.match(name)
+        if prefix and normalize(prefix[1]) != "연박특가":
+            continue
+        unit = normalize(name[prefix.end():] if prefix else name)
+        if not re.fullmatch(r"\d+번[가-힣a-z0-9_-]*(?:룸|객실|글램핑|카라반|캐빈|방갈로|사이트)", unit):
+            continue
+        if not prefix and card["decision"] != "room":
+            continue
+        capacity = [normalize(line) for line in str(card.get("text", "")).splitlines()
+                    if re.fullmatch(r"[^,]+,기준\d+인\(최대\d+인\)", normalize(line))]
+        (offers if prefix else standard)[(product[1], unit)].append((card, capacity))
+
+    decisions = {}
+    for key, variants in offers.items():
+        originals = standard[key]
+        if not originals:
+            continue
+        for card, capacity in variants:
+            if len(originals) != 1 or not capacity or originals[0][1] != capacity:
+                decisions[card["itemKey"]] = "review", "같은 번호의 연박특가 · 객실 수 중복 여부 확인 필요"
+                continue
+            original = originals[0][0]
+            if _package_state(original) != "available" and _package_state(card) != "closed":
+                decisions[card["itemKey"]] = "review", "같은 객실의 연박특가 · 예약 상태가 달라 확인 필요"
+                continue
+            decisions[card["itemKey"]] = "excluded", "같은 번호·이름·정원의 객실에 붙은 연박특가 · 중복 제외"
+    return decisions
+
+
 def partition(snapshot, rules=None):
     cards = []
     seen = set()
@@ -289,6 +341,7 @@ def partition(snapshot, rules=None):
                       "mode": (rules or {}).get(key, {}).get("mode", "auto")})
     decisions = _promotion_exclusions(cards)
     decisions.update(_package_options(cards))
+    decisions.update(_long_stay_options(cards))
     result = {"room": [], "excluded": [], "review": []}
     for card in cards:
         if card["itemKey"] in decisions:

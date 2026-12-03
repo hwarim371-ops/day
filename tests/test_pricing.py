@@ -7,9 +7,9 @@ from unittest.mock import patch
 
 from test_manager import fixture, FakeCollector
 from test_cloud import FakeBridge
-from booking_manager import Manager
+from booking_manager import Manager, review_diagnosis
 from booking_store import entry_key
-from booking_pricing import nightly_max, nightly_exact
+from booking_pricing import nightly_max, nightly_exact, nightly_price_check
 import naver_room_booking_upgraded as core
 from cloud.runner import execute
 from cloud.snapshot import pack, unpack
@@ -79,6 +79,22 @@ class PriceParsing(unittest.TestCase):
         self.assertEqual(nightly_exact(card("[2박] A-1", "2박 총액: 120000원")), 60000)
         for title in ["쿠폰", "A 사이트(A1-A6)", "이용안내"]:
             self.assertIsNone(nightly_exact(card(title, "", priceAmount=80000, unitEvidence=True), confirmed_room=True))
+
+    def test_price_missing_reason_distinguishes_closed_hidden_range_and_duration(self):
+        hidden = card("A-1", "예약마감", availabilityState="closed", statusLabels=["예약마감"])
+        self.assertEqual(nightly_price_check(hidden), {"amount": None, "issue": "closed_hidden"})
+        self.assertEqual(nightly_price_check(card("A-1", "")), {"amount": None, "issue": "missing"})
+        self.assertEqual(nightly_price_check(card("A-1", "70000~80000원")), {"amount": None, "issue": "range"})
+        self.assertEqual(nightly_price_check(card("[2박] A-1", "160000원", "최소 2박")), {"amount": None, "issue": "duration"})
+        self.assertEqual(nightly_price_check(card("A-1", "80000원")), {"amount": 80000, "issue": None})
+
+    def test_review_diagnosis_keeps_pricing_separate_from_inventory_and_availability(self):
+        result = {"status": "객실 금액 미확인 1개 · DB 금액 점검 필요", "room_checks": [{"price_amount": None}]}
+        self.assertEqual(review_diagnosis({"result": result}), ("pricing", 1))
+        saved = {**result, "status": "수정 저장 완료 · 재수집 대기", "previous_status": result["status"]}
+        self.assertEqual(review_diagnosis({"result": saved, "review_recollection_pending": True}), ("pricing", 1))
+        self.assertEqual(review_diagnosis({"result": {"status": "예약마감 관측 · 실제 매진 미확인", "matched": 2}}), ("availability", 2))
+        self.assertEqual(review_diagnosis({"result": result, "proposal": {"added": ["A-3"]}}), ("inventory", 1))
 
 
 class PricingIntegration(unittest.TestCase):
@@ -353,6 +369,74 @@ class PricingIntegration(unittest.TestCase):
         self.assertEqual([item["title"] for item in row["proposal"]["review"]], ["가든 카라반"])
         self.assertEqual(row["review_kind"], "inventory")
         self.assertFalse(row["result"]["counting_eligible"])
+
+    def test_closed_hidden_prices_stay_reviewed_without_repeating_the_same_page(self):
+        reads = []
+        class HiddenPrice(FakeCollector):
+            def get_snapshot(self, company):
+                reads.append(company)
+                url, snapshot = super().get_snapshot(company)
+                item = snapshot["roomCards"][0]
+                item.update(availabilityState="closed", statusLabels=["예약마감"],
+                            itemUrl="https://m.booking.naver.com/booking/3/bizes/777/items/1")
+                item["text"] = item["text"].replace("50000원", "")
+                return url, snapshot
+            refresh_snapshot = recheck_snapshot = get_snapshot
+        row = self.m.state()["entries"][0]
+        with patch.object(core, "BrowserCollector", HiddenPrice):
+            _, job = execute(FakeBridge(), self.m, {"kind": "collect", "payload": {
+                "keys": [row["key"]], "revision": self.m.state()["revision"], "date": "2026-11-15", "auto_review": True}})
+        row = self.m.state()["entries"][0]
+        self.assertIn("마감 객실 1개 · 원본에 금액 미표시", row["result"]["status"])
+        self.assertEqual((row["review_kind"], row["review_reason_type"], row["review_blocked_count"]), ("source", "pricing", 1))
+        check = row["result"]["room_checks"][0]
+        self.assertEqual(check["price_issue"], "closed_hidden")
+        self.assertEqual(check["availability_state"], "closed")
+        self.assertFalse(check["sale_confirmed"])
+        self.assertEqual(check["source_url"], "https://m.booking.naver.com/booking/3/bizes/777/items/1")
+        self.assertFalse(row["result"]["counting_eligible"])
+        self.assertEqual(job["auto_review"]["deferred_pricing"], 1)
+        self.assertEqual(reads, [row["company_id"]])
+
+    def test_duplicate_long_stay_db_items_show_inventory_action_without_changing_db(self):
+        row = self.m.state()["entries"][0]
+        rooms = ["1번 더블룸", "[연박특가] 1번 더블룸", "2번 더블룸"]
+        self.m.store.apply({"revision": self.m.state()["revision"], "edits": [
+            {"key": row["key"], "rooms_only": True, "rooms": rooms, "room_authority": "auto"}]})
+        class DuplicateTariffs(FakeCollector):
+            def get_snapshot(self, company):
+                cards = []
+                for index, title in enumerate(rooms, 1):
+                    closed = "연박특가" in title
+                    cards.append({"title": title, "text": title + "\n일반객실, 기준 2인 (최대 3인)\n최소 1박\n" + ("예약마감" if closed else "80000원"),
+                        "itemKey": f"product:/booking/3/bizes/777/items/{index}", "schemaVersion": 3,
+                        "unitEvidence": True, "overnightEvidence": True,
+                        "availabilityState": "closed" if closed else "available", "statusLabels": ["예약마감"] if closed else []})
+                return "https://m.place.naver.com", {"roomCards": cards, "listingStable": True, "occupancy_evidence": "verified"}
+            refresh_snapshot = recheck_snapshot = get_snapshot
+        before = self.m.store.db.read_bytes()
+        self.collect(DuplicateTariffs)
+        row = self.m.state()["entries"][0]
+        self.assertEqual(row["result"]["status"], "연박특가 중복 1개 · DB 목록 확인 필요")
+        self.assertEqual(row["review_reason_type"], "inventory")
+        self.assertFalse(row["result"]["counting_eligible"])
+        self.assertEqual(row["rooms"], rooms)
+        self.assertEqual(self.m.store.db.read_bytes(), before)
+
+    def test_room_type_closure_remains_observed_closed_without_claiming_available(self):
+        entry = self.m.store.entries()[0][0]
+        cards = [{"title": room, "text": room + "\n캠핑사이트\n최소 1박\n50000원",
+                  "itemKey": f"product:/booking/3/bizes/777/items/{index}", "schemaVersion": 3,
+                  "unitEvidence": True, "overnightEvidence": True, "occupancyScope": "room_type",
+                  "availabilityState": "closed", "statusLabels": ["예약마감"]}
+                 for index, room in enumerate(entry.rooms, 1)]
+        result = core.analyze_entry_snapshot(entry, {"roomCards": cards, "occupancy_evidence": "verified"}, [], "matched", "")
+        self.assertEqual(result.occupancy_evidence, "unknown")
+        self.assertEqual(result.reserved_rooms, [])
+        checks = self.m._room_checks(entry, cards, result)
+        self.assertTrue(all(check["availability_state"] == "closed" for check in checks))
+        self.assertTrue(all(check["sale_confirmed"] is False for check in checks))
+        self.assertTrue(all(check["reserved"] is None for check in checks))
 
     def test_latest_source_error_excludes_previous_verified_result(self):
         self.collect()

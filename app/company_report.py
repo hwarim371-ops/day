@@ -1,9 +1,11 @@
 """Derived company views; category sheets remain the source of historical counts."""
 from collections import defaultdict
+from datetime import timedelta
 import math
+import re
 from openpyxl.comments import Comment
-from openpyxl.styles import Font, PatternFill
-from booking_business import entry_counting_blocked, normalize_history, percent_number_format, valid_counts
+from openpyxl.styles import Alignment, Font, PatternFill
+from booking_business import entry_counting_blocked, normalize_history, percent_number_format, valid_counts, valid_day
 
 MARK = "camping-insights:company-report:"
 
@@ -55,6 +57,112 @@ def _summary(rows, adjusted):
     sold, total = _sum(values, "reserved"), _sum(values, "total")
     return [sold, total, sold/total if total else None, _sum(values, "revenue"),
             sum(_amount(h.get("revenue")) for h in values)]
+
+
+def _review_type(entry):
+    known = entry.get("review_reason_type")
+    if known in {"pricing", "availability", "inventory", "source"}:
+        return known
+    result = entry.get("result") or {}
+    status = str(result.get("previous_status") or result.get("status", ""))
+    if entry.get("room_inventory") or result.get("occupancy_scope") == "room_type" or "중복" in status:
+        return "inventory"
+    if result.get("raw_observation") or "실제 매진 미확인" in status:
+        return "availability"
+    if any(text in status for text in ("객실 금액", "객실별 금액 검증", "원본에 금액 미표시", "금액 범위·단위 미확인")):
+        return "pricing"
+    return "inventory" if entry.get("review_kind") == "inventory" else "source"
+
+
+def _review_source_url(entry, checkin):
+    company = str(entry.get("company_id", ""))
+    day = valid_day(checkin)
+    if not re.fullmatch(r"[0-9]+", company) or day is None:
+        return ""
+    return (f"https://m.place.naver.com/accommodation/{company}/room?entry=pll&businessCategory=camping"
+            f"&checkin={day:%Y%m%d}&checkout={day + timedelta(days=1):%Y%m%d}")
+
+
+def _previous_booking_reference(entry, checkin):
+    bindings = ((entry.get("result") or {}).get("diagnosis") or {}).get("bindings") or {}
+    day = valid_day(checkin)
+    if not isinstance(bindings, dict) or day is None:
+        return ""
+    for value in bindings.values():
+        match = re.fullmatch(r"product:(/booking/[0-9]+/bizes/[0-9]+/items/[0-9]+)", str(value))
+        if match:
+            return ("https://m.booking.naver.com" + match.group(1)
+                    + f"?startDate={day.isoformat()}&endDate={(day + timedelta(days=1)).isoformat()}")
+    return ""
+
+
+def _add_review_view(wb, state, protected):
+    columns = ["업체번호", "캠핑장", "객실 분류", "조회일", "점검 유형", "등록 객실", "매칭 객실",
+               "예약가능 관측", "마감 관측", "실제 매진 확인", "금액 확인 객실", "금액 미확인 객실명",
+               "원본에서 미확인 객실명", "현재 상태", "점검 사유", "다음 조치", "예약 원본", "과거 예약상품 참고(현재 미검증)"]
+    ws = _sheet(wb, "점검 목록", columns, [17, 30, 32, 15, 20, 12, 12, 15, 14, 16, 16, 48, 48, 28, 48, 62, 16, 24], protected)
+    ws["I1"].comment = Comment("예약마감 표시는 관측값이며 실제 예약 완료를 뜻하지 않습니다.", "Camping Insights")
+    ws["J1"].comment = Comment("원본이 명시적으로 매진을 확인한 객실 수입니다. 근거가 기록되지 않으면 미확인으로 표시합니다.", "Camping Insights")
+    labels = {"pricing": "금액 확인", "availability": "마감 원인 확인", "inventory": "객실 구성 확인", "source": "예약 원본 확인"}
+    actions = {
+        "pricing": "금액 미확인 객실의 원본 금액 확인·입력 → DB 저장 → 수정 캠핑장 일괄 재집계",
+        "availability": "예약마감의 실제 매진·휴장·판매중지 여부 확인 → 필요한 DB 수정·저장 → 일괄 재집계",
+        "inventory": "실물 객실 수·판매상품 중복 확인 → 객실 목록 수정·저장 → 일괄 재집계",
+        "source": "예약 원본 경로·누락 객실 확인 → DB 대조 및 필요한 수정·저장 → 일괄 재집계",
+    }
+    for entry in state["entries"]:
+        if entry.get("archived"):
+            continue
+        r, proposal = entry.get("result") or {}, entry.get("proposal") or {}
+        pending = entry.get("review_recollection_pending") is True
+        if (r.get("occupancy_evidence") == "closed" and r.get("status") in {"휴장 확인", "미영업 확인"}
+                and not pending and not entry.get("changed") and not proposal.get("changed")):
+            continue
+        if not (pending or entry.get("review_kind") in {"source", "inventory"} or entry.get("changed")
+                or proposal.get("changed") or r.get("counting_eligible") is False
+                or r.get("status") not in (None, "정상")):
+            continue
+        checks = [c for c in r.get("room_checks", []) if isinstance(c, dict)]
+        matched_checks = [c for c in checks if c.get("matched") is True]
+        def availability(check):
+            if "availability_state" in check:
+                return check["availability_state"]
+            return "closed" if check.get("reserved") is True else "available" if check.get("reserved") is False else "unknown"
+        known = [availability(c) for c in matched_checks if availability(c) in {"available", "closed"}]
+        available = known.count("available") if known else None
+        raw = r.get("raw_observation") or {}
+        def bounded_count(value):
+            return type(value) is int and 0 <= value <= len(entry.get("rooms", []))
+        closed = raw.get("closed") if bounded_count(raw.get("closed")) else (known.count("closed") if known else None)
+        confirmed = raw.get("confirmed_sold") if (bounded_count(raw.get("confirmed_sold"))
+                    and closed is not None and raw["confirmed_sold"] <= closed) else (
+            sum(c.get("sale_confirmed") is True and availability(c) == "closed" for c in matched_checks)
+            if matched_checks and all(type(c.get("sale_confirmed")) is bool for c in matched_checks) else "미확인")
+        missing_price = [c["room"] for c in matched_checks if c.get("room") and (not _amount(c.get("price_amount")) or c.get("price_amount") == 0)]
+        missing_rooms = [c["room"] for c in checks if c.get("room") and c.get("matched") is not True]
+        if not checks:
+            missing_rooms = r.get("missing_rooms") or []
+        kind = _review_type(entry)
+        day = r.get("date") or (state.get("job") or {}).get("date") or state.get("today")
+        url = _review_source_url(entry, day)
+        previous_url = _previous_booking_reference(entry, day)
+        waiting = pending and not entry.get("review_recollection_attempted")
+        status = "DB 저장 완료 · 재집계 대기" if waiting else "저장 DB 유지 · 재점검 필요" if pending else "집계 제외 · 점검 필요"
+        action = "수정 캠핑장 일괄 재집계" if waiting else actions[kind]
+        reason = (r.get("previous_status") if r.get("status") == "수정 저장 완료 · 재수집 대기" else r.get("status"))
+        reason = reason or proposal.get("review_reason") or proposal.get("error") or "객실 DB 변경 확인 필요"
+        _append(ws, [str(entry.get("company_id", "")), entry.get("major") or entry["sheet_title"], entry["sheet_title"],
+                     day, labels[kind], len(entry.get("rooms", [])), r.get("matched"), available, closed, confirmed,
+                     r.get("priced_rooms"), "\n".join(missing_price), "\n".join(missing_rooms), status, reason, action, url, previous_url], (), ())
+        for column in (12, 13, 14, 15, 16):
+            ws.cell(ws._current_row, column).alignment = Alignment(vertical="top", wrap_text=True)
+        for column, target in ((17, url), (18, previous_url)):
+            if target:
+                cell = ws.cell(ws._current_row, column)
+                cell.value = "열기" if column == 17 else "과거 상품(미검증)"
+                cell.hyperlink = target
+                cell.style = "Hyperlink"
+    ws.auto_filter.ref = ws.dimensions
 
 
 def add_company_views(wb, state, histories):
@@ -156,3 +264,4 @@ def add_company_views(wb, state, histories):
             record(trend,d,"업체 합계",None,rows,len(entries))
     for ws in (current, trend, detail):
         ws.auto_filter.ref = ws.dimensions
+    _add_review_view(wb, state, protected)

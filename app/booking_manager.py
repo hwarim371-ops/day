@@ -38,10 +38,10 @@ from openpyxl import load_workbook, Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from room_classifier import PARSER_VERSION, filtered_snapshot, partition, item_key, normalize, grouped_room_inventory
 from room_reconcile import exact_bindings, plan_changes, catalog_signature
-from booking_pricing import nightly_exact, only_price_changed
+from booking_pricing import nightly_price_check, PRICE_ISSUE_LABELS, only_price_changed
 from booking_business import POLICY, assess, valid_counts, reviewed_histories
 
-VERSION = "2.14.0"
+VERSION = "2.14.1"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -75,6 +75,32 @@ def change_review_kind(row):
     if p.get("added") or p.get("review") or p.get("verified_change"):
         return "inventory"
     return "source"
+
+
+def review_diagnosis(row):
+    result, proposal = row.get("result") or {}, row.get("proposal") or {}
+    status = str(result.get("previous_status") if result.get("status") == "수정 저장 완료 · 재수집 대기" else result.get("status", ""))
+    if not needs_change_review(row) and not row.get("review_recollection_pending"):
+        return None, 0
+    if (proposal.get("added") or proposal.get("review") or "중복" in status
+            or result.get("occupancy_scope") == "room_type" or row.get("room_inventory")):
+        return "inventory", len(proposal.get("added", [])) + len(proposal.get("review", [])) or result.get("missing", 0)
+    if (result.get("raw_observation") or "실제 매진 미확인" in status):
+        return "availability", result.get("matched", 0)
+    price_only = ("객실 금액" in status or "객실별 금액 검증" in status or "원본에 금액 미표시" in status
+                  or "금액 범위·단위 미확인" in status)
+    if price_only:
+        return "pricing", sum(check.get("price_amount") is None for check in result.get("room_checks", []))
+    return "source", result.get("missing", 0)
+
+
+def price_review_status(checks):
+    missing = [check for check in checks if check.get("price_amount") is None]
+    if missing and all(check.get("price_issue") == "closed_hidden" for check in missing):
+        return f"마감 객실 {len(missing)}개 · 원본에 금액 미표시 · DB 금액 확인 필요"
+    if missing and all(check.get("price_issue") in {"range", "duration", "unconfirmed"} for check in missing):
+        return f"객실 {len(missing)}개 · 금액 범위·단위 미확인 · DB 금액 확인 필요"
+    return f"객실 금액 미확인 {len(missing)}개 · DB 금액 확인 필요"
 
 
 def review_proposal(proposal, rooms, *, manual=False, excluded=()):
@@ -237,6 +263,7 @@ class Manager:
                 rows[-1]["unit_prices"] = self.store.meta.get("unit_prices", {}).get(key, {})
                 rows[-1]["room_authority"] = "manual" if manual else "auto"
                 rows[-1]["review_kind"] = change_review_kind(rows[-1])
+                rows[-1]["review_reason_type"], rows[-1]["review_blocked_count"] = review_diagnosis(rows[-1])
                 rows[-1]["price_policy"] = self.store.meta.get("price_policy", {}).get(key, {})
                 valid = (result and result.get("status") == "정상" and not result.get("stale")
                          and not result.get("superseded") and not pending and key not in archived
@@ -651,12 +678,23 @@ class Manager:
         # Resolve against the current DB; the first pass may have adjusted names
         # or temporarily set aside a verified withdrawn unit.
         groups = {}
+        deferred_prices = 0
         current = {entry_key(e): e for e in self.store.entries()[0]}
         for selected in entries:
             key = entry_key(selected)
             if key in pending and key in current and key not in self.store.meta["archived"]:
+                observation = self.data["results"].get(key, {})
+                missing_prices = [check for check in observation.get("room_checks", []) if check.get("price_amount") is None]
+                if (str(observation.get("status", "")).startswith("마감 객실 ") and missing_prices
+                        and observation.get("inventory_verified") is True and not observation.get("missing")
+                        and all(check.get("price_issue") == "closed_hidden" for check in missing_prices)):
+                    deferred_prices += 1
+                    continue
                 entry = current[key]
                 groups.setdefault(entry.company_id, []).append(entry)
+        if deferred_prices:
+            summary["deferred_pricing"] = deferred_prices
+            self.log(f"마감 상품 가격 미표시 {deferred_prices}항목 · 최초 조회 결과 보존, 같은 원본 자동 재조회 생략 · DB 금액 확인 필요")
         deadline = time.monotonic() + AUTO_REVIEW_SECONDS
         for index, members in enumerate(groups.values()):
             if self.stop.is_set():
@@ -784,6 +822,10 @@ class Manager:
                                 other_keys, other_snapshot.get("roomAliases"))[0] for k in other_keys]
                             if set(matched_ids) & {item_key(c) for c in other_cards if c is not None}:
                                 result.status = "분류 간 동일 상품 중복: 객실 배정 확인 필요"
+                        duplicate_stays = [item for item in changes.get("excluded_db", [])
+                            if "연박특가 · 중복 제외" in str(item.get("reason", ""))]
+                        if duplicate_stays and snapshot.get("occupancy_evidence") == "verified" and "분류 간" not in result.status:
+                            result.status = f"연박특가 중복 {len(duplicate_stays)}개 · DB 목록 확인 필요"
                         if reviewing and result.status != "정상" and not closed and self.data["results"].get(key, {}).get("matched", 0) > result.matched_count:
                             self.log(f"{e.sheet_title}: 재점검에서 확인한 객실이 더 적어 기존 점검 내역 유지")
                             continue
@@ -817,7 +859,7 @@ class Manager:
                         priced_rooms = sum(check["price_amount"] is not None for check in room_checks)
                         pricing_verified = bool(room_checks) and priced_rooms == len(e.rooms)
                         if kind == "collect" and result.status == "정상" and not pricing_verified:
-                            result.status = f"객실 금액 미확인 {len(e.rooms) - priced_rooms}개 · DB 금액 점검 필요"
+                            result.status = price_review_status(room_checks)
                             result.occupancy_evidence = evidence = "unknown"
                             proposal.update(collection_review=True, review_reason=result.status)
                             ok = False
@@ -987,17 +1029,29 @@ class Manager:
         checks = []
         for room, card in zip(entry.rooms, cards):
             matched = bool(card and room not in missing and not grouped_room_inventory(room))
-            observed_amount = nightly_exact(card, confirmed_room=True) if card and matched else None
+            price_check = nightly_price_check(card, confirmed_room=True) if card and matched else {"amount": None, "issue": "source"}
+            observed_amount = price_check["amount"]
             amount = overrides.get(room, default)
             source = "manual" if amount is not None else None
             if amount is None:
                 amount = observed_amount
                 source = "selected_date" if amount is not None else None
             known_state = matched and result.occupancy_evidence == "verified"
+            price_issue = price_check["issue"] if amount is None else None
             issue = "개별 객실 수 확인 필요" if grouped_room_inventory(room) else (
-                "예약 원본 미확인" if not matched else "객실 금액 미확인" if amount is None else "")
+                "예약 원본 미확인" if not matched else PRICE_ISSUE_LABELS.get(price_issue, "객실 금액 미확인") if amount is None else "")
+            source_url = str((card or {}).get("itemUrl") or "")
+            source_link = urlparse(source_url)
+            if source_link.scheme != "https" or source_link.hostname not in {"m.booking.naver.com", "booking.naver.com", "m.place.naver.com"}:
+                source_url = ""
+            observed_state = (card or {}).get("availabilityState")
+            availability = (observed_state if matched and observed_state in {"closed", "available"}
+                            else ("closed" if room in reserved else "available") if known_state else "unknown")
+            sale_confirmed = bool(matched and availability == "closed" and core.confirmed_sale(card))
             checks.append({"room": room, "matched": matched, "reserved": room in reserved if known_state else None,
-                           "price_amount": amount, "observed_price_amount": observed_amount, "price_source": source, "issue": issue})
+                           "price_amount": amount, "observed_price_amount": observed_amount, "price_source": source, "issue": issue,
+                           "price_issue": price_issue, "observed_price_issue": price_check["issue"], "source_url": source_url,
+                           "availability_state": availability, "sale_confirmed": sale_confirmed})
         return checks
 
     @staticmethod
