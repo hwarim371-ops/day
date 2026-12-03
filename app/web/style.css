@@ -1887,3 +1887,9 @@ dialog::backdrop {
 .review-migration > div { flex:1; min-width:200px; }
 .review-migration p { font-size:12px; line-height:1.6; margin:6px 0 0; }
 .review-inventory-warning { color:#9a630c !important; }
+
+#jobAlertMessage { margin:0; overflow-wrap:anywhere; }
+#jobStartupRecovery { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-top:10px; }
+#jobStartupRecovery > p { flex:1 1 100%; margin:0; }
+#jobStartupRecovery small { color:inherit; }
+.review-guidance .review-diagnosis { padding:9px 12px; background:#f2f7f4; color:#28543c; border-radius:4px; line-height:1.6; }
