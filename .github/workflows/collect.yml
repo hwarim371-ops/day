@@ -36,8 +36,11 @@ jobs:
           cache: pip
           cache-dependency-path: cloud/requirements.txt
       - run: python -m pip install -r cloud/requirements.txt
-      - if: inputs.needs_browser != 'false'
-        run: python -m playwright install --with-deps chromium
+      - name: Prepare browser for collection
+        if: inputs.needs_browser != 'false'
+        # This step runs before the worker claims the job. A stalled install
+        # can fail early and let the existing startup recovery try a new runner.
+        run: timeout --kill-after=15s 6m python -m playwright install --with-deps chromium
       - name: Run authenticated job
         run: python -m cloud.runner
         env:
