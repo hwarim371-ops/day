@@ -532,7 +532,11 @@ function render() {
     : "선택일 목록 판정 기록 없음";
   $("#metricNormal").textContent = counted.length;
   $("#metricNormalRooms").textContent = `객실 ${counted.reduce((sum, e) => sum + (e.result.total || 0), 0).toLocaleString()}개 · 선택일 기준`;
-  $("#metricIssue").textContent = active.filter(needsAttention).length;
+  const issues = active.filter(needsAttention), triage = reviewTriage(issues);
+  $("#metricIssue").textContent = issues.length;
+  $("#metricIssueDetail").textContent = triage.matched + triage.check > 0
+    ? `목록 일치 ${triage.matched} · 객실·원본 확인 ${triage.check}` + (triage.unknown ? ` · 선택일 미판정 ${triage.unknown}` : "")
+    : issues.length ? "선택일 객실 목록 판정 미확인" : "";
   $("#metricChanged").textContent =
     active.filter(pendingCollection).length + "개 분류 재집계 대기";
   $("#addCamp").disabled = data.busy;
@@ -1759,6 +1763,25 @@ function reviewStage(e) {
   return ["inventory", "pricing", "availability", "source"].includes(e.review_reason_type)
     ? e.review_reason_type : reviewKind(e) || "inventory";
 }
+function roomDecisionItems(e) {
+  const p = e.proposal;
+  if (!p?.changed || p.error || !p.review?.length || e.review_recollection_pending ||
+      !selectedRoomMatch(e) || reviewKind(e) !== "inventory" ||
+      (p.revision && p.revision !== data.revision) || (p.parser_version && p.parser_version !== data.parser_version)) return [];
+  const proposed = new Set(p.review.map(item => item?.title).filter(Boolean));
+  return (e.item_groups?.review || []).filter(item => item?.itemKey && proposed.has(item.title));
+}
+function reviewTriage(entries) {
+  const summary = {matched:0, check:0, unknown:0, decisions:[]};
+  for (const entry of entries) {
+    const match = selectedRoomMatch(entry);
+    if (!match) summary.unknown++;
+    else if (match.status === "matched") summary.matched++;
+    else summary.check++;
+    if (roomDecisionItems(entry).length) summary.decisions.push(entry);
+  }
+  return summary;
+}
 function reviewDiagnosis(e) {
   const r = e.result || {}, checks = r.room_checks || [];
   const status = r.previous_status || r.status || "";
@@ -1807,6 +1830,19 @@ function reviewSourceUrl(e) {
 function renderChanges() {
   if (!data) return;
   const all = reviewEntries(), entries = visibleReviews();
+  const triage = reviewTriage(all);
+  const names = triage.decisions.length === 1 ? ` · ${triage.decisions[0].sheet_title}` : "";
+  const labels = {matched:`객실 목록 일치 ${triage.matched}개 분류`, check:`객실·수량·원본 확인 ${triage.check}개 분류`,
+    decision:`객실 포함·제외 후보 ${triage.decisions.length}개 분류${names}`};
+  $("#reviewTriage").hidden = !all.length;
+  $$("[data-triage]").forEach(button => {
+    const group = button.dataset.triage;
+    button.textContent = labels[group];
+    button.hidden = group === "decision" && !triage.decisions.length;
+    button.setAttribute("aria-pressed", String($("#reviewMatchFilter").value === group));
+  });
+  $("#reviewTriageUnknown").hidden = !triage.unknown;
+  $("#reviewTriageUnknown").textContent = `선택일 객실 목록 판정 미확인 ${triage.unknown}개 분류`;
   const signature = JSON.stringify([all.length, reviewFilter, $("#reviewMatchFilter").value, $("#reviewSearch").value, $("#checkin").value, data.revision, data.busy,
     entries.map(e => [e.key, reviewStage(e), e.room_match, e.proposal, e.result, e.items_checked_at, e.rules_revision, reviewDrafts.get(e.key)])]);
   const oldResults = data.entries.filter(e => !e.archived && e.result && !confirmedClosure(e) && (e.result.counting_eligible === undefined || e.result.pricing_verified === undefined));
@@ -1828,7 +1864,8 @@ function renderChanges() {
   $("#changeList").innerHTML = entries.map(e => {
     const draft = reviewDrafts.get(e.key), stage = reviewStage(e), action = reviewAction(e);
     const r = e.result || {}, source = reviewKind(e) === "source";
-    const pickRooms = !source && stage !== "saved" && proposalReady(e) && reviewItems(e).length > 0;
+    const decisions = roomDecisionItems(e);
+    const pickRooms = decisions.length || (!source && stage !== "saved" && proposalReady(e) && reviewItems(e).length > 0);
     const inventory = reviewInventory(e), diagnosis = reviewDiagnosis(e);
     const match = selectedRoomMatch(e);
     const ratePlans = Object.keys(r.duplicate_rate_plans || {}).length;
@@ -1836,13 +1873,14 @@ function renderChanges() {
     const excludedLabel = excluded === ratePlans ? "연박 요금제" : "선택일 판매상품";
     const expected = match?.expected ?? r.physical_room_count ?? e.rooms.length;
     const prices = Number.isInteger(r.priced_rooms) ? `적용 단가 ${r.priced_rooms}/${expected}` : "적용 단가 미확인";
-    const guidance = stage === "saved" ? action : diagnosis || action;
+    const guidance = decisions.length ? {title:"객실 포함·제외 후보", action:decisions.map(item =>
+      item.title + (item.reason ? " · " + item.reason : "")).join(" / ")} : stage === "saved" ? action : diagnosis || action;
     const title = [e.major, e.sheet_title].filter((name, i, names) => name && names.indexOf(name) === i).join(" / ");
     const label = draft ? "저장 전 수정" : stage === "saved" ? "수정 저장 · 재집계 대기" : "점검 필요 · 집계 제외";
     return `<article class="review-row" data-proposal="${e.key}"><div class="review-heading"><label class="review-select"><input type="checkbox" data-apply="${e.key}" aria-label="${esc(title)} 재수집 대상 선택" ${reviewSelected.has(e.key) ? "checked" : ""} ${data.busy ? "disabled" : ""}></label><div><strong>${esc(title)}</strong><small>DB 목록 ${e.rooms.length}개${excluded ? ` · ${excludedLabel} ${esc(excluded)}개 제외` : ""} · ${esc(roomMatchText(e))} · ${esc(prices)} · 조회일 ${esc(r.date || "기록 없음")}</small></div><span class="badge ${stage === "saved" && !draft ? "ok" : "warn"}">${label}</span></div>
       <div class="review-guidance"><strong>${esc(guidance.title)}</strong><p>${esc(guidance.action)}</p>${inventory.grouped.length ? `<p class="review-inventory-warning">DB에 묶음 이름 ${inventory.grouped.length}개가 있습니다. 실제 개별 객실 ${inventory.count}개 후보를 확인해 주세요.</p>` : ""}${stage === "saved" && !e.review_recollection_attempted && r.status && r.status !== "정상" ? `<p>최근 미확인 사유: ${esc(r.status)}</p>` : ""}</div>
       <div class="review-row-actions"><a class="text-link" href="${esc(reviewSourceUrl(e))}" target="_blank" rel="noopener">예약 사이트 확인 ${icon("external-link")}</a>
-      ${pickRooms ? `<button data-review-items="${e.key}" ${data.busy ? "disabled" : ""}>${icon("list-checks")}수집 목록 적용</button>` : ""}
+      ${pickRooms ? `<button data-review-items="${e.key}" ${data.busy ? "disabled" : ""}>${icon("list-checks")}${decisions.length ? "상품 포함·제외 검토" : "수집 목록 적용"}</button>` : ""}
       <button class="primary" data-review-edit="${e.key}" ${data.busy ? "disabled" : ""}>${icon("pencil")}${draft ? "수정 이어서 저장" : "객실·금액 DB 수정"}</button>
       ${draft ? `<button data-reset-review="${e.key}" ${data.busy ? "disabled" : ""}>수정 취소</button>` : ""}</div>
       <details data-review-detail="${e.key}" ${opened.has(e.key) ? "open" : ""}><summary>등록 객실과 수집 근거 보기</summary><div class="review-detail">${reviewComparison(e)}<p class="review-match">예약 조회 ${esc(r.checked_at || "없음")} · 상품 목록 확인 ${esc(e.items_checked_at || "없음")}</p></div></details></article>`;
@@ -1859,6 +1897,8 @@ function proposalReady(e) {
 }
 function reviewMatchesListFilter(e) {
   const filter = $("#reviewMatchFilter").value;
+  if (filter === "decision") return roomDecisionItems(e).length > 0;
+  if (filter === "check") return ["partial","quantity","unverified"].includes(selectedRoomMatch(e)?.status);
   return !filter || filter === "all" || filter === (selectedRoomMatch(e)?.status || "unverified");
 }
 function visibleReviews() {
@@ -2194,6 +2234,13 @@ $("#applyAndCollect").onclick = guarded(() => {
 });
 $("#reviewSearch").oninput = () => { renderChanges(); icons(); };
 $("#reviewMatchFilter").onchange = () => { renderChanges(); icons(); };
+$$("[data-triage]").forEach(button => button.onclick = () => {
+  reviewFilter = "all";
+  $("#reviewSearch").value = "";
+  $("#reviewMatchFilter").value = button.dataset.triage;
+  $$("[data-review-filter]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.reviewFilter === "all")));
+  renderChanges(); icons();
+});
 $("#reviewManual").onchange = () => { proposalSignature = ""; renderChanges(); icons(); };
 $$("[data-review-filter]").forEach(button => button.onclick = () => {
   reviewFilter = button.dataset.reviewFilter;

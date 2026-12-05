@@ -132,6 +132,22 @@ assert.equal(ctx.status(typeOnly)[0],'객실 유형 기준 · 실별 예약 미�
   node('#reviewMatchFilter').value='unverified';
   ctx.reviewFilter='all';
   assert.deepEqual(Array.from(ctx.visibleReviews(),e=>e.key),['missing']);
+  const decision = {...inventory, key:'bundle', room_match:{...observed.room_match,status:'quantity'},
+    result:{...observed.result},review_reason_type:'inventory',
+    proposal:{...proposal,changed:true,review:[{title:'묶음 객실'}],revision:'rev',parser_version:'verified'},
+    item_groups:{review:[{itemKey:'product:one',title:'묶음 객실'}]}};
+  const staleProposal = {...decision,key:'old-proposal',proposal:{...decision.proposal,revision:'old'}};
+  const unavailable = {...missing,result:{date:'2026-12-02'},room_match:{...observed.room_match,status:'unverified',matched:0}};
+  ctx.data.entries=[priced,decision,staleProposal,unavailable,missing];
+  const triage = ctx.reviewTriage(ctx.reviewEntries());
+  assert.deepEqual([triage.matched,triage.check,triage.unknown],[1,3,1]);
+  node('#reviewMatchFilter').value='check';
+  assert.deepEqual(Array.from(ctx.visibleReviews(),e=>e.key),['bundle','old-proposal','missing']);
+  node('#reviewMatchFilter').value='decision';
+  assert.deepEqual(Array.from(ctx.visibleReviews(),e=>e.key),['bundle']);
+  assert.deepEqual(Array.from(triage.decisions,e=>e.key),['bundle']);
+  assert.deepEqual(Array.from(ctx.roomDecisionItems({...decision,proposal:{...decision.proposal,review:[]}})),[]);
+  assert.deepEqual(Array.from(ctx.roomDecisionItems({...decision,review_recollection_pending:true})),[]);
   node('#reviewMatchFilter').value='all';
   ctx.data.entries=[inventory,source,{...inventory,key:'cleared',review_kind:null}];
   for(const id of ['reviewSelectAll','applyChanges','applyAndCollect']) {
