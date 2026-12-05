@@ -11,7 +11,7 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from test_manager import fixture, FakeCollector
-from booking_business import POLICY, assess, annotate_history, reviewed_histories, workbook_bytes
+from booking_business import POLICY, assess, annotate_history, recover_history_reviews, reviewed_histories, workbook_bytes
 from booking_manager import Manager
 from booking_store import entry_key
 from openpyxl import load_workbook
@@ -311,6 +311,52 @@ class ExportTests(unittest.TestCase):
                     self.assertEqual(restored.store.history(key), original)
                     history = reviewed_histories(restored.store.histories(), restored.state()["entries"])
                     self.assertIsNone(history[key][0]["reserved"])
+
+    def test_failed_recheck_survives_next_day_roundtrip_until_same_date_verified_retry(self):
+        entry = self.manager.store.entries()[0][0]
+        key = entry_key(entry)
+        original, = self.manager.store.history(key)
+        day = original["date"]
+        failed = {"date": day, "occupancy_evidence": "unknown", "status": "금액 미확인",
+                  "counting_eligible": False}
+        self.manager._record_observation(key, failed)
+        self.manager._record_observation(key, {**failed, "date": "2026-08-02"})
+        bundle = pack(self.manager)
+        with tempfile.TemporaryDirectory() as folder:
+            unpack(bundle, folder)
+            restored = Manager(folder)
+            self.assertEqual(restored.store.history(key), [original])
+            self.assertEqual([p["rate"] for p in restored.histories()[key]], [None, None])
+            with ZipFile(io.BytesIO(pack(restored))) as archive:
+                first, second = json.loads(archive.read("history.json"))[key]
+                self.assertIsNone(first["revenue"])
+                self.assertEqual(second["date"], "2026-08-02")
+                wb = load_workbook(io.BytesIO(archive.read("result.xlsx")))
+                sheet = wb[entry.sheet_title]
+                columns = {cell.value: cell.column for cell in sheet[1]}
+                self.assertEqual(sheet.cell(2, 2).value, 1)
+                self.assertIsNone(sheet.cell(2, columns["보정 가동률"]).value)
+                wb.close()
+            restored._record_observation(key, {**original, "status": "정상", "occupancy_evidence": "verified",
+                                               "counting_eligible": True, "pricing_verified": True})
+            first, second = restored.histories()[key]
+            self.assertEqual(first["revenue"], original["revenue"])
+            self.assertIsNone(second["revenue"])
+
+    def test_legacy_failures_only_imported_from_latest_fully_attributed_job(self):
+        day = "2026-12-03"
+        labels = {"캠핑 / A": "a", "캠핑 / B": "b"}
+        job = {"kind": "collect", "date": day, "state": "issues", "result_saved": True,
+               "completed": 2, "total": 2, "issues": 1, "logs": [
+                   {"text": "객실 변경 자동 판별 v2.14.1 · 객실명/비객실 구분"},
+                   {"text": "1/2 캠핑 / A: 마감 1/1, 매칭 1/1 · 실제 매진 미확인"},
+                   {"text": "2/2 캠핑 / B: 마감 0/0, 매칭 0/1 · 예약 원본 미확인"},
+                   {"text": "자동 재점검 캠핑 / A: 마감 0/1, 매칭 1/1 · 정상"}]}
+        self.assertEqual(set(recover_history_reviews([job], labels)), {"b"})
+        for change in ({"issues": 0}, {"state": "failed"}, {"result_saved": False},
+                       {"logs": job["logs"][:-2]}, {"completed": 1}, {"logs": job["logs"][1:]}):
+            with self.subTest(change=change):
+                self.assertEqual(recover_history_reviews([{**job, **change}, job], labels), {})
 
     def test_current_invalid_result_cannot_get_closed_assumption(self):
         state = self.manager.state()

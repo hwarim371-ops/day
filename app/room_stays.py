@@ -5,13 +5,44 @@ from collections import defaultdict
 from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 
-from room_classifier import classify, item_key, normalize
+from room_classifier import classify, grouped_room_inventory, item_key, normalize
 
 STAY_TAG = re.compile(r"[\[(]\s*(\d+)\s*박(?:\s*전용)?\s*[\])]")
 NUMBERED_UNIT = re.compile(r"(?:사이트|객실|글램핑|카라반|캐빈)\s*[-_]?\s*\d+|[a-z가-힣]+[-_]\d+|\d+\s*(?:번|호|동)", re.I)
 MAX_NIGHTS = 7
 BOOKING_ITEM = re.compile(r"product:(/booking/\d+/bizes/\d+)/items/\d+")
 CONFIRMED_SALE_LABELS = {"예매완료", "예약완료", "판매완료", "매진"}
+DETAIL_NON_OPERATING = {"휴무", "휴장", "미운영", "운영중단", "운영중지"}
+DETAIL_UNAVAILABLE = {"판매중지", "예약불가", "예약접수종료", "예약접수마감", "판매종료"}
+
+
+def apply_detail_availability(card, status_labels):
+    """Corroborate a single unit using controls for its verified selected stay."""
+    if (card.get("stayEvidence") or card.get("ratePlanEvidence") or card.get("occupancyScope") == "room_type"
+            or grouped_room_inventory(card.get("title"))):
+        return card
+    labels = {normalize(label) for label in status_labels or () if isinstance(label, str)}
+    labels &= CONFIRMED_SALE_LABELS | DETAIL_NON_OPERATING | DETAIL_UNAVAILABLE | {"예약가능", "예약마감"}
+    if not labels:
+        return card
+    detail = {**card, "detailStatusLabels": sorted(labels)}
+    sold = bool(labels & CONFIRMED_SALE_LABELS)
+    open_now = "예약가능" in labels
+    restricted = bool(labels & (DETAIL_NON_OPERATING | DETAIL_UNAVAILABLE))
+    list_state = card.get("availabilityState")
+    conflict = ((open_now and ("예약마감" in labels or list_state == "closed"))
+                or (list_state == "available" and (sold or restricted or "예약마감" in labels))
+                or (restricted and confirmed_sale(card))
+                or sum((sold, open_now, restricted)) > 1)
+    if conflict:
+        detail.update(detailAvailability="conflict", availabilityState="unknown",
+                      availabilityEvidence=False, saleConfirmed=False, reserved=False)
+    elif restricted:
+        detail.update(detailAvailability="restricted", availabilityState="not_operating",
+                      availabilityEvidence=False, saleConfirmed=False, reserved=False)
+    elif sold and list_state == "closed":
+        detail.update(detailAvailability="sold", saleConfirmed=True)
+    return detail
 
 
 def unit_title(title):
@@ -37,17 +68,40 @@ def required_stays(cards, rules=None):
 
 def verified_dates(snapshot, checkin, nights):
     checkout = checkin + timedelta(days=nights)
-    query = parse_qs(urlparse(snapshot.get("url", "")).query)
-    if query.get("checkin") != [checkin.strftime("%Y%m%d")] or query.get("checkout") != [checkout.strftime("%Y%m%d")]:
+    parsed = urlparse(snapshot.get("url", ""))
+    query = parse_qs(parsed.query)
+    if (parsed.scheme == "https" and parsed.netloc in {"m.booking.naver.com", "booking.naver.com"}
+            and re.fullmatch(r"/booking/\d+/bizes/\d+/?", parsed.path)):
+        start, end = query.get("startDate"), query.get("endDate")
+        expected = [checkin.isoformat()], [checkout.isoformat()]
+    else:
+        start, end = query.get("checkin"), query.get("checkout")
+        expected = [checkin.strftime("%Y%m%d")], [checkout.strftime("%Y%m%d")]
+    if (start, end) != expected:
         return False
     text = snapshot.get("selectedStayText", "")
-    dates = re.search(r"(\d+)월\s*(\d+)일.*?부터\s*(\d+)월\s*(\d+)일.*?까지", text, re.S)
     durations = re.findall(r"(?<!\d)(\d+)\s*박", text)
-    return bool(dates and tuple(map(int, dates.groups())) == (checkin.month, checkin.day, checkout.month, checkout.day)
-                and durations == [str(nights)])
+    if durations != [str(nights)]:
+        return False
+    if "부터" in text and "까지" in text:
+        dates = re.findall(r"(?:(\d{4})년\s*)?(\d{1,2})월\s*(\d{1,2})일", text)
+        if len(dates) != 2 or not re.search(r"일[^\d]*부터\s*(?:\d{4}년\s*)?\d{1,2}월", text):
+            return False
+        (sy, sm, sd), (ey, em, ed) = dates
+    else:
+        date_label = r"(?:(\d{4})\.\s*)?(\d{1,2})\s*[월.]\s*(\d{1,2})[일.]?\s*(?:\([월화수목금토일](?:요일)?\))?"
+        compact = re.fullmatch(r"(?:일정|날짜|숙박일정)?\s*" + date_label + r"\s*[~～–]\s*" + date_label
+                               + r"\s*[,·(]?\s*\d+\s*박\s*\)?", text.strip())
+        if not compact:
+            return False
+        sy, sm, sd, ey, em, ed = compact.groups()
+    return ((int(sy or checkin.year), int(sm), int(sd)) == (checkin.year, checkin.month, checkin.day)
+            and (int(ey or checkout.year), int(em), int(ed)) == (checkout.year, checkout.month, checkout.day))
 
 
 def snapshot_occupancy_evidence(snapshot, checkin, nights):
+    if snapshot and snapshot.get("occupancy_evidence") == "unknown" and snapshot.get("occupancy_issue"):
+        return "unknown", snapshot["occupancy_issue"]
     if not snapshot or not verified_dates(snapshot, checkin, nights):
         return "unknown", "조회 날짜 미확인"
     if snapshot.get("listingStable") is not True:
@@ -160,7 +214,9 @@ def combine_stays(base, views, checkin, status_words, known=(), rules=None, conf
                             "not_offered": "판매목록 미게시 확인"}[e["state"]] for e in evidence)
         cards.append({**primary, "title": title, "titleKey": re.sub(r"\s+", "", title),
             "statusLabels": labels, "reserved": state == "closed", "availabilityState": state,
-            "saleConfirmed": state == "closed" and any(item["saleConfirmed"] for item in evidence),
+            # A two-night offer may be sold out only on the second night.
+            "saleConfirmed": state == "closed" and any(item["nights"] == 1 and item["saleConfirmed"]
+                                                        for item in evidence),
             "stayMembers": products, "memberItemKeys": [item_key(c) for c in products], "stayEvidence": evidence,
             "text": title + "\n" + details, "textKey": normalize(title + details),
             "priceAmount": None, "schemaVersion": 3})

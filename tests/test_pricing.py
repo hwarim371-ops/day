@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from test_manager import fixture, FakeCollector
 from test_cloud import FakeBridge
-from booking_manager import Manager, review_diagnosis
+from booking_manager import Manager, price_review_status, review_diagnosis
 from booking_store import entry_key
 from booking_pricing import nightly_max, nightly_exact, nightly_price_check
 import naver_room_booking_upgraded as core
@@ -95,6 +95,16 @@ class PriceParsing(unittest.TestCase):
         self.assertEqual(review_diagnosis({"result": saved, "review_recollection_pending": True}), ("pricing", 1))
         self.assertEqual(review_diagnosis({"result": {"status": "예약마감 관측 · 실제 매진 미확인", "matched": 2}}), ("availability", 2))
         self.assertEqual(review_diagnosis({"result": result, "proposal": {"added": ["A-3"]}}), ("inventory", 1))
+
+    def test_review_identifies_unreachable_listing_and_partial_inventory(self):
+        result = {"status": "예약 상품 미확인", "matched": 0, "missing": 2}
+        self.assertEqual(review_diagnosis({"result": result, "room_inventory": [{"room": "A1~A2"}],
+                                           "proposal": {"error": "예약 페이지 미확인"}}), ("source", 2))
+        result.update(status="일부 매칭 실패", matched=3, missing=1, diagnosis={"missing": ["A2"]})
+        self.assertEqual(review_diagnosis({"result": result}), ("inventory", 1))
+        checks = [{"price_amount": None, "price_issue": "closed_hidden", "detail_check": state}
+                  for state in ("verified", "deferred", "unavailable")]
+        self.assertIn("상품 상세 재조회 필요 2개", price_review_status(checks))
 
 
 class PricingIntegration(unittest.TestCase):

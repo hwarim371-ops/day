@@ -296,7 +296,9 @@ class QueueTests(unittest.TestCase):
         job = self.run_daily()
         self.assertEqual(job["change_review"]["auto_handled"], 0)
         row = self.manager.state()["entries"][0]
-        self.assertEqual(row["review_kind"], "source")
+        self.assertEqual(row["review_kind"], "inventory")
+        self.assertEqual(row["review_reason_type"], "inventory")
+        self.assertEqual(job["change_review"]["needs_action"], 1)
         self.assertTrue(manager.needs_change_review(row))
         self.assertTrue(row["result"]["inventory_verified"])
         self.assertIsNone(row["result"]["reserved"])

@@ -5,7 +5,8 @@ import math
 import re
 from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Font, PatternFill
-from booking_business import entry_counting_blocked, normalize_history, percent_number_format, valid_counts, valid_day
+from booking_pricing import pending_detail_reads
+from booking_business import entry_counting_blocked, history_review_marker, normalize_history, percent_number_format, valid_counts, valid_day
 
 MARK = "camping-insights:company-report:"
 
@@ -149,6 +150,8 @@ def _add_review_view(wb, state, protected):
         waiting = pending and not entry.get("review_recollection_attempted")
         status = "DB 저장 완료 · 재집계 대기" if waiting else "저장 DB 유지 · 재점검 필요" if pending else "집계 제외 · 점검 필요"
         action = "수정 캠핑장 일괄 재집계" if waiting else actions[kind]
+        if not waiting and kind in {"pricing", "availability"} and pending_detail_reads(checks, sale=kind == "availability"):
+            action = "선택 날짜 상품 상세 재조회 · 동별 단가 시트에서 객실별 조회 사유 확인"
         reason = (r.get("previous_status") if r.get("status") == "수정 저장 완료 · 재수집 대기" else r.get("status"))
         reason = reason or proposal.get("review_reason") or proposal.get("error") or "객실 DB 변경 확인 필요"
         _append(ws, [str(entry.get("company_id", "")), entry.get("major") or entry["sheet_title"], entry["sheet_title"],
@@ -177,8 +180,11 @@ def add_company_views(wb, state, histories):
     widths = [15,17,38,14,34,12,12,12,12,15,19,15,12,12,15,19,15,44]
     current = _sheet(wb, "업체별 현황", header, widths, protected)
     trend = _sheet(wb, "업체별 일별 추이", header, widths, protected)
-    detail = _sheet(wb, "동별 단가", ["업체번호","업체 / 대표 분류","객실 분류","실제 동·사이트","객실별 확인금액","최근 체크인","예약 상태","보정 예상매출"],
-                    [17,38,34,48,17,17,18,20], protected)
+    detail = _sheet(wb, "동별 단가", ["업체번호","업체 / 대표 분류","객실 분류","등록 객실·사이트","객실별 적용금액","최근 체크인","집계 상태","보정 예상매출",
+                                   "예약 원본 표시","선택 날짜 원본 금액","적용 금액 근거","상품 상세 조회"],
+                    [17,38,34,48,17,17,18,20,22,19,22,32], protected)
+    detail_status = {"verified": "상품·날짜 확인", "unverified": "상품·날짜 확인 불가",
+                     "unavailable": "조회 실패", "blocked": "접근 제한", "deferred": "조회 시간 한도"}
     current.sheet_properties.outlinePr.summaryBelow = False
     day = (state.get("job") or {}).get("date") or state.get("today")
     for cid, entries in groups.items():
@@ -222,12 +228,9 @@ def add_company_views(wb, state, histories):
                                 and not r.get("stale") and not e.get("changed")
                                 and not (e.get("proposal") or {}).get("changed"))
             records = histories.get(e["key"], [])
-            if r.get("date") and (blocked or r.get("occupancy_evidence") in ("closed", "unknown")):
-                # A saved edit or failed latest check invalidates this date's
-                # derived totals; earlier dates and the original workbook stay intact.
-                records = [*records, {**r, "counting_eligible": False,
-                                     "occupancy_evidence": "closed" if explicit_closure else "unknown",
-                                     "review_recollection_pending": pending}]
+            marker = history_review_marker(e)
+            if marker:
+                records = [*records, marker]
             for h in normalize_history(records):
                 days[h["date"]].append(h)
             ok = bool(a and valid_counts(r) and r.get("status") == "정상" and not r.get("stale") and not e.get("changed")
@@ -252,9 +255,24 @@ def add_company_views(wb, state, histories):
                 sold = room_identifiable and (check["reserved"] if check else
                                                r["reserved"] == len(e["rooms"]) or room in booked)
                 closed = ok and a.get("assumed_closed")
-                status = "재집계 대기" if pending else "미영업 확인" if explicit_closure else "미확인" if not room_identifiable else "미영업 추정" if closed else "예약 마감" if sold else "마감 아님"
+                if pending:
+                    status = "재집계 확인 필요" if e.get("review_recollection_attempted") else "재집계 대기"
+                elif explicit_closure or not room_identifiable:
+                    status = "미영업 확인" if explicit_closure else "미확인"
+                else:
+                    status = "미영업 추정" if closed else "예약 마감" if sold else "마감 아님"
+                display = {"available": "예약 가능 표시", "closed": "마감 표시",
+                           "unavailable": "운영·예약 제한"}.get(check.get("availability_state"), "미확인")
+                if check.get("detail_availability") == "conflict":
+                    display = "목록·상세 상태 불일치"
+                elif check.get("sale_confirmed") is True:
+                    display = "매진 확인"
+                source = {"manual": "DB 직접 입력", "selected_date": "선택 날짜 예약 원본"}.get(check.get("price_source"))
+                if source and check.get("price_source") == "selected_date" and check.get("observed_price_origin") == "detail":
+                    source = "선택 날짜 상품 상세"
                 _append(detail, [str(cid), name, e["sheet_title"], room, price, r.get("date"), status,
-                                 None if not room_identifiable else 0 if closed or not sold else price], (), (5,8))
+                                 None if not room_identifiable else 0 if closed or not sold else price, display,
+                                 check.get("observed_price_amount"), source, detail_status.get(check.get("detail_check"))], (), (5,8,10))
         record(current,day,"업체 합계",None,[r for _,rows in sections for r in rows],len(entries))
         start = current._current_row+1
         for title, rows in sections:

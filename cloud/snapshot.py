@@ -59,16 +59,22 @@ def legacy_viewer_entry(row, parser_version):
 
 
 def pack(manager):
-    from booking_business import reviewed_histories, workbook_bytes
-    manager.persist()
+    from booking_business import history_review_marker, reviewed_histories, workbook_bytes
     manager.store.save_meta()
     state = manager.state()
+    # Carry published exclusions across workers, including saved edits with no
+    # new observation yet. Verified retries clear their own dates on collection.
+    for entry in state["entries"]:
+        marker = history_review_marker(entry)
+        if marker:
+            manager.data["history_reviews"].setdefault(entry["key"], {})[marker["date"]] = marker
+    manager.persist()
     state.update(cloud=True, folder="Google Drive", busy=False)
     # Absolute PC paths are not useful in a cloud snapshot.
     state.pop("downloads", None)
     state["job"] = dict(state["job"])
     state["job"].pop("csv", None)
-    history = reviewed_histories(manager.store.histories(), state["entries"])
+    history = reviewed_histories(manager.histories(), state["entries"])
     viewer_state = {**state, "entries": [legacy_viewer_entry(row, state["parser_version"]) for row in state["entries"]]}
     values = {
         "db.xlsx": manager.store.db.read_bytes(),

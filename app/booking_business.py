@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import math
+import re
 from datetime import date, timedelta
 
 
@@ -122,35 +123,107 @@ def assess(history, current):
             "revenue": None if excluded else 0 if closed else revenue}
 
 
-def annotate_history(rows):
+def annotate_history(rows, changed_days=()):
     normalized = normalize_history(rows)
     # At most one record per date survives normalization. Earlier records cannot
     # fall inside this row's calendar window, even with missing dates.
     lookback = POLICY["window_days"] - 1
-    return [{**row, "business_adjustment": assess(normalized[max(0, index - lookback):index], row)}
+    if changed_days:
+        start = valid_day(min(changed_days))
+        last = valid_day(max(changed_days))
+        end = last + timedelta(days=min(lookback, (date.max - last).days))
+    else:
+        start = end = None
+    return [row if start and not start <= valid_day(row["date"]) <= end and "business_adjustment" in row
+            else {**row, "business_adjustment": assess(normalized[max(0, index - lookback):index], row)}
             for index, row in enumerate(normalized)]
 
 
-def reviewed_histories(histories, entries):
-    """Expose latest review failures without overwriting historical source cells."""
-    result = {key: annotate_history(rows) for key, rows in histories.items()}
+def history_review_marker(entry):
+    current = entry.get("result") or {}
+    if not valid_day(current.get("date")) or entry.get("archived"):
+        return None
+    pending = bool(entry.get("review_recollection_pending"))
+    proposal = entry.get("proposal") or {}
+    unchanged = not (pending or entry.get("changed") or current.get("superseded") or proposal.get("changed"))
+    old_parser = current.get("parser_stale_only") is True
+    if (old_parser and unchanged and not proposal.get("collection_review")
+            and current.get("status") == "정상" and current.get("pricing_verified") is True
+            and current.get("occupancy_evidence") == "verified"
+            and valid_counts({**current, "counting_eligible": True})):
+        # A newer parser requires a fresh collection for live totals. The date's
+        # last verified observation remains valid as historical evidence.
+        return None
+    if (not entry_counting_blocked(entry) and current.get("status") in (None, "정상")
+            and current.get("occupancy_evidence") not in ("closed", "unknown")):
+        return None
+    closed = (current.get("occupancy_evidence") == "closed" and unchanged and
+              (not current.get("stale") or old_parser and current.get("status") == "휴장 확인"))
+    return {"date": current["date"], "occupancy_evidence": "closed" if closed else "unknown",
+            "counting_eligible": False, "review_recollection_pending": pending,
+            "observation_reason": current.get("observation_reason") or current.get("status"),
+            **{field: current[field] for field in ("raw_observation", "checked_at", "price")
+               if current.get(field) is not None}}
+
+
+def reviewed_histories(histories, entries, saved=None):
+    """Use the latest check for each date while preserving the source workbook."""
+    overrides = {key: dict(days) for key, days in (saved or {}).items() if key in histories}
     for entry in entries:
-        current = entry.get("result") or {}
-        if not valid_day(current.get("date")) or entry.get("archived"):
-            continue
-        pending = entry.get("review_recollection_pending") is True
-        blocked = (entry_counting_blocked(entry)
-                   or current.get("status") not in (None, "정상"))
-        if not blocked and current.get("occupancy_evidence") not in ("closed", "unknown"):
-            continue
-        explicit_closure = (current.get("occupancy_evidence") == "closed" and not pending
-                            and not current.get("stale") and not entry.get("changed")
-                            and not (entry.get("proposal") or {}).get("changed"))
-        marker = {**current, "occupancy_evidence": "closed" if explicit_closure else "unknown",
-                  "counting_eligible": False, "review_recollection_pending": pending,
-                  "reserved": None, "total": None, "rate": None, "revenue": None}
-        result[entry["key"]] = annotate_history([*result.get(entry["key"], []), marker])
+        marker = history_review_marker(entry)
+        if marker:
+            overrides.setdefault(entry["key"], {})[marker["date"]] = marker
+    result = {key: rows if all("business_adjustment" in row for row in rows) else annotate_history(rows)
+              for key, rows in histories.items()}
+    for key, days in overrides.items():
+        rows = result.get(key, [])
+        for row in rows:
+            marker = days.get(row.get("date"))
+            raw = row.get("raw_observation") or {}
+            logged = (marker or {}).get("raw_observation") or {}
+            if (raw and logged and "confirmed_sold" in raw and "confirmed_sold" not in logged
+                    and all(raw.get(field) == logged.get(field) for field in ("closed", "total"))
+                    and row.get("observation_reason") == marker.get("observation_reason")):
+                days[row["date"]] = {**marker, "raw_observation": raw}
+        result[key] = annotate_history([*rows, *days.values()], days)
     return result
+
+
+def recover_history_reviews(jobs, labels):
+    """Recover only the last fully attributable set of checks on a legacy job date."""
+    markers, seen_dates = {}, set()
+    for job in jobs:  # Jobs are stored newest first. An incomplete later job is ambiguous.
+        day = job.get("date")
+        if job.get("kind") != "collect" or not valid_day(day) or day in seen_dates:
+            continue
+        seen_dates.add(day)
+        if (not job.get("result_saved") or job.get("state") not in ("completed", "issues")
+                or not job.get("total") or job.get("completed") != job["total"]):
+            continue
+        logs = job.get("logs", [])
+        # Earlier collectors used different eligibility rules. Their raw records
+        # cannot be reclassified from a free-text operation summary.
+        if not any(re.match(r"객실 변경 자동 판별 v2\.14\.\d+ · ", log.get("text", "")) for log in logs):
+            continue
+        observations = {}
+        for log in logs:
+            match = re.fullmatch(r"(?:\d+/\d+|자동 재점검) (.+?): 마감 (\d+)/(\d+), 매칭 \d+/\d+ · (.+)",
+                                 log.get("text", ""))
+            if match and match[1] in labels:
+                status = match[4]
+                point = {"date": day, "status": status,
+                         "occupancy_evidence": "closed" if status == "휴장 확인" else None}
+                if "실제 매진 미확인" in status and int(match[2]) == int(match[3]) > 0:
+                    point["raw_observation"] = {"closed": int(match[2]), "total": int(match[3])}
+                observations[labels[match[1]]] = point
+        issues = sum(point["status"] not in ("정상", "휴장 확인") for point in observations.values())
+        if len(observations) != job["total"] or issues != job.get("issues"):
+            continue
+        for key, point in observations.items():
+            marker = history_review_marker({"result": point})
+            if marker:
+                markers.setdefault(key, {})[day] = marker
+    return markers
 
 
 def reason_label(adjustment):
@@ -233,10 +306,6 @@ def workbook_bytes(path, state, histories):
             ws = wb[title]
             export_columns = report_columns(ws, minimum=7)
             records = {h["date"]: h.get("business_adjustment") for h in histories.get(entry["key"], [])}
-            current = entry.get("result") or {}
-            if current.get("date") and entry_counting_blocked(entry):
-                records[current["date"]] = assess([], {**current, "counting_eligible": False,
-                    "review_recollection_pending": entry.get("review_recollection_pending") is True})
             for row in range(2, ws.max_row + 1):
                 raw = ws.cell(row, 1).value
                 row_date = raw.date().isoformat() if hasattr(raw, "hour") else raw.isoformat() if isinstance(raw, date) else str(raw)

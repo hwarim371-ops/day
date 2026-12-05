@@ -178,15 +178,32 @@ class CloudTests(unittest.TestCase):
             self.assertTrue(public['result']['stale'])
             self.assertFalse(public['result']['counting_eligible'])
             self.assertNotIn('legacy', public['result'])
-            self.assertEqual(json.loads(archive.read('workspace.json'))['results'][row['key']], record)
+            workspace = json.loads(archive.read('workspace.json'))
+            self.assertEqual(workspace['results'][row['key']], record)
+            self.assertNotIn('2026-12-02', workspace['history_reviews'].get(row['key'], {}))
             derived = json.loads(archive.read('history.json'))[row['key']]
             last = next(h for h in derived if h['date'] == '2026-12-02')
-            self.assertIsNone(last['reserved'])
-            self.assertIsNone(last['revenue'])
+            self.assertEqual((last['reserved'], last['revenue']), (record['reserved'], record['revenue']))
+            from openpyxl import load_workbook
+            wb = load_workbook(io.BytesIO(archive.read('result.xlsx')), read_only=True)
+            try:
+                trend = next(r for r in list(wb['업체별 일별 추이'].values)[1:]
+                             if r[0] == '2026-12-02' and r[1] == row['company_id'])
+                self.assertEqual((trend[7], trend[10]), (record['reserved'], record['revenue']))
+                section = wb[row['sheet_title']]
+                values = list(section.values)
+                self.assertEqual(values[-1][values[0].index('보정 예상매출')], record['revenue'])
+            finally:
+                wb.close()
             self.assertEqual(archive.read('db.xlsx'), db)
         self.assertEqual(self.manager.store.histories(), history)
         self.assertEqual(self.manager.state()['entries'][2], local)
         self.assertEqual(self.manager.store.result.read_bytes(), result_book)
+        self.manager._record_observation(row['key'], {**record, 'status': '예약 원본 미확인',
+            'counting_eligible': False, 'occupancy_evidence': 'unknown'})
+        with ZipFile(io.BytesIO(pack(self.manager))) as archive:
+            failed = json.loads(archive.read('history.json'))[row['key']][-1]
+            self.assertEqual((failed['date'], failed['reserved'], failed['revenue']), ('2026-12-02', None, None))
         with patch.object(core, 'BrowserCollector', FakeCollector):
             execute(FakeBridge(), self.manager, job)
         with ZipFile(io.BytesIO(pack(self.manager))) as archive:

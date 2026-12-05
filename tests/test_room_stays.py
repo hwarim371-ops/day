@@ -12,7 +12,7 @@ from test_cloud import FakeBridge
 from booking_manager import Manager
 from cloud.runner import execute
 import naver_room_booking_upgraded as core
-from room_stays import combine_stays, required_stays, unit_title, verified_dates
+from room_stays import apply_detail_availability, combine_stays, required_stays, unit_title, verified_dates
 from room_classifier import filtered_snapshot
 
 
@@ -46,6 +46,49 @@ def combined(one="closed", two="closed", **extra):
 
 
 class StayUnits(unittest.TestCase):
+    def test_dated_detail_requires_sale_proof_per_unit(self):
+        base = view([product(), product(unit=2)])
+        snap = combine_stays(base, {1: base}, DAY, WORDS)
+        snap["occupancy_evidence"] = "verified"
+        entry = core.DbEntry(2, "123", "camp", "camp", "", [c["title"] for c in snap["roomCards"]])
+        source = copy.deepcopy(snap["roomCards"])
+        for labels, verified, confirmed in ((["예약마감"], False, 1), (["매진 임박"], False, 1),
+                                             (["예약 완료"], True, 2)):
+            snap["roomCards"] = [apply_detail_availability(source[0], ["매진"]),
+                                 apply_detail_availability(source[1], labels)]
+            result = core.analyze_entry_snapshot(entry, snap, WORDS, "matched", "")
+            self.assertEqual(result.occupancy_evidence == "verified", verified)
+            if not verified:
+                self.assertEqual(result.raw_observation["confirmed_sold"], confirmed)
+        self.assertFalse(source[0]["saleConfirmed"])
+
+    def test_detail_restriction_or_conflict_preserves_identity_but_blocks_counts(self):
+        base = view([product()])
+        snap = combine_stays(base, {1: base}, DAY, WORDS)
+        original = snap["roomCards"][0]
+        entry = core.DbEntry(2, "123", "camp", "camp", "", [original["title"]])
+        for labels, cause in ((["예약 접수 종료"], "제한"), (["휴장"], "제한"), (["예약 가능"], "충돌"),
+                              (["매진", "휴장"], "충돌")):
+            card = apply_detail_availability(original, labels)
+            modified = {**snap, "roomCards": [card], "occupancy_evidence": "verified"}
+            result = core.analyze_entry_snapshot(entry, modified, WORDS, "matched", "")
+            self.assertIn(cause, result.status)
+            self.assertEqual((result.occupancy_evidence, result.matched_count, result.missing_count,
+                              result.reserved_rooms), ("unknown", 1, 0, []))
+            self.assertFalse(card["saleConfirmed"])
+        for extra in ({"stayEvidence": [{"nights": 2}]}, {"occupancyScope": "room_type"},
+                      {"title": "A 사이트 (A1-A6)"}):
+            compound = {**original, **extra}
+            self.assertIs(apply_detail_availability(compound, ["매진"]), compound)
+
+    def test_longer_stay_sold_out_does_not_prove_first_night_sold(self):
+        one, two = product(), {**product(nights=2), "statusLabels": ["매진"]}
+        base = view([one, two])
+        card = combine_stays(base, {1: base, 2: view([one, two], 2)}, DAY, WORDS)["roomCards"][0]
+        self.assertEqual(card["availabilityState"], "closed")
+        self.assertTrue(card["stayEvidence"][1]["saleConfirmed"])
+        self.assertFalse(card["saleConfirmed"])
+
     def test_review_checks_more_withdrawn_alternatives_but_requires_dates(self):
         ordinary = [product(unit=i) for i in range(1, 8)]
         known = ordinary + [product(unit=i, nights=2) for i in range(1, 8)]

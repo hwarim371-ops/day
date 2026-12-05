@@ -65,6 +65,19 @@ class CompanyReport(unittest.TestCase):
             self.assertEqual(review.cell(2, 16).value, "수정 캠핑장 일괄 재집계")
         wb.close()
 
+    def test_room_sheet_distinguishes_observed_price_manual_price_and_detail_failure(self):
+        wb = Workbook()
+        entry = dict(key="a", company_id="1", major="A", sheet_title="A", rooms=["U"],
+                     result={"date": "2026-12-01", "status": "목록·상세 상태 충돌", "counting_eligible": False,
+                             "room_checks": [dict(room="U", matched=True, price_amount=80000, price_source="manual",
+                                                  observed_price_amount=70000, detail_check="verified",
+                                                  detail_availability="conflict")]})
+        add_company_views(wb, {"entries": [entry]}, {})
+        row = list(wb["동별 단가"].values)[1]
+        self.assertEqual(row[4:12], (80000, "2026-12-01", "미확인", None, "목록·상세 상태 불일치",
+                                     70000, "DB 직접 입력", "상품·날짜 확인"))
+        wb.close()
+
     def test_current_revenue_and_room_prices_use_verified_individual_checks(self):
         day = "2026-12-03"
         result = dict(date=day, status="정상", occupancy_evidence="verified", reserved=1, total=2,

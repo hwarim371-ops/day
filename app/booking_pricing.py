@@ -49,6 +49,12 @@ def only_price_changed(before, after):
         after.company_id, after.major, after.sheet_title, after.rooms)
 
 
+def pending_detail_reads(checks, *, sale=False):
+    return sum(check.get("detail_check") in {"unverified", "unavailable", "blocked", "deferred"}
+               and (check.get("price_amount") is None or sale and check.get("sale_confirmed") is not True)
+               for check in checks)
+
+
 def nightly_exact(card, *, confirmed_room=False):
     """A selected-date amount must be one nightly price, never a range ceiling."""
     title = str(card.get("title", ""))
@@ -59,6 +65,11 @@ def nightly_exact(card, *, confirmed_room=False):
     if decision != "room" and not (confirmed_room and card.get("unitEvidence")
                                      and reason == "숙박·캠핑사이트 근거 부족"):
         return None
+    if card.get("detailPriceConflict"):
+        return None
+    detail = card.get("detailPriceAmount")
+    if card.get("detailCheck") == "verified" and type(detail) is int and detail > 0 and stay_length(card) == 1:
+        return detail
     text = str(card.get("text", ""))
     explicit, ordinary = [], []
     for line in text.splitlines():
@@ -96,6 +107,7 @@ PRICE_ISSUE_LABELS = {
     "range": "가격 범위만 표시 · 선택 날짜 단가 미확인",
     "duration": "숙박기간별 1박 단가 미확인",
     "unconfirmed": "선택 날짜의 확정 단가 미확인",
+    "conflict": "선택 날짜 목록과 상품 상세의 단가가 다름",
     "source": "객실 예약 원본 미확인",
 }
 
@@ -104,9 +116,13 @@ def nightly_price_check(card, *, confirmed_room=False):
     """Explain a missing quote without substituting another room, day or range ceiling."""
     if not card:
         return {"amount": None, "issue": "source"}
+    if card.get("detailPriceConflict"):
+        return {"amount": None, "issue": "conflict"}
     amount = nightly_exact(card, confirmed_room=confirmed_room)
     if amount is not None:
         return {"amount": amount, "issue": None}
+    if card.get("detailCheck") == "verified" and card.get("detailPriceIssue") in {"range", "unconfirmed"}:
+        return {"amount": None, "issue": card["detailPriceIssue"]}
     text = str(card.get("text", ""))
     has_price = bool(re.search(rf"{NUMBER}\s*원", text)) or type(card.get("priceAmount")) is int
     closed = card.get("availabilityState") == "closed" or any(
