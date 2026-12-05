@@ -1051,7 +1051,10 @@ class Manager:
                             self._set_collection_counts(processed)
                         results[key] = result
                         label = "자동 재점검" if reviewing else f"{self.job['completed']}/{len(entries)}"
-                        self.log(f"{label} {e.major} / {e.sheet_title}: 마감 {result.reserved_count}/{result.saved_total}, 매칭 {result.matched_count}/{len(e.rooms)} · {result.status}")
+                        adjustments = [f"{title} {len(items)}개" for title, items in (
+                            ("연박 요금제 제외", rate_plans), ("대관 상품 제외", excluded_offers), ("대관 구성 보류", zone_reviews)) if items]
+                        scope = f" (DB 등록 {len(e.rooms)}개, {', '.join(adjustments)})" if adjustments else ""
+                        self.log(f"{label} {e.major} / {e.sheet_title}: 마감 {result.reserved_count}/{result.saved_total}, 매칭 {result.matched_count}/{len(counted.rooms)}{scope} · {result.status}")
                         if changes["summary"] != "객실 구성 동일":
                             self.log(f"{e.sheet_title}: {changes['summary']}")
                     except Exception as exc:

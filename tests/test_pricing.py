@@ -428,6 +428,7 @@ class PricingIntegration(unittest.TestCase):
         self.collect(DuplicateTariffs)
         row = self.m.state()["entries"][0]
         self.assertEqual(row["result"]["status"], "연박특가 중복 1개 · DB 목록 확인 필요")
+        self.assertTrue(any("매칭 2/3 · 연박특가 중복" in line["text"] for line in self.m.job["logs"]))
         self.assertEqual(row["review_reason_type"], "inventory")
         self.assertFalse(row["result"]["counting_eligible"])
         self.assertEqual(row["rooms"], rooms)
@@ -452,6 +453,8 @@ class PricingIntegration(unittest.TestCase):
         self.assertEqual((r["status"], r["db_count"], r["physical_room_count"], r["matched"]), ("정상", 3, 2, 2))
         self.assertEqual((r["reserved"], r["total"], r["revenue"]), (1, 2, 80000))
         self.assertEqual(r["duplicate_rate_plans"], {rooms[1]: rooms[0]})
+        self.assertTrue(any("마감 1/2, 매칭 2/2 (DB 등록 3개, 연박 요금제 제외 1개) · 정상" in line["text"]
+                            for line in state["job"]["logs"]))
         self.assertEqual(saved["business_adjustment"]["rate"], .5)
         self.assertEqual(saved["rooms"], rooms)
         self.assertEqual(self.m.store.db.read_bytes(), before)
