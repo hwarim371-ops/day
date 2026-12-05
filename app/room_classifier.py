@@ -3,7 +3,7 @@ import re
 from collections import defaultdict
 from urllib.parse import parse_qs, urlsplit
 
-PARSER_VERSION = "room-items-8"
+PARSER_VERSION = "room-items-9"
 
 _PROMOTION = re.compile(r"쿠폰|프로모션|이벤트|할인|혜택|특가")
 _PROMO_PREFIX = re.compile(r"^\[([^\[\]]+)\]\s*")
@@ -318,6 +318,7 @@ def _long_stay_options(cards):
             if _package_state(original) != "available" and _package_state(card) != "closed":
                 decisions[card["itemKey"]] = "review", "같은 객실의 연박특가 · 예약 상태가 달라 확인 필요"
                 continue
+            card["duplicateRoomItem"] = original["itemKey"]
             decisions[card["itemKey"]] = "excluded", "같은 번호·이름·정원의 객실에 붙은 연박특가 · 중복 제외"
     return decisions
 
@@ -335,7 +336,7 @@ def partition(snapshot, rules=None):
         inventory = ({"inventoryUnits": grouped["units"], "inventoryUnitCount": grouped["count"],
                       "inventoryEvidence": "name_range"} if grouped else {})
         clean = {name: value for name, value in raw.items()
-                 if name not in {"inventoryUnits", "inventoryUnitCount", "inventoryEvidence"}}
+                 if name not in {"inventoryUnits", "inventoryUnitCount", "inventoryEvidence", "duplicateRoomItem"}}
         cards.append({**clean, **inventory, "title": str(raw.get("title", "")), "itemKey": key,
                       "decision": decision, "reason": reason,
                       "mode": (rules or {}).get(key, {}).get("mode", "auto")})

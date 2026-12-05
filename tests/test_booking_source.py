@@ -2,8 +2,8 @@ import unittest
 from datetime import date, timedelta
 from unittest.mock import patch
 
-import naver_room_booking_upgraded as core
 from test_room_stays import WORDS, product, view as sample_view
+import naver_room_booking_upgraded as core
 
 
 DAY = date(2032, 11, 17)
@@ -27,6 +27,49 @@ def listing(destination, route, **overrides):
 
 
 class BookingSource(unittest.TestCase):
+    def test_missing_registered_unit_needs_current_overnight_and_dated_sale_evidence(self):
+        collector = core.BrowserCollector(DAY, WORDS, False, 5, lambda _: None)
+        missing_key = "product:" + MERCHANT + "/items/9000000003"
+        records = {"product:" + ITEM: ["데크 1"], missing_key: ["데크 2"]}
+        base = listing(PLACE + "/room", "room")
+        base["occupancy_evidence"] = "verified"
+        collector.configure_stays({}, {}, {COMPANY: records})
+        proof = {"detailCheck": "verified", "detailOvernightUnit": True, "detailPriceAmount": 89000,
+                 "detailStatusLabels": ["매진"]}
+        with patch.object(collector._detail_reader, "read", return_value={missing_key: proof}) as read:
+            found = collector._recover_bound_rooms(COMPANY, base)["roomCards"][-1]
+            self.assertTrue(found["detailOnlySource"] and found["saleConfirmed"] and found["reserved"])
+            self.assertEqual(found["title"], "데크 2")
+            self.assertIn("startDate=" + DAY.isoformat(), found["itemUrl"])
+            read.assert_called_once()
+        for change in ({"detailOvernightUnit": False}, {"detailCheck": "unverified"},
+                       {"detailStatusLabels": []}, {"detailStatusLabels": ["예약마감"]},
+                       {"detailStatusLabels": ["매진", "예약가능"]}):
+            with patch.object(collector._detail_reader, "read", return_value={missing_key: {**proof, **change}}):
+                checked = collector._recover_bound_rooms(COMPANY, base)
+                self.assertEqual(len(checked["roomCards"]), 1)
+                self.assertIn("데크 2", checked["missingDetailChecks"])
+                detail = checked["missingDetailChecks"]["데크 2"]
+                if change.get("detailStatusLabels") in ([], ["예약마감"]):
+                    self.assertEqual((detail["identity_item_key"], detail["detail_price"]), (missing_key, 89000))
+                    from booking_matches import annotate_room_matches, record_room_identities
+                    checks = [{"room": "데크 2", "matched": False, "reserved": None, "source_url": detail["source_url"]}]
+                    checked["roomAliases"] = {"데크2": missing_key}
+                    record_room_identities(checks, [None], checked)
+                    entry = {"key": "demo", "rooms": ["데크 2"], "company_id": COMPANY,
+                             "result": {"date": DAY.isoformat(), "room_checks": checks,
+                                        "counting_eligible": False, "identity_inventory_verified": True, "occupancy_evidence": "unknown"}}
+                    annotate_room_matches([entry])
+                    self.assertEqual((entry["room_match"]["status"], entry["room_match"]["matched"]), ("matched", 1))
+                    self.assertFalse(entry["result"]["counting_eligible"])
+                    self.assertIsNone(checks[0]["reserved"])
+                else:
+                    self.assertNotIn("identity_item_key", detail)
+        collector.configure_stays({}, {}, {COMPANY: records, COMPANY + "9": {missing_key: ["다른 객실"]}})
+        with patch.object(collector._detail_reader, "read") as read:
+            self.assertIs(collector._recover_bound_rooms(COMPANY, base), base)
+            read.assert_not_called()
+
     def check(self, first, alternate=None):
         collector = core.BrowserCollector(DAY, WORDS, False, 5, lambda _: None)
         collector.configure_stays({}, {}, {COMPANY: {"product:" + ITEM}})

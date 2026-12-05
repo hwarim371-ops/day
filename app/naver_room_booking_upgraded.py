@@ -22,8 +22,8 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from booking_business import percent_number_format
 from booking_detail import DetailReader
 from booking_pricing import nightly_exact
-from room_classifier import filtered_snapshot, item_key, non_booking_card, partition
-from room_stays import BOOKING_ITEM, MAX_NIGHTS, apply_detail_availability, combine_stays, confirmed_sale, required_stays, snapshot_occupancy_evidence, unit_title, verified_dates
+from room_classifier import filtered_snapshot, grouped_room_inventory, item_key, non_booking_card, partition
+from room_stays import BOOKING_ITEM, CONFIRMED_SALE_LABELS, MAX_NIGHTS, apply_detail_availability, combine_stays, confirmed_sale, required_stays, snapshot_occupancy_evidence, unit_title, verified_dates
 
 
 APP_TITLE = "네이버 객실 예약현황 자동화 Upgrade"
@@ -1318,6 +1318,7 @@ class BrowserCollector:
         self._detail_reader = DetailReader()
         self._known_catalogs = {}
         self._bound_items = {}
+        self._shared_businesses = set()
         self._alternate_seconds = 150.0
         self._room_rules = {}
         self._reviewing = False
@@ -1326,6 +1327,64 @@ class BrowserCollector:
         self._known_catalogs = catalogs
         self._room_rules = rules
         self._bound_items = bindings or {}
+        owners = {}
+        for company, records in self._bound_items.items():
+            for identity in records:
+                merchant = BOOKING_ITEM.fullmatch(identity)
+                if merchant:
+                    owners.setdefault(merchant[1], set()).add(company)
+        self._shared_businesses = {merchant for merchant, companies in owners.items() if len(companies) > 1}
+
+    def _recover_bound_rooms(self, company_id, snapshot):
+        records = self._bound_items.get(company_id)
+        if (not isinstance(records, dict) or snapshot.get("listingStable") is not True
+                or snapshot.get("occupancy_evidence") != "verified"):
+            return snapshot
+        cards = snapshot["roomCards"]
+        current_ids = {item_key(c) for c in cards}
+        known_businesses = {m[1] for key in current_ids & records.keys() if (m := BOOKING_ITEM.fullmatch(key))} - self._shared_businesses
+        current_names = {normalize_name(c.get("title")) for c in cards}
+        names = Counter(normalize_name(n) for choices in records.values() for n in choices)
+        candidates = []
+        for key, choices in records.items():
+            match = BOOKING_ITEM.fullmatch(key)
+            if (key in current_ids or not match or match[1] not in known_businesses or len(choices) != 1
+                    or self._room_rules.get(company_id, {}).get(key, {}).get("mode") == "exclude"):
+                continue
+            title = choices[0]
+            unit = re.sub(r"^\[[^\]]+\]\s*", "", title).strip()
+            if (names[normalize_name(title)] != 1 or normalize_name(title) in current_names
+                    or grouped_room_inventory(title) or re.search(r"연박|특가|패키지|그룹존|단체동|\+", title)
+                    or not re.fullmatch(r"[A-Za-z가-힣][A-Za-z가-힣\s-]*\d{1,3}(?:번|호|동)?", unit)):
+                continue
+            url = "https://m.booking.naver.com" + key.removeprefix("product:") + "?" + urlencode(
+                {"startDate": self.checkin.isoformat(), "endDate": (self.checkin + timedelta(days=1)).isoformat()})
+            candidates.append({"title": title, "itemKey": key, "itemUrl": url})
+        if not candidates:
+            return snapshot
+        details = self._detail_reader.read(self._context, candidates, self.checkin)
+        recovered = []
+        unresolved = {}
+        for candidate in candidates:
+            proof = details.get(candidate["itemKey"], {})
+            labels = set(proof.get("detailStatusLabels", []))
+            sold = bool(labels & CONFIRMED_SALE_LABELS)
+            if (proof.get("detailCheck") != "verified" or proof.get("detailOvernightUnit") is not True
+                    or not (labels == {"예약가능"} or sold and labels <= CONFIRMED_SALE_LABELS | {"예약마감"})):
+                unresolved[candidate["title"]] = {"source_url": candidate["itemUrl"],
+                        "detail_check": proof.get("detailCheck"), "issue": "등록 상품 상세에서 선택 날짜의 숙박 객실·판매 상태 미확인"}
+                if (proof.get("detailCheck") == "verified" and proof.get("detailOvernightUnit") is True
+                        and not sold and "예약가능" not in labels):
+                    unresolved[candidate["title"]].update(identity_item_key=candidate["itemKey"],
+                        detail_price=proof.get("detailPriceAmount"), issue="상품 상세에서 객실명 확인 · 실제 판매 상태 미확인")
+                continue
+            recovered.append({**candidate, **proof, "titleKey": normalize_name(candidate["title"]),
+                "text": candidate["title"], "schemaVersion": 3, "unitEvidence": True, "overnightEvidence": True,
+                "availabilityState": "closed" if sold else "available", "availabilityEvidence": not sold,
+                "reserved": sold, "saleConfirmed": sold, "statusLabels": sorted(labels), "detailOnlySource": True})
+        if recovered:
+            self.progress(f"{company_id}: 목록 미노출 객실 {len(recovered)}개 · 선택 날짜 예약 상세에서 이름·숙박·판매 상태 확인")
+        return {**snapshot, "roomCards": [*cards, *recovered], "missingDetailChecks": unresolved}
 
     def __enter__(self) -> "BrowserCollector":
         sync_playwright, timeout_error = import_playwright()
@@ -1434,6 +1493,7 @@ class BrowserCollector:
         if evidence != "verified":
             self._snapshots[company_id] = snapshot
             return url, snapshot
+        snapshot = self._recover_bound_rooms(company_id, snapshot)
         known = self._known_catalogs.get(company_id, {}).get("snapshot", {}).get("roomCards", [])
         durations = required_stays(snapshot.get("roomCards", []) + known, self._room_rules.get(company_id))
         if durations:

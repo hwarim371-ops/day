@@ -433,6 +433,40 @@ class PricingIntegration(unittest.TestCase):
         self.assertEqual(row["rooms"], rooms)
         self.assertEqual(self.m.store.db.read_bytes(), before)
 
+        # With one entirely mapped section, the approved tariff remains in the
+        # DB while the two independent rooms determine occupancy and revenue.
+        self.m.store.meta["archived"].append(self.m.state()["entries"][1]["key"])
+        self.m.data["room_bindings"][row["key"]] = {
+            core.normalize_name(name).casefold(): f"product:/booking/3/bizes/777/items/{index}"
+            for index, name in enumerate(rooms, 1)}
+        class PricedRooms(DuplicateTariffs):
+            def get_snapshot(self, company):
+                url, source = super().get_snapshot(company)
+                source["roomCards"][2].update(availabilityState="closed", reserved=True, statusLabels=["매진"])
+                return url, source
+            refresh_snapshot = recheck_snapshot = get_snapshot
+        self.collect(PricedRooms)
+        state = self.m.state()
+        saved = next(e for e in state["entries"] if e["key"] == row["key"])
+        r = saved["result"]
+        self.assertEqual((r["status"], r["db_count"], r["physical_room_count"], r["matched"]), ("정상", 3, 2, 2))
+        self.assertEqual((r["reserved"], r["total"], r["revenue"]), (1, 2, 80000))
+        self.assertEqual(r["duplicate_rate_plans"], {rooms[1]: rooms[0]})
+        self.assertEqual(saved["business_adjustment"]["rate"], .5)
+        self.assertEqual(saved["rooms"], rooms)
+        self.assertEqual(self.m.store.db.read_bytes(), before)
+        import io
+        from openpyxl import load_workbook
+        from booking_business import workbook_bytes
+        book = load_workbook(io.BytesIO(workbook_bytes(self.m.store.result, state, {})), data_only=True)
+        try:
+            tariff = next(values for values in book["동별 단가"].values if values[3] == rooms[1])
+            self.assertEqual((tariff[6], tariff[7]), ("연박 요금제 · 객실 수 제외", None))
+            history = next(values for values in book[saved["sheet_title"]].values if str(values[0]).startswith(r["date"]))
+            self.assertEqual(history[1:4], (1, 2, .5))
+        finally:
+            book.close()
+
     def test_room_type_closure_remains_observed_closed_without_claiming_available(self):
         entry = self.m.store.entries()[0][0]
         cards = [{"title": room, "text": room + "\n캠핑사이트\n최소 1박\n50000원",

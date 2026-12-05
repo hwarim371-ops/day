@@ -25,6 +25,9 @@ for (const changed of [
   {...entry, result:{...entry.result, reserved:3}},
 ]) assert.equal(ctx.businessValue(changed).revenue, null);
 assert.equal(ctx.businessValue({...entry, price_amount:null}).revenue, null);
+const tariff = {...entry, rooms:[...entry.rooms,"[연박특가] A"], result:{...entry.result,
+  physical_room_count:entry.rooms.length, duplicate_rate_plans:{"[연박특가] A":entry.rooms[0]}}};
+assert.equal(ctx.businessValue(tariff).valid, true);
 assert.equal(ctx.status({...entry, changed:true, result:{...entry.result, missing:1, status:'일부 매칭 실패'}})[0], '객실 1개 미확인');
 assert.equal(ctx.status({...entry, changed:true, result:{...entry.result, status:'오류: timeout'}})[0], '수집 접속 오류');
 assert.equal(ctx.status({...entry, changed:true, result:{...entry.result, superseded:true}})[0], '저장 완료 · 재수집 대기');

@@ -555,7 +555,7 @@ nav button svg {
 }
 .metrics {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   padding: 22px 30px;
   border-bottom: 1px solid var(--line);
   gap: 12px;
@@ -1445,7 +1445,7 @@ dialog::backdrop {
   .metrics {
     padding: 17px 16px;
     gap: 8px;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .metrics > div {
     padding-left: 6px;

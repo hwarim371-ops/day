@@ -60,7 +60,17 @@ READ_DETAIL = r"""
       blocks.set(value, statuses);
     }
   }
-  return blocks.size ? {url: location.href, title: expectedTitle, blocks: [...blocks].map(([text, statuses]) => ({text, statuses}))} : false;
+  if (!blocks.size) return false;
+  const lodging = /(?:캠핑사이트|오토캠핑|글램핑|카라반|일반객실|독채|캐빈|방갈로)[,\s]+기준\s*\d+\s*인/;
+  const otherStay = /데이유즈|당일이용|시간\s*이용|최소\s*(?:[2-9]|\d{2,})\s*박/;
+  const specs = Array.from(document.querySelectorAll('p,span,li,dd,div')).filter(el => {
+    if (el.childElementCount > 2) return false;
+    const value = text(el);
+    return value.length <= 140 && (lodging.test(value) || otherStay.test(value)) && visible(el)
+      && !el.closest(excluded) && !el.querySelector(excluded) && owns(el);
+  }).map(text);
+  const overnightUnit = specs.some(t => lodging.test(t)) && !specs.some(t => otherStay.test(t));
+  return {url: location.href, title: expectedTitle, overnightUnit, blocks: [...blocks].map(([text, statuses]) => ({text, statuses}))};
 }
 """
 # A booking form can render the stay selector before it renders the invoice.
@@ -131,6 +141,8 @@ def detail_proof(page, card, checkin):
         return {"detailCheck": "unverified"}
     amount = next(iter(amounts)) if len(amounts) == 1 and 0 not in amounts and not ambiguous else None
     proof = {"detailCheck": "verified", "detailPriceAmount": amount, "detailStatusLabels": sorted(labels)}
+    if page.get("overnightUnit") is True:
+        proof["detailOvernightUnit"] = True
     if ambiguous:
         proof["detailPriceIssue"] = "range"
     elif len(amounts) > 1 or 0 in amounts:

@@ -2,11 +2,51 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const app = fs.readFileSync('app/web/app.js','utf8');
-const ctx = vm.createContext({$: () => ({value:'2026-12-02'}), data:{revision:'rev',parser_version:'verified'},
+const ctx = vm.createContext({URL,$: () => ({value:'2026-12-02'}), data:{revision:'rev',parser_version:'verified'},
   pendingReview:null,kinds:{collect:'예약현황 수집'},reviewDrafts:new Map()});
 for (const [start,end] of [['function normal(', 'function badge('], ['function reviewEntries(', 'function visibleReviews('],
     ['function jobTitle(', 'function renderJobs('], ['function reviewInventory(', 'function openReviewEditor(']]) {
   vm.runInContext(app.slice(app.indexOf(start),app.indexOf(end,app.indexOf(start))),ctx);
+}
+const observed = {key:'matched', rooms:['A1','A2'], result:{date:'2026-12-02',status:'예약마감 관측 · 실제 매진 미확인',
+  pricing_verified:false,counting_eligible:false}, room_match:{date:'2026-12-02',status:'matched',matched:2,expected:2}};
+assert.equal(ctx.selectedRoomMatch(observed).status,'matched');
+assert.equal(ctx.normal(observed),false);
+assert.match(ctx.roomMatchText(observed),/목록 일치 2\/2/);
+assert.match(ctx.roomMatchText({...observed,room_match:{...observed.room_match,status:'quantity'}}),/상품 매칭 2\/2.*실물 수량/);
+assert.match(ctx.roomMatchText({...observed,room_match:null}),/미확인/);
+for(const change of [{changed:true},{review_recollection_pending:true},{result:{...observed.result,stale:true}},
+  {result:{...observed.result,superseded:true}},{room_match:{...observed.room_match,date:'2026-12-01'}}]) {
+  assert.equal(ctx.selectedRoomMatch({...observed,...change}),null);
+}
+{
+  const identity='product:/booking/3/bizes/9000/items/1';
+  const link='https://m.booking.naver.com/booking/3/bizes/9000/items/1?startDate=2026-12-02&endDate=2026-12-03';
+  const legacy=()=>({rooms:['A 1'],result:{date:'2026-12-02',checked_at:'2026-12-02T22:01:00',inventory_verified:true,
+    diagnosis:{bindings:{a1:identity}},room_checks:[{room:'A 1',matched:true,source_url:link}]}});
+  const run=e=>{ctx.hydrateSavedRoomMatches([e]);return e.room_match;};
+  assert.equal(run(legacy()).status,'matched');
+  for(const url of [link.replace('m.booking.naver.com','wrong.example'),link.replace('items/1','items/10'),link.replace('12-03','12-04'),
+    link+'&startDate=2026-12-01',link.replace('items/1','items/1/../1'),link.replace('https:','http:')]) {
+    const e=legacy();e.result.room_checks[0].source_url=url;assert.equal(run(e).status,'unverified');
+  }
+  const catalog=legacy();delete catalog.result.diagnosis;
+  catalog.item_groups={room:[{title:'A 1',itemKey:identity}]};catalog.items_checked_at=catalog.result.checked_at;
+  assert.equal(run(catalog).status,'matched');
+  delete catalog.room_match;catalog.items_checked_at='2026-11-01T22:00:00';
+  assert.equal(run(catalog).status,'unverified');
+  delete catalog.room_match;catalog.item_groups.room[0].itemUrl=link;
+  assert.equal(run(catalog).status,'matched');
+  const a=legacy(),b=legacy();ctx.hydrateSavedRoomMatches([a,b]);assert.equal(a.room_match.matched,0);
+  const fresh={...legacy(),room_match:{status:'partial',matched:1,expected:2}};
+  const mixed=legacy();ctx.hydrateSavedRoomMatches([mixed,fresh]);assert.equal(mixed.room_match.matched,0);
+  assert.equal(fresh.room_match.status,'partial');
+  const type=legacy();type.result.occupancy_scope='room_type';assert.equal(run(type).status,'quantity');
+  const stale=legacy();stale.result.stale=true;assert.equal(run(stale).status,'unverified');
+  const saved=legacy();saved.review_recollection_pending=true;saved.review_recollection_attempted=true;saved.result.stale=true;
+  assert.equal(run(saved).status,'matched');assert.equal(ctx.selectedRoomMatch(saved).status,'matched');
+  const old=legacy();old.rooms.push('연박특가 A');old.result.duplicate_rate_plans={'연박특가 A':'A 1'};
+  old.result.physical_room_count=1;assert.equal(run(old).status,'partial');assert.equal(old.room_match.expected,2);
 }
 const completed = {state:'issues',kind:'collect',scheduled_date:'2026-12-02',retry_count:1,
   change_review:{pending:7,auto_handled:3,needs_action:2,collection_failed:2,new:1}};
@@ -81,6 +121,19 @@ assert.equal(ctx.status(typeOnly)[0],'객실 유형 기준 · 실별 예약 미�
   node('#checkin').value='2026-12-02';
   vm.runInContext(app.slice(app.indexOf('function visibleReviews('),app.indexOf('async function applyChanges(')),ctx);
   vm.runInContext(app.slice(app.indexOf('async function applyChanges('),app.indexOf('function renderDiscoveries(')),ctx);
+  const priced = {...observed,key:'price',review_kind:'source',review_reason_type:'pricing'};
+  const missing = {key:'missing',rooms:['X'],review_kind:'source',review_reason_type:'source'};
+  ctx.data.entries=[priced,{...observed,key:'sold',review_kind:'source',review_reason_type:'availability'},missing];
+  node('#reviewMatchFilter').value='matched';
+  for(const [reason, keys] of [['all',['price','sold']],['pricing',['price']],['availability',['sold']],['source',[]]]) {
+    ctx.reviewFilter=reason;
+    assert.deepEqual(Array.from(ctx.visibleReviews(),e=>e.key),keys);
+  }
+  node('#reviewMatchFilter').value='unverified';
+  ctx.reviewFilter='all';
+  assert.deepEqual(Array.from(ctx.visibleReviews(),e=>e.key),['missing']);
+  node('#reviewMatchFilter').value='all';
+  ctx.data.entries=[inventory,source,{...inventory,key:'cleared',review_kind:null}];
   for(const id of ['reviewSelectAll','applyChanges','applyAndCollect']) {
     const start=app.indexOf('$("#'+id+'").on');
     assert.notEqual(start,-1);

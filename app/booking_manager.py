@@ -19,7 +19,7 @@ import traceback
 import unicodedata
 from collections import Counter
 import webbrowser
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -38,10 +38,12 @@ from openpyxl import load_workbook, Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from room_classifier import PARSER_VERSION, filtered_snapshot, partition, item_key, normalize, grouped_room_inventory
 from room_reconcile import exact_bindings, plan_changes, catalog_signature
+from booking_matches import annotate_room_matches, record_room_identities
 from booking_pricing import nightly_price_check, PRICE_ISSUE_LABELS, only_price_changed, pending_detail_reads
-from booking_business import POLICY, assess, valid_counts, history_review_marker, recover_history_reviews, reviewed_histories
+from booking_schedule import zone_offers
+from booking_business import POLICY, assess, expected_room_count, valid_counts, history_review_marker, recover_history_reviews, reviewed_histories
 
-VERSION = "2.15.0"
+VERSION = "2.16.0"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -87,6 +89,8 @@ def review_diagnosis(row):
     # An old catalogue or a grouped DB label does not establish today's source.
     if result.get("matched") == 0 and proposal.get("error"):
         return "source", result.get("missing", 0)
+    if result.get("group_offer_reviews"):
+        return "inventory", len(result["group_offer_reviews"])
     missing = result.get("missing") or 0
     diagnosis = result.get("diagnosis") or {}
     partial_list = (missing and result.get("matched") and not proposal.get("error")
@@ -178,6 +182,31 @@ def manual_product_bindings(rooms, products):
     return {normalize(name): candidates[0] for name in rooms
             if (label := manual_name_key(name)) and names[label] == 1
             and len(candidates := by_name.get(label, [])) == 1}
+
+
+def bound_rate_plans(entry, snapshot, bindings, groups):
+    """Map a registered extra rate back to its registered room in a complete dated listing."""
+    if (snapshot.get("listingStable") is not True or snapshot.get("occupancy_evidence") != "verified"
+            or groups["review"] or not any(c.get("duplicateRoomItem") for c in groups["excluded"])):
+        return {}
+    products = {item_key(card): card for card in groups["room"]}
+    offers = {item_key(card): card for card in groups["excluded"] if card.get("duplicateRoomItem")}
+    registered = {bindings.get(normalize(name)): name for name in entry.rooms}
+    if (None in registered or len(registered) != len(entry.rooms) or not products.keys() <= registered.keys()
+            or registered.keys() - products.keys() - offers.keys()):
+        return {}
+    raw_ids = Counter(item_key(c) for c in snapshot["roomCards"])
+    if any(raw_ids[key] != 1 for key in registered):
+        return {}
+    plans = {}
+    for identity in registered.keys() & offers.keys():
+        offer = offers[identity]
+        room = offer["duplicateRoomItem"]
+        if (room not in products or normalize(registered[identity]) != normalize(offer["title"])
+                or normalize(registered[room]) != normalize(products[room]["title"])):
+            return {}
+        plans[registered[identity]] = registered[room]
+    return plans
 
 
 class Manager:
@@ -293,11 +322,12 @@ class Manager:
                 rows[-1]["price_policy"] = self.store.meta.get("price_policy", {}).get(key, {})
                 valid = (result and result.get("status") == "정상" and not result.get("stale")
                          and not result.get("superseded") and not pending and key not in archived
-                         and valid_counts(result) and result["total"] == len(e.rooms)
+                         and valid_counts(result) and result["total"] == expected_room_count(e.rooms, result)
                          and result.get("pricing_verified") is True and result.get("counting_eligible") is True)
                 rows[-1]["business_adjustment"] = assess(histories.get(key, []), {
                     **result, "revenue": result.get("revenue")
                 }) if valid else None
+            annotate_room_matches(rows)
             order = read_json(self.order_path, {"keys": [], "revision": ""})
             return copy.deepcopy({"version": VERSION, "parser_version": PARSER_VERSION, "folder": str(self.store.folder), "today": date.today().isoformat(),
                 "display_order": order["keys"], "order_revision": order["revision"],
@@ -772,8 +802,20 @@ class Manager:
                 configure = getattr(collector, "configure_stays", None)
                 if configure:
                     bindings = {}
-                    for entry in entries:
-                        bindings.setdefault(entry.company_id, set()).update(self.data["room_bindings"].get(entry_key(entry), {}).values())
+                    for entry in self.store.entries()[0]:
+                        if entry_key(entry) in self.store.meta["archived"]:
+                            continue
+                        existing = self.data["room_bindings"].get(entry_key(entry), {})
+                        records = bindings.setdefault(entry.company_id, {})
+                        for identity in existing.values():
+                            records.setdefault(identity, [])
+                        aliases = self.matching_aliases(entry)
+                        for name in entry.rooms:
+                            identity = aliases.get(normalize(name))
+                            if isinstance(identity, dict):
+                                identity = identity.get("itemKey")
+                            if identity:
+                                records.setdefault(identity, []).append(name)
                     configure(previous_catalogs, {e.company_id: self.rules(e.company_id) for e in entries}, bindings)
                 for e, reviewing in self._review_queue(entries, processed, reviews is not None):
                     if self.stop.is_set():
@@ -816,6 +858,20 @@ class Manager:
                             for unit in snapshot.get("staySummary", []):
                                 self.log(f"{e.major} / {unit['title']}: 숙박상품 {unit['products']}개 → 실물 1개 · {unit['detail']}")
                         proposal = self._proposal(e, snapshot, rev)
+                        counted = e
+                        rate_plans = {}
+                        if (changes["excluded_db"] and not self.manual_rooms(e)
+                                and not proposal["split"] and not proposal["added"] and not proposal["review"]):
+                            classified = partition(snapshot, self.rules(e.company_id))
+                            pairs = bound_rate_plans(e, snapshot, self.data["room_bindings"].get(key, {}), classified)
+                            physical = [room for room in e.rooms if room not in pairs]
+                            if pairs and physical == changes["rooms"]:
+                                rate_plans = pairs
+                                counted = replace(e, rooms=physical)
+                                changes = {**changes, "rooms": e.rooms, "changed": False,
+                                           "summary": f"일반 객실 {len(physical)}개 · 같은 객실의 연박 요금제 {len(pairs)}개 별도 확인"}
+                                proposal.update(proposed=e.rooms, changed=False, collection_review=False, removed=[],
+                                                source_missing=[], review_reason=changes["summary"])
                         proposal["diagnosis"] = changes
                         if changes["changed"] and changes["rooms"] != e.rooms:
                             proposal.update(changed=True, before=e.rooms, proposed=changes["rooms"],
@@ -830,16 +886,28 @@ class Manager:
                             proposal.update(safe=True, verified_change=True)
                         snapshot = self.entry_snapshot(e, snapshot)
                         filtered, _ = filtered_snapshot(snapshot, snapshot["roomRules"])
-                        room_keys = core.normalized_room_list(e.rooms)
+                        room_keys = core.normalized_room_list(counted.rooms)
                         matches = [core.choose_best_room_card(k, filtered["roomCards"], words, room_keys, snapshot.get("roomAliases"))[0] for k in room_keys]
+                        excluded_offers, zone_reviews = zone_offers(snapshot, checkin, counted.rooms, matches)
+                        if excluded_offers or zone_reviews:
+                            units = [(room, card) for room, card in zip(counted.rooms, matches)
+                                     if room not in excluded_offers and room not in zone_reviews]
+                            counted = replace(counted, rooms=[room for room, _ in units])
+                            matches = [card for _, card in units]
                         enrich = getattr(collector, "enrich_matched_details", None)
                         if kind == "collect" and enrich:
                             supplied = self.store.meta.get("unit_prices", {}).get(key, {})
                             if self.store.meta.get("price_policy", {}).get(key, {}).get("mode") == "manual" and exact_price(e.price):
                                 supplied = set(e.rooms)
-                            snapshot, matches = enrich(snapshot, e.rooms, matches, supplied,
+                            snapshot, matches = enrich(snapshot, counted.rooms, matches, supplied,
                                                        self.data["results"].get(key, {}).get("room_checks", []))
-                        result = core.analyze_entry_snapshot(e, snapshot, words, "matched", url)
+                        result = core.analyze_entry_snapshot(counted, snapshot, words, "matched", url)
+                        if zone_reviews and snapshot.get("occupancy_evidence") == "verified":
+                            result.status = f"구역 전체 대관 {len(zone_reviews)}건 · 실물 객실 수와 판매 일정 확인 필요"
+                            result.occupancy_evidence = "unknown"
+                        elif excluded_offers and not counted.rooms:
+                            result.status = "선택한 토요일의 집계 대상 없음 · 평일 전용 구역 대관"
+                            result.occupancy_evidence = "unknown"
                         evidence = result.occupancy_evidence
                         closed = evidence == "closed"
                         manual = self.manual_rooms(e)
@@ -871,7 +939,7 @@ class Manager:
                                 result.status = "분류 간 동일 상품 중복: 객실 배정 확인 필요"
                         duplicate_stays = [item for item in changes.get("excluded_db", [])
                             if "연박특가 · 중복 제외" in str(item.get("reason", ""))]
-                        if duplicate_stays and snapshot.get("occupancy_evidence") == "verified" and "분류 간" not in result.status:
+                        if duplicate_stays and not rate_plans and snapshot.get("occupancy_evidence") == "verified" and "분류 간" not in result.status:
                             result.status = f"연박특가 중복 {len(duplicate_stays)}개 · DB 목록 확인 필요"
                         if reviewing and result.status != "정상" and not closed and self.data["results"].get(key, {}).get("matched", 0) > result.matched_count:
                             self.log(f"{e.sheet_title}: 재점검에서 확인한 객실이 더 적어 기존 점검 내역 유지")
@@ -902,9 +970,10 @@ class Manager:
                         ok = (result.status == "정상" or closed) and not proposal["changed"] and not proposal.get("collection_review") and not conflict
                         if not ok and evidence == "verified":
                             result.occupancy_evidence = evidence = "unknown"
-                        room_checks = self._room_checks(e, matches, result)
+                        room_checks = self._room_checks(counted, matches, result, snapshot.get("missingDetailChecks"))
+                        record_room_identities(room_checks, matches, snapshot)
                         priced_rooms = sum(check["price_amount"] is not None for check in room_checks)
-                        pricing_verified = bool(room_checks) and priced_rooms == len(e.rooms)
+                        pricing_verified = bool(room_checks) and priced_rooms == len(counted.rooms)
                         if kind == "collect" and result.status == "정상" and not pricing_verified:
                             result.status = price_review_status(room_checks)
                             result.occupancy_evidence = evidence = "unknown"
@@ -929,19 +998,24 @@ class Manager:
                                 }, "checked_at": now()}
                             self.data["proposals"][key] = proposal
                             if kind == "collect":
-                                inventory_verified = (snapshot.get("occupancy_evidence") == "verified" and snapshot.get("listingStable") is True
+                                identity_inventory_verified = (snapshot.get("occupancy_evidence") == "verified" and snapshot.get("listingStable") is True
                                     and not catalog_failed and not proposal["changed"] and not proposal.get("review")
-                                    and not changes.get("review_count") and not result.missing_count and not conflict)
+                                    and not changes.get("review_count") and not conflict)
+                                inventory_verified = identity_inventory_verified and not result.missing_count and not zone_reviews
                                 observation = {"status": result.status,
                                     "reserved": None if evidence in {"closed", "unknown"} else result.reserved_count,
                                     "matched": result.matched_count, "total": None if evidence in {"closed", "unknown"} else result.saved_total,
                                     "occupancy_evidence": evidence, "raw_observation": getattr(result, "raw_observation", None),
                                     "occupancy_scope": getattr(result, "occupancy_scope", None),
                                     "inventory_verified": inventory_verified,
+                                    "identity_inventory_verified": identity_inventory_verified,
                                     "room_checks": room_checks, "pricing_verified": pricing_verified,
                                     "priced_rooms": priced_rooms, "revenue": revenue, "counting_eligible": counting_eligible,
                                     "manual_source": manual_source, "collection_review": bool(proposal.get("collection_review")),
-                                    "db_count": result.db_room_count, "missing": result.missing_count,
+                                    "db_count": len(e.rooms), "missing": result.missing_count,
+                                    "physical_room_count": len(counted.rooms) if rate_plans or excluded_offers or zone_reviews else None,
+                                    "duplicate_rate_plans": rate_plans,
+                                    "excluded_group_offers": excluded_offers, "group_offer_reviews": zone_reviews,
                                     "reserved_rooms": result.reserved_rooms, "missing_rooms": result.missing_rooms,
                                     "checked_at": now(), "date": checkin.isoformat(), "fingerprint": fingerprint(e),
                                     "parser_version": PARSER_VERSION, "rules_revision": self.rules_revision(e.company_id),
@@ -960,6 +1034,8 @@ class Manager:
                                         resolved_reviews.pop(key, None)
                             if ok:
                                 review_outcomes[key] = "auto_handled"
+                            elif zone_reviews and not catalog_failed:
+                                review_outcomes[key] = "needs_action"
                             elif (kind == "collect" and not catalog_failed and inventory_verified
                                     and (not pricing_verified or result.raw_observation or result.occupancy_scope == "room_type"
                                          or any(c.get("detail_availability") in {"restricted", "conflict"} for c in room_checks))
@@ -1088,7 +1164,7 @@ class Manager:
         # Last good data remains historical evidence, never the current attempt's result.
         self.data["results"][key] = observation
 
-    def _room_checks(self, entry, cards, result):
+    def _room_checks(self, entry, cards, result, missing_details=None):
         key = entry_key(entry)
         overrides = self.store.meta.get("unit_prices", {}).get(key, {})
         manual_price = self.store.meta.get("price_policy", {}).get(key, {}).get("mode") == "manual"
@@ -1097,8 +1173,12 @@ class Manager:
         missing = set(result.missing_rooms)
         checks = []
         for room, card in zip(entry.rooms, cards):
+            missing_proof = (missing_details or {}).get(room, {}) if not card else {}
             matched = bool(card and room not in missing and not grouped_room_inventory(room))
             price_check = nightly_price_check(card, confirmed_room=True) if card and matched else {"amount": None, "issue": "source"}
+            quote = missing_proof.get("detail_price")
+            if missing_proof.get("identity_item_key") and type(quote) is int and quote > 0:
+                price_check = {"amount": quote, "issue": None}
             observed_amount = price_check["amount"]
             amount = overrides.get(room, default)
             source = "manual" if amount is not None else None
@@ -1109,7 +1189,8 @@ class Manager:
             price_issue = price_check["issue"] if amount is None else None
             issue = "개별 객실 수 확인 필요" if grouped_room_inventory(room) else (
                 "예약 원본 미확인" if not matched else PRICE_ISSUE_LABELS.get(price_issue, "객실 금액 미확인") if amount is None else "")
-            source_url = str((card or {}).get("itemUrl") or "")
+            issue = missing_proof.get("issue") or issue
+            source_url = str((card or {}).get("itemUrl") or missing_proof.get("source_url") or "")
             source_link = urlparse(source_url)
             if source_link.scheme != "https" or source_link.hostname not in {"m.booking.naver.com", "booking.naver.com", "m.place.naver.com"}:
                 source_url = ""
@@ -1124,10 +1205,11 @@ class Manager:
                            "price_amount": amount, "observed_price_amount": observed_amount, "price_source": source, "issue": issue,
                            "price_issue": price_issue, "observed_price_issue": price_check["issue"], "source_url": source_url,
                            "availability_state": availability, "sale_confirmed": sale_confirmed,
-                           "detail_check": detail.get("detailCheck"),
+                           "detail_check": detail.get("detailCheck") or missing_proof.get("detail_check"),
+                           "detail_only_source": bool(matched and detail.get("detailOnlySource")),
                            "detail_availability": detail.get("detailAvailability"),
                            "detail_status_labels": detail.get("detailStatusLabels", []),
-                           "observed_price_origin": ("detail" if observed_amount == detail.get("detailPriceAmount")
+                           "observed_price_origin": ("detail" if observed_amount == detail.get("detailPriceAmount") or missing_proof.get("identity_item_key")
                                                      else "listing") if observed_amount is not None else None})
         return checks
 
@@ -1166,7 +1248,7 @@ class Manager:
             pending = key in self.store.meta.get("review_recollection_pending", {})
             valid = (current and status == "정상" and not pending and not result.get("superseded")
                      and result.get("counting_eligible") is True and result.get("pricing_verified") is True
-                     and valid_counts(result))
+                     and valid_counts(result) and result["total"] == expected_room_count(entry.rooms, result))
             amount = exact_price(entry.price)
             total = result.get("total")
             reserved = result.get("reserved")

@@ -197,6 +197,86 @@ function normal(e) {
     e.result.counting_eligible === true && e.result.pricing_verified === true && !needsAttention(e)
   );
 }
+function datedBookingItem(link, day, nextDay) {
+  if (typeof link !== "string" || !/^https:\/\/(?:m\.)?booking\.naver\.com\/booking\/\d+\/bizes\/\d+\/items\/\d+\?/.test(link)) return null;
+  try {
+    const url = new URL(link);
+    const starts = url.searchParams.getAll("startDate"), ends = url.searchParams.getAll("endDate");
+    if (starts.length === 1 && starts[0] === day && ends.length === 1 && ends[0] === nextDay) {
+      return "product:" + url.pathname;
+    }
+  } catch { /* An unreadable source cannot identify a room. */ }
+  return null;
+}
+function savedRoomIdentities(e) {
+  const r = e.result || {}, day = r.date;
+  const reviewedSave = e.review_recollection_pending && e.review_recollection_attempted;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || e.archived || r.superseded ||
+      (!reviewedSave && (r.stale || e.changed || e.pending_collection || e.review_recollection_pending)) ||
+      !Array.isArray(r.room_checks) || !Array.isArray(e.rooms)) return [];
+  const next = new Date(day + "T00:00:00Z");
+  if (!Number.isFinite(next.getTime()) || next.toISOString().slice(0,10) !== day) return [];
+  next.setUTCDate(next.getUTCDate() + 1);
+  const nextDay = next.toISOString().slice(0,10);
+  const normalizeName = name => typeof name === "string" ? name.replace(/[\s\u200b]/g, "").toLowerCase() : "";
+  const names = new Set(e.rooms), checksPerName = new Map(), catalog = new Map();
+  for (const c of r.room_checks) if (c) checksPerName.set(c.room, (checksPerName.get(c.room) || 0) + 1);
+  for (const c of e.item_groups?.room || []) {
+    if (!c?.itemKey) continue;
+    // Old state only publishes the catalog title. It must belong to this read,
+    // or have a link that independently identifies the item and requested night.
+    const dated = (r.checked_at && e.items_checked_at === r.checked_at) || datedBookingItem(c.itemUrl, day, nextDay) === c.itemKey;
+    if (dated) catalog.set(c.itemKey, catalog.has(c.itemKey) ? "" : normalizeName(c.title));
+  }
+  const ids = [];
+  for (const c of r.room_checks) {
+    if (!c || !names.has(c.room) || checksPerName.get(c.room) !== 1) continue;
+    const identity = datedBookingItem(c.source_url, day, nextDay), name = normalizeName(c.room);
+    if (!identity || !name) continue;
+    const binding = r.diagnosis?.bindings?.[name];
+    const proven = Object.hasOwn(c, "identity_item_key") ? c.identity_item_key === identity :
+      c.matched === true && (binding === identity || catalog.get(identity) === name);
+    if (proven) ids.push(day + "|" + identity);
+  }
+  return ids;
+}
+function hydrateSavedRoomMatches(entries) {
+  if (!entries.some(e => !Object.hasOwn(e, "room_match"))) return;
+  const idsByEntry = entries.map(savedRoomIdentities), owners = new Map();
+  for (const ids of idsByEntry) for (const id of ids) owners.set(id, (owners.get(id) || 0) + 1);
+  entries.forEach((e, index) => {
+    if (Object.hasOwn(e, "room_match") || !Array.isArray(e.result?.room_checks)) return;
+    const r = e.result, expected = e.rooms?.length || 0;
+    const matched = idsByEntry[index].filter(id => owners.get(id) === 1).length;
+    // Preserve the number of DB rows in this saved observation. New rules for
+    // duplicate offers and grouped inventory only apply after a new collection.
+    let status = "unverified";
+    if (matched) {
+      const uncertain = r.inventory_verified !== true || r.occupancy_scope === "room_type" ||
+        e.room_inventory?.length || e.proposal?.changed || e.proposal?.review?.length || e.proposal?.added?.length;
+      status = matched !== expected ? "partial" : uncertain ? "quantity" : "matched";
+    }
+    e.room_match = {status, date:r.date, matched, expected, excluded_offers:0};
+  });
+}
+function selectedRoomMatch(e) {
+  const m = e.room_match;
+  const reviewedSave = e.review_recollection_pending && e.review_recollection_attempted;
+  if (!m || (m.date || e.result?.date) !== $("#checkin").value || e.result?.superseded
+      || (!reviewedSave && (e.result?.stale || e.changed || e.review_recollection_pending || e.pending_collection))) return null;
+  return ["matched", "partial", "quantity", "unverified"].includes(m.status) ? m : null;
+}
+function roomMatchText(e) {
+  const m = selectedRoomMatch(e);
+  if (!m) {
+    const date = e.room_match?.date || e.result?.date;
+    return date && date !== $("#checkin").value ? "선택일 객실 목록 미확인" : "객실 목록 미확인";
+  }
+  const count = Number.isInteger(m.matched) && Number.isInteger(m.expected) ? ` ${m.matched}/${m.expected}` : "";
+  if (m.status === "quantity") return "상품 매칭" + count + " · 실물 수량 확인 필요";
+  if (m.status === "unverified") return "객실 목록 미확인";
+  return (m.status === "matched" ? "객실 목록 일치" : "일부 객실 일치") + count;
+}
 function confirmedClosure(e) {
   return e.result?.status === "휴장 확인" && e.result.occupancy_evidence === "closed";
 }
@@ -266,6 +346,8 @@ function visibleEntries() {
         ? needsAttention(e)
         : filter === "changed"
           ? e.changed
+          : filter === "matched"
+            ? selectedRoomMatch(e)?.status === "matched"
           : filter === "normal"
             ? normal(e)
             : true,
@@ -341,6 +423,7 @@ async function refresh(force = false) {
     const previousEntry = data ? JSON.stringify(current()) : null;
     data = await request;
     data.entries = orderedEntries(data.entries, data.display_order);
+    hydrateSavedRoomMatches(data.entries);
     setInitialLoading(false);
     if (pendingSave && data.job.id === pendingSave.id && !data.busy) {
       const saved = pendingSave;
@@ -378,7 +461,7 @@ async function refresh(force = false) {
       [...selected].filter((k) => data.entries.some((e) => e.key === k)),
     );
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.14.1 · 수집기 " + data.version;
+    $("#version").textContent = "화면 2.16.0 · 수집기 " + data.version;
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -424,6 +507,7 @@ function prepareReviewRetry() {
   if (drawerDirty) throw new Error("입력한 내용을 먼저 저장해 주세요.");
   reviewFilter = "all";
   $("#reviewSearch").value = "";
+  $("#reviewMatchFilter").value = "all";
   $("#batchCollectScope").value = "all";
   $$("[data-review-filter]").forEach(button => button.setAttribute("aria-pressed", String(button.dataset.reviewFilter === "all")));
   proposalSignature = "";
@@ -436,11 +520,18 @@ function render() {
   if (!data) return;
   renderJobAlert();
   const active = data.entries.filter((e) => !e.archived),
-    normalCount = active.filter(normal).length;
+    counted = active.filter(normal);
+  const matches = active.map(selectedRoomMatch).filter(Boolean);
+  const complete = matches.filter(m => m.status === "matched");
   $("#metricTotal").textContent = active.length;
   $("#metricRooms").textContent =
     "DB 목록 " + active.reduce((s, e) => s + e.rooms.length, 0).toLocaleString() + "개";
-  $("#metricNormal").textContent = normalCount;
+  $("#metricMatch").textContent = matches.length ? complete.length : "—";
+  $("#metricMatchRooms").textContent = matches.length
+    ? `객실 ${complete.reduce((sum, m) => sum + (m.expected || 0), 0).toLocaleString()}개 · 판정 ${matches.length}/${active.length}분류`
+    : "선택일 목록 판정 기록 없음";
+  $("#metricNormal").textContent = counted.length;
+  $("#metricNormalRooms").textContent = `객실 ${counted.reduce((sum, e) => sum + (e.result.total || 0), 0).toLocaleString()}개 · 선택일 기준`;
   $("#metricIssue").textContent = active.filter(needsAttention).length;
   $("#metricChanged").textContent =
     active.filter(pendingCollection).length + "개 분류 재집계 대기";
@@ -497,9 +588,15 @@ function observationReason(record) {
 }
 function businessValue(e, mode = "adjusted") {
   const r = e.result;
+  const plans = r?.duplicate_rate_plans || {}, groups = r?.excluded_group_offers || {};
+  const omitted = new Set([...Object.keys(plans), ...Object.keys(groups)]);
+  const expected = e.rooms.length - omitted.size;
+  const validInventory = [...omitted].every(name => e.rooms.includes(name))
+    && Object.values(plans).every(base => !omitted.has(base) && e.rooms.includes(base))
+    && (r?.physical_room_count == null ? omitted.size === 0 : r.physical_room_count === expected);
   const evidence = occupancyEvidence(r);
   const valid = (evidence === "verified" || evidence === "legacy") && normal(e) && !e.archived && Number.isInteger(r.total) && r.total > 0
-    && r.total === e.rooms.length && Number.isInteger(r.reserved) && r.reserved >= 0 && r.reserved <= r.total;
+    && validInventory && r.total === expected && Number.isInteger(r.reserved) && r.reserved >= 0 && r.reserved <= r.total;
   const currentResult = r?.date === $("#checkin").value && !r.stale && !e.archived && !e.changed && !e.proposal?.changed && !e.review_recollection_pending;
   const confirmedClosed = evidence === "closed" && currentResult;
   const priced = valid && Number.isFinite(e.price_amount) && e.price_amount >= 0;
@@ -575,10 +672,14 @@ function companyLabel(group) {
 }
 function unitDetail(e, value) {
   const booked = new Set(e.result?.reserved_rooms || []);
-  const checked = value.valid && (e.result.reserved === 0 || e.result.reserved === e.rooms.length ||
+  const checked = value.valid && (e.result.reserved === 0 || e.result.reserved === e.result.total ||
     (Array.isArray(e.result.reserved_rooms) && booked.size === e.result.reserved && [...booked].every(r=>e.rooms.includes(r))));
   return e.rooms.map((room,i) => {
-    const sold = checked && (e.result.reserved === e.rooms.length || booked.has(room));
+    const groupReason = e.result?.excluded_group_offers?.[room] || e.result?.group_offer_reviews?.[room];
+    if (typeof groupReason === "string") return `<tr class="unit-row"><td>　　${esc(room)}</td><td colspan="6">${esc(groupReason)}</td></tr>`;
+    const baseRoom = e.result?.duplicate_rate_plans?.[room];
+    if (typeof baseRoom === "string") return `<tr class="unit-row"><td>　　${esc(room)}</td><td>연박 요금제 · 객실 수 제외</td><td colspan="5">${esc(baseRoom)}</td></tr>`;
+    const sold = checked && (e.result.reserved === e.result.total || booked.has(room));
     const check = (e.result?.room_checks || []).find(item => item.room === room);
     const price = check ? check.price_amount : e.price_amount;
     const amount = !checked ? null : value.closed || !sold ? 0 : price;
@@ -615,7 +716,7 @@ function renderSummary() {
     if (!open) return header;
     return header + g.map((e,i) => {
     const value = groupValues[i];
-    return `<tr><td><strong>${esc(e.major)}</strong><small>${esc(e.sheet_title)}</small></td><td>${value.valid ? `${e.result.reserved} / ${e.rooms.length}` : `- / ${e.rooms.length}`}</td><td>${occupancyValueText(value)}</td><td>${money(e.price_amount)}</td><td>${value.revenue === null ? (value.valid ? "금액 미입력" : "집계 제외") : money(value.revenue)}</td><td>${badge(e)}<small class="operating-reason">${esc(operatingLabel(value))}</small></td><td><button class="icon-button" data-summary-edit="${e.key}" title="객실·금액 수정" aria-label="${esc(e.sheet_title)} 수정">${icon("pencil")}</button><button class="icon-button" data-summary-history="${e.key}" title="누적 현황" aria-label="${esc(e.sheet_title)} 누적 현황">${icon("chart-no-axes-combined")}</button><button class="icon-button" data-summary-collect="${e.key}" title="이 항목 재수집" aria-label="${esc(e.sheet_title)} 재수집" ${data.busy ? "disabled" : ""}>${icon("refresh-cw")}</button></td></tr>`;
+    return `<tr><td><strong>${esc(e.major)}</strong><small>${esc(e.sheet_title)}</small></td><td>${value.valid ? `${e.result.reserved} / ${e.result.total}` : `- / ${e.result?.physical_room_count ?? e.rooms.length}`}</td><td>${occupancyValueText(value)}</td><td>${money(e.price_amount)}</td><td>${value.revenue === null ? (value.valid ? "금액 미입력" : "집계 제외") : money(value.revenue)}</td><td>${badge(e)}<small class="operating-reason">${esc(operatingLabel(value))}</small></td><td><button class="icon-button" data-summary-edit="${e.key}" title="객실·금액 수정" aria-label="${esc(e.sheet_title)} 수정">${icon("pencil")}</button><button class="icon-button" data-summary-history="${e.key}" title="누적 현황" aria-label="${esc(e.sheet_title)} 누적 현황">${icon("chart-no-axes-combined")}</button><button class="icon-button" data-summary-collect="${e.key}" title="이 항목 재수집" aria-label="${esc(e.sheet_title)} 재수집" ${data.busy ? "disabled" : ""}>${icon("refresh-cw")}</button></td></tr>`;
   }).map((row,i)=>row + (g[i].rooms.length === 1 && g[i].rooms[0] === g[i].sheet_title ? "" : unitDetail(g[i], groupValues[i]))).join("");
   }).join("") || `<tr><td colspan="7">${empty(query ? "검색 결과가 없습니다" : "야영장을 추가해 주세요", "tent-tree")}</td></tr>`;
   $$("[data-summary-edit]").forEach(button => {
@@ -975,7 +1076,7 @@ function renderCatalog() {
       entries
         .map(
           (e) =>
-            `<tr data-key="${e.key}" class="${e.key === activeKey ? "selected-row" : ""}" tabindex="0" aria-label="${esc(e.major + " " + e.sheet_title)}"><td><input type="checkbox" data-select="${e.key}" ${selected.has(e.key) ? "checked" : ""} aria-label="${esc(e.sheet_title)} 선택"></td><td><span class="row-title">${esc(e.sheet_title || e.major)}</span><div class="row-sub"><span class="category">${esc(e.major)}</span><span>${esc(e.company_id)}</span>${e.region ? `<span>${esc(e.region)}</span>` : ""}</div></td><td><div class="counts">${e.result?.reserved ?? "-"} <span>/ ${e.result?.total ?? e.rooms.length}</span></div></td><td>${badge(e)}</td><td class="last-check">${formatTime(e.result?.checked_at)}</td></tr>`,
+            `<tr data-key="${e.key}" class="${e.key === activeKey ? "selected-row" : ""}" tabindex="0" aria-label="${esc(e.major + " " + e.sheet_title)}"><td><input type="checkbox" data-select="${e.key}" ${selected.has(e.key) ? "checked" : ""} aria-label="${esc(e.sheet_title)} 선택"></td><td><span class="row-title">${esc(e.sheet_title || e.major)}</span><div class="row-sub"><span class="category">${esc(e.major)}</span><span>${esc(e.company_id)}</span>${e.region ? `<span>${esc(e.region)}</span>` : ""}</div></td><td><div class="counts">${e.result?.reserved ?? "-"} <span>/ ${e.result?.total ?? e.result?.physical_room_count ?? e.rooms.length}</span></div></td><td>${badge(e)}</td><td class="last-check">${formatTime(e.result?.checked_at)}</td></tr>`,
         )
         .join("") ||
       `<tr><td colspan="5">${empty("해당 항목이 없습니다", "search")}</td></tr>`;
@@ -1654,7 +1755,9 @@ function openReviewApproval(entry, decisions, revision, rulesRevision) {
   renderPreview();
 }
 function reviewStage(e) {
-  return e.review_recollection_pending === true ? "saved" : reviewKind(e) || "inventory";
+  if (e.review_recollection_pending === true) return "saved";
+  return ["inventory", "pricing", "availability", "source"].includes(e.review_reason_type)
+    ? e.review_reason_type : reviewKind(e) || "inventory";
 }
 function reviewDiagnosis(e) {
   const r = e.result || {}, checks = r.room_checks || [];
@@ -1668,7 +1771,15 @@ function reviewDiagnosis(e) {
         ? "마감 객실은 사이트에서 금액이 숨겨질 수 있습니다. 확인한 객실별 단가를 DB에 저장한 뒤 일괄 재집계하세요."
         : "금액 범위·숙박 단위를 확인하세요. 확정할 수 있는 객실별 금액을 DB에 저장한 뒤 일괄 재집계하세요."};
   }
-  if (type === "availability") return {title: "마감 관측 · 실제 예약 미확인", action: "마감 표시는 휴무·판매 중지일 수도 있습니다. 선택 날짜의 실제 예약 여부가 확인될 때까지 통계에서 제외합니다."};
+  if (type === "availability") {
+    if (checks.some(check => ["restricted", "conflict"].includes(check.detail_availability))) {
+      return {title: "예약 상태 확인", action: r.status || "선택 날짜의 상품 상세에서 예약 제한과 판매 상태를 확인하세요."};
+    }
+    const raw = r.raw_observation;
+    const counts = Number.isInteger(raw?.closed) && Number.isInteger(raw?.confirmed_sold)
+      ? `마감 표시 ${raw.closed}개 · 명시적 매진 ${raw.confirmed_sold}개. ` : "";
+    return {title: "마감 관측 · 실제 예약 미확인", action: counts + "휴무·판매 중지 여부를 예약 원본에서 확인하세요. 실제 매진 근거가 확인될 때까지 통계에서 제외합니다."};
+  }
   if (type === "inventory") return {title: "객실 구성 확인", action: "예약 사이트의 개별 객실 수와 DB 목록을 대조하세요. 묶음 상품과 누락·중복을 확인하고 수정 내용을 저장하세요."};
   return null;
 }
@@ -1696,8 +1807,8 @@ function reviewSourceUrl(e) {
 function renderChanges() {
   if (!data) return;
   const all = reviewEntries(), entries = visibleReviews();
-  const signature = JSON.stringify([all.length, reviewFilter, $("#reviewSearch").value, $("#checkin").value, data.revision, data.busy,
-    entries.map(e => [e.key, reviewStage(e), e.proposal, e.result, e.items_checked_at, e.rules_revision, reviewDrafts.get(e.key)])]);
+  const signature = JSON.stringify([all.length, reviewFilter, $("#reviewMatchFilter").value, $("#reviewSearch").value, $("#checkin").value, data.revision, data.busy,
+    entries.map(e => [e.key, reviewStage(e), e.room_match, e.proposal, e.result, e.items_checked_at, e.rules_revision, reviewDrafts.get(e.key)])]);
   const oldResults = data.entries.filter(e => !e.archived && e.result && !confirmedClosure(e) && (e.result.counting_eligible === undefined || e.result.pricing_verified === undefined));
   $("#reviewMigration").classList.toggle("hidden", !oldResults.length);
   $("#reviewMigrationText").textContent = `이전 기준으로 수집한 ${oldResults.length}개 분류는 객실 수·금액 재검증이 필요합니다. 전체 수집을 한 번 실행하면 새 기준으로 검사하고, 남은 오류만 이곳에서 수정합니다.`;
@@ -1705,10 +1816,11 @@ function renderChanges() {
   const daily = data.daily_review_job;
   $("#dailyReview").classList.toggle("hidden", !daily);
   if (daily) $("#dailyReviewResult").textContent = daily.scheduled_date + " · " + changeReviewText(daily);
-  const counts = {all: all.length, inventory: 0, source: 0, saved: 0};
-  all.forEach(e => counts[reviewStage(e)]++);
+  const matching = all.filter(reviewMatchesListFilter);
+  const counts = {all: matching.length, inventory: 0, pricing: 0, availability: 0, source: 0, saved: 0};
+  matching.forEach(e => counts[reviewStage(e)]++);
   $$("[data-review-count]").forEach(el => el.textContent = counts[el.dataset.reviewCount]);
-  $("#proposalSummary").textContent = `점검 ${counts.inventory + counts.source}개 분류 · 수정 저장 ${counts.saved}개 분류 · 캠핑장 ${new Set(all.map(e => e.company_id || e.key)).size}곳 통계 제외`;
+  $("#proposalSummary").textContent = `점검 대상 ${all.length}개 분류 · 캠핑장 ${new Set(all.map(e => e.company_id || e.key)).size}곳 · 현재 표시 ${entries.length}개 분류`;
   updateReviewControls();
   if (signature === proposalSignature) return;
   proposalSignature = signature;
@@ -1718,10 +1830,17 @@ function renderChanges() {
     const r = e.result || {}, source = reviewKind(e) === "source";
     const pickRooms = !source && stage !== "saved" && proposalReady(e) && reviewItems(e).length > 0;
     const inventory = reviewInventory(e), diagnosis = reviewDiagnosis(e);
+    const match = selectedRoomMatch(e);
+    const ratePlans = Object.keys(r.duplicate_rate_plans || {}).length;
+    const excluded = match?.excluded_offers ?? (ratePlans + Object.keys(r.excluded_group_offers || {}).length);
+    const excludedLabel = excluded === ratePlans ? "연박 요금제" : "선택일 판매상품";
+    const expected = match?.expected ?? r.physical_room_count ?? e.rooms.length;
+    const prices = Number.isInteger(r.priced_rooms) ? `적용 단가 ${r.priced_rooms}/${expected}` : "적용 단가 미확인";
+    const guidance = stage === "saved" ? action : diagnosis || action;
     const title = [e.major, e.sheet_title].filter((name, i, names) => name && names.indexOf(name) === i).join(" / ");
-    const label = draft ? "저장 전 수정" : {saved: "수정 저장 · 재집계 대기", source: "점검 필요 · 집계 제외", inventory: "점검 필요 · 집계 제외"}[stage];
-    return `<article class="review-row" data-proposal="${e.key}"><div class="review-heading"><label class="review-select"><input type="checkbox" data-apply="${e.key}" aria-label="${esc(title)} 재수집 대상 선택" ${reviewSelected.has(e.key) ? "checked" : ""} ${data.busy ? "disabled" : ""}></label><div><strong>${esc(title)}</strong><small>DB 목록 ${e.rooms.length}개 · 객실 매칭 ${r.matched ?? 0}/${e.rooms.length} · 금액 확인 ${r.priced_rooms ?? 0}/${e.rooms.length} · 조회일 ${esc(r.date || "기록 없음")}</small></div><span class="badge ${stage === "saved" && !draft ? "ok" : "warn"}">${label}</span></div>
-      <div class="review-guidance">${diagnosis ? `<p class="review-diagnosis"><b>${esc(diagnosis.title)}</b> · ${esc(diagnosis.action)}</p>` : ""}<strong>${esc(action.title)}</strong><p>${esc(action.action)}</p>${inventory.grouped.length ? `<p class="review-inventory-warning">DB에 묶음 이름 ${inventory.grouped.length}개가 있습니다. 실제 개별 객실 ${inventory.count}개 후보를 확인해 주세요.</p>` : ""}${stage === "saved" && !e.review_recollection_attempted && r.status && r.status !== "정상" ? `<p>최근 미확인 사유: ${esc(r.status)}</p>` : ""}</div>
+    const label = draft ? "저장 전 수정" : stage === "saved" ? "수정 저장 · 재집계 대기" : "점검 필요 · 집계 제외";
+    return `<article class="review-row" data-proposal="${e.key}"><div class="review-heading"><label class="review-select"><input type="checkbox" data-apply="${e.key}" aria-label="${esc(title)} 재수집 대상 선택" ${reviewSelected.has(e.key) ? "checked" : ""} ${data.busy ? "disabled" : ""}></label><div><strong>${esc(title)}</strong><small>DB 목록 ${e.rooms.length}개${excluded ? ` · ${excludedLabel} ${esc(excluded)}개 제외` : ""} · ${esc(roomMatchText(e))} · ${esc(prices)} · 조회일 ${esc(r.date || "기록 없음")}</small></div><span class="badge ${stage === "saved" && !draft ? "ok" : "warn"}">${label}</span></div>
+      <div class="review-guidance"><strong>${esc(guidance.title)}</strong><p>${esc(guidance.action)}</p>${inventory.grouped.length ? `<p class="review-inventory-warning">DB에 묶음 이름 ${inventory.grouped.length}개가 있습니다. 실제 개별 객실 ${inventory.count}개 후보를 확인해 주세요.</p>` : ""}${stage === "saved" && !e.review_recollection_attempted && r.status && r.status !== "정상" ? `<p>최근 미확인 사유: ${esc(r.status)}</p>` : ""}</div>
       <div class="review-row-actions"><a class="text-link" href="${esc(reviewSourceUrl(e))}" target="_blank" rel="noopener">예약 사이트 확인 ${icon("external-link")}</a>
       ${pickRooms ? `<button data-review-items="${e.key}" ${data.busy ? "disabled" : ""}>${icon("list-checks")}수집 목록 적용</button>` : ""}
       <button class="primary" data-review-edit="${e.key}" ${data.busy ? "disabled" : ""}>${icon("pencil")}${draft ? "수정 이어서 저장" : "객실·금액 DB 수정"}</button>
@@ -1738,9 +1857,13 @@ function proposalReady(e) {
   return !!(reviewKind(e) === "inventory" && p?.changed && p.safe && p.verified_change === true && !p.error && !p.review?.length && p.proposed?.length
     && p.revision === data.revision && p.parser_version === data.parser_version);
 }
+function reviewMatchesListFilter(e) {
+  const filter = $("#reviewMatchFilter").value;
+  return !filter || filter === "all" || filter === (selectedRoomMatch(e)?.status || "unverified");
+}
 function visibleReviews() {
   const query = $("#reviewSearch").value.trim().toLocaleLowerCase();
-  return reviewEntries().filter(e => (reviewFilter === "all" || reviewStage(e) === reviewFilter)
+  return reviewEntries().filter(e => reviewMatchesListFilter(e) && (reviewFilter === "all" || reviewStage(e) === reviewFilter)
     && [e.major, e.sheet_title, e.company_id, ...e.rooms, ...reviewItems(e).map(item => item.title)].join(" ").toLocaleLowerCase().includes(query));
 }
 let reviewCollectionStarting = false, reviewSaving = false;
@@ -2070,6 +2193,7 @@ $("#applyAndCollect").onclick = guarded(() => {
   return recollectReviews(reviewBatchKeys(scope), scope);
 });
 $("#reviewSearch").oninput = () => { renderChanges(); icons(); };
+$("#reviewMatchFilter").onchange = () => { renderChanges(); icons(); };
 $("#reviewManual").onchange = () => { proposalSignature = ""; renderChanges(); icons(); };
 $$("[data-review-filter]").forEach(button => button.onclick = () => {
   reviewFilter = button.dataset.reviewFilter;

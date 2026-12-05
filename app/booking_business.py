@@ -27,6 +27,20 @@ def valid_counts(row):
             and 0 <= reserved <= total)
 
 
+def expected_room_count(rooms, result):
+    rates = result.get("duplicate_rate_plans") or {}
+    groups = result.get("excluded_group_offers") or {}
+    declared = result.get("physical_room_count")
+    if not rates and not groups and declared is None:
+        return len(rooms)
+    omitted = set(rates) | set(groups)
+    counted = set(rooms) - omitted
+    if (type(declared) is int and declared == len(counted) and omitted <= set(rooms)
+            and all(base in counted for base in rates.values())):
+        return declared
+    return None
+
+
 def counting_blocked(row):
     """Explicit verification failures also exclude plausible-looking old counts."""
     return (row.get("counting_eligible") is False

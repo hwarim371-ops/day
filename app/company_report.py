@@ -100,8 +100,9 @@ def _previous_booking_reference(entry, checkin):
 def _add_review_view(wb, state, protected):
     columns = ["업체번호", "캠핑장", "객실 분류", "조회일", "점검 유형", "등록 객실", "매칭 객실",
                "예약가능 관측", "마감 관측", "실제 매진 확인", "금액 확인 객실", "금액 미확인 객실명",
-               "원본에서 미확인 객실명", "현재 상태", "점검 사유", "다음 조치", "예약 원본", "과거 예약상품 참고(현재 미검증)"]
-    ws = _sheet(wb, "점검 목록", columns, [17, 30, 32, 15, 20, 12, 12, 15, 14, 16, 16, 48, 48, 28, 48, 62, 16, 24], protected)
+               "원본에서 미확인 객실명", "현재 상태", "점검 사유", "다음 조치", "예약 원본", "과거 예약상품 참고(현재 미검증)",
+               "객실 목록 판정", "날짜·상품 ID 대조 수", "대조 대상 수", "별도 판매상품 제외 수"]
+    ws = _sheet(wb, "점검 목록", columns, [17, 30, 32, 15, 20, 12, 12, 15, 14, 16, 16, 48, 48, 28, 48, 62, 16, 24, 24, 19, 14, 18], protected)
     ws["I1"].comment = Comment("예약마감 표시는 관측값이며 실제 예약 완료를 뜻하지 않습니다.", "Camping Insights")
     ws["J1"].comment = Comment("원본이 명시적으로 매진을 확인한 객실 수입니다. 근거가 기록되지 않으면 미확인으로 표시합니다.", "Camping Insights")
     labels = {"pricing": "금액 확인", "availability": "마감 원인 확인", "inventory": "객실 구성 확인", "source": "예약 원본 확인"}
@@ -139,8 +140,9 @@ def _add_review_view(wb, state, protected):
                     and closed is not None and raw["confirmed_sold"] <= closed) else (
             sum(c.get("sale_confirmed") is True and availability(c) == "closed" for c in matched_checks)
             if matched_checks and all(type(c.get("sale_confirmed")) is bool for c in matched_checks) else "미확인")
-        missing_price = [c["room"] for c in matched_checks if c.get("room") and (not _amount(c.get("price_amount")) or c.get("price_amount") == 0)]
-        missing_rooms = [c["room"] for c in checks if c.get("room") and c.get("matched") is not True]
+        identified = [c for c in checks if c.get("matched") is True or c.get("identity_item_key")]
+        missing_price = [c["room"] for c in identified if c.get("room") and (not _amount(c.get("price_amount")) or c.get("price_amount") == 0)]
+        missing_rooms = [c["room"] for c in checks if c.get("room") and c.get("matched") is not True and not c.get("identity_item_key")]
         if not checks:
             missing_rooms = r.get("missing_rooms") or []
         kind = _review_type(entry)
@@ -154,9 +156,13 @@ def _add_review_view(wb, state, protected):
             action = "선택 날짜 상품 상세 재조회 · 동별 단가 시트에서 객실별 조회 사유 확인"
         reason = (r.get("previous_status") if r.get("status") == "수정 저장 완료 · 재수집 대기" else r.get("status"))
         reason = reason or proposal.get("review_reason") or proposal.get("error") or "객실 DB 변경 확인 필요"
+        match = entry.get("room_match") or {}
+        match_label = {"matched": "객실 목록 일치", "partial": "일부 객실 일치", "quantity": "실물 수량 확인 필요",
+                       "unverified": "객실 목록 미확인"}.get(match.get("status"), "판정 기록 없음")
         _append(ws, [str(entry.get("company_id", "")), entry.get("major") or entry["sheet_title"], entry["sheet_title"],
                      day, labels[kind], len(entry.get("rooms", [])), r.get("matched"), available, closed, confirmed,
-                     r.get("priced_rooms"), "\n".join(missing_price), "\n".join(missing_rooms), status, reason, action, url, previous_url], (), ())
+                     r.get("priced_rooms"), "\n".join(missing_price), "\n".join(missing_rooms), status, reason, action, url, previous_url,
+                     match_label, match.get("matched"), match.get("expected"), match.get("excluded_offers")], (), ())
         for column in (12, 13, 14, 15, 16):
             ws.cell(ws._current_row, column).alignment = Alignment(vertical="top", wrap_text=True)
         for column, target in ((17, url), (18, previous_url)):
@@ -241,10 +247,22 @@ def add_company_views(wb, state, histories):
             observation = raw if ok else {"occupancy_evidence": "closed"} if explicit_closure else None
             sections.append((e["sheet_title"], [observation] if observation and r.get("date") == day else []))
             booked = set(r.get("reserved_rooms") or [])
-            identifiable = ok and (r["reserved"] in (0,len(e["rooms"])) or
+            physical_count = r["physical_room_count"] if r.get("physical_room_count") is not None else len(e["rooms"])
+            identifiable = ok and (r["reserved"] in (0,physical_count) or
                                    (len(booked)==r["reserved"] and booked.issubset(e["rooms"])))
             checks = {c.get("room"): c for c in r.get("room_checks", []) if isinstance(c, dict)}
             for room in e["rooms"]:
+                group_reason = ((r.get("excluded_group_offers") or {}).get(room)
+                                or (r.get("group_offer_reviews") or {}).get(room))
+                if group_reason:
+                    _append(detail, [str(cid), name, e["sheet_title"], room, None, r.get("date"),
+                                     group_reason, None, None, None, None, None], (), (5,8,10))
+                    continue
+                base_room = (r.get("duplicate_rate_plans") or {}).get(room)
+                if base_room:
+                    _append(detail, [str(cid), name, e["sheet_title"], room, None, r.get("date"),
+                                     "연박 요금제 · 객실 수 제외", None, base_room, None, None, None], (), (5,8,10))
+                    continue
                 check = checks.get(room, {})
                 price = check.get("price_amount")
                 if (not _amount(price) or price == 0
@@ -253,7 +271,7 @@ def add_company_views(wb, state, histories):
                 room_identifiable = (ok and check.get("matched") is True and type(check.get("reserved")) is bool
                                      if check else identifiable)
                 sold = room_identifiable and (check["reserved"] if check else
-                                               r["reserved"] == len(e["rooms"]) or room in booked)
+                                               r["reserved"] == physical_count or room in booked)
                 closed = ok and a.get("assumed_closed")
                 if pending:
                     status = "재집계 확인 필요" if e.get("review_recollection_attempted") else "재집계 대기"
