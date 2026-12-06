@@ -105,6 +105,78 @@ var BookingDeskEditor = (() => {
   function productAnchor(name, url, attribute) {
     return `<a ${attribute} href="${escape(url)}" target="_blank" rel="noopener noreferrer" aria-label="${escape(name)} 개별 예약상품 열기">${escape(name)}</a>`;
   }
+  function catalogRoom(entry, name) {
+    const review = entry.catalog_review;
+    if (!name || review?.verified !== true || !Array.isArray(review.rooms)) return null;
+    const rows = review.rooms.filter(row => row?.room_name === name);
+    return rows.length === 1 ? rows[0] : null;
+  }
+  function safeCatalogUrl(value, item) {
+    try {
+      const url = new URL(value);
+      if (url.protocol !== "https:" || url.username || url.password || url.port
+          || !["booking.naver.com","m.booking.naver.com","m.place.naver.com"].includes(url.hostname)) return "";
+      if (item) {
+        const product = String(item).replace(/^product:/, "");
+        if (!["booking.naver.com","m.booking.naver.com"].includes(url.hostname) ||
+            ![product, product.replace(/\/items\/\d+$/, "")].includes(url.pathname)) return "";
+      }
+      return url.href;
+    } catch {return "";}
+  }
+  function catalogStamp(value) {
+    if (typeof value !== "string") return "";
+    const simple = /^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d)(?::\d\d(?:\.\d+)?)?$/.exec(value);
+    if (simple) return simple[1] + " " + simple[2];
+    const time = new Date(value);
+    if (!Number.isFinite(time.getTime()) || !/(Z|[+-]\d\d:\d\d)$/.test(value)) return "";
+    return new Intl.DateTimeFormat("sv-SE",{timeZone:"Asia/Seoul",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}).format(time);
+  }
+  function catalogSummary(entry) {
+    const review = entry.catalog_review;
+    if (!review || typeof review !== "object") return "";
+    const metrics = [];
+    if (review.verified !== true) metrics.push("판매상품 원본 미확인");
+    for (const [key,label] of [["source_count","판매상품"],["registered_count","등록 객실"],["matched_count","상품 연결"],["priced_count","가격 확인"]]) {
+      if (key !== "registered_count" && review.verified !== true) continue;
+      if (Number.isSafeInteger(review[key]) && review[key] >= 0) metrics.push(label + " " + review[key] + "개");
+    }
+    if (review.verified === true && review.source_inventory_complete === false)
+      metrics.push(Number.isSafeInteger(review.unresolved_count) && review.unresolved_count > 0
+        ? "실물 수량 미확인 상품 " + review.unresolved_count + "개" : "실물 객실 수 미확인");
+    const link = safeCatalogUrl(review.source_url), stamp = catalogStamp(review.checked_at);
+    const rooms = review.verified === true && Array.isArray(review.rooms) ? review.rooms.filter(r => r && typeof r.title === "string") : [];
+    const list = rooms.length ? `<details data-desk-catalog-products><summary>원본 판매상품 ${rooms.length}개 보기</summary><ul>${rooms.map(row => {
+      const identity = /^product:(\/booking\/\d+\/bizes\/\d+\/items\/\d+)$/.exec(row.item_key);
+      const url = identity && safeCatalogUrl(link, row.item_key) ? "https://m.booking.naver.com" + identity[1] : "";
+      const price = Number.isSafeInteger(row.max_price) && row.max_price > 0 && row.price_evidence
+        ? "최고가 " + row.max_price.toLocaleString("ko-KR") + "원" : "가격 미확인";
+      const mapped = row.room_name ? "연결 " + row.room_name : "원장 연결 미확인";
+      return `<li>${url ? `<a href="${escape(url)}" target="_blank" rel="noopener noreferrer">${escape(row.title)}</a>` : escape(row.title)} · ${escape(mapped)} · ${escape(price)}${typeof row.price_evidence === "string" && row.price_evidence ? `<small>원본 표시 · ${escape(row.price_evidence)}</small>` : ""}</li>`;
+    }).join("")}</ul></details>` : "";
+    return `<div class="desk-catalog-summary" data-desk-catalog-summary><strong>AI 상품 원장</strong> ${escape(metrics.join(" · "))}${stamp ? " · 확인 " + escape(stamp) : ""}${link ? ` · <a href="${escape(link)}" target="_blank" rel="noopener noreferrer">판매상품 목록</a>` : ""}${review.needs_review && review.reason ? `<small>점검 사유 · ${escape(review.reason)}</small>` : ""}${list}</div>`;
+  }
+  function catalogRate(entry, name, check) {
+    if (!name || !entry.rooms?.includes(name)) return "";
+    const row = catalogRoom(entry, name), bound = entry.catalog_match?.rooms?.[name];
+    const proof = check?.catalog_price;
+    const ids = new Set([row?.item_key, bound?.source_checked_at && bound.item_key, check?.identity_item_key,
+      proof?.item_key].filter(Boolean));
+    if (ids.size !== 1) return "";
+    const [item] = ids;
+    if (!/^product:\/booking\/\d+\/bizes\/\d+\/items\/\d+$/.test(item)) return "";
+    const hasLatest = own(entry, "catalog_prices");
+    const stored = hasLatest ? entry.catalog_prices?.[item] : proof;
+    const isAmount = n => Number.isSafeInteger(n) && n > 0;
+    const source = safeCatalogUrl(stored?.source_url,item);
+    if (!source || !stored || stored.basis !== "catalog_high" || !isAmount(stored.amount) || stored.amount !== stored.max_amount
+        || !isAmount(stored.min_amount) || stored.min_amount > stored.amount || !catalogStamp(stored.checked_at)) {
+      return row ? "<small>AI 기준가 미확인</small>" : "";
+    }
+    const amount = stored.amount.toLocaleString("ko-KR");
+    const range = stored.min_amount < stored.amount ? stored.min_amount.toLocaleString("ko-KR") + "–" + amount + "원" : "";
+    return `<strong>${hasLatest ? "AI 기준가" : "집계 당시 AI 기준가"} ${amount}원</strong><small>원본 최고가${range ? " · " + range : ""} · ${escape(catalogStamp(stored.checked_at))}${source ? ` · <a href="${escape(source)}" target="_blank" rel="noopener noreferrer">가격 근거</a>` : ""}</small>`;
+  }
   function roomNameLinks(entry, name, check, day) {
     const next = nextNight(day), ranges = groupRanges(entry);
     let exact = "";
@@ -112,7 +184,8 @@ var BookingDeskEditor = (() => {
       const current = check && deskCheckedItem(entry, check, day, next);
       const catalogue = entry.catalog_match?.rooms?.[name];
       const verified = catalogue?.source_checked_at && nextNight(catalogue.checkin) ? catalogue.item_key : "";
-      if (!current || !verified || current === verified) exact = productUrl(current || verified, day, next);
+      const ids = new Set([current,verified,catalogRoom(entry,name)?.item_key].filter(Boolean));
+      if (ids.size === 1) exact = productUrl([...ids][0], day, next);
     } else if (!ranges.has(name)) {
       exact = productUrl(rangeProducts(entry, ranges).get(name), day, next);
     }
@@ -143,7 +216,9 @@ var BookingDeskEditor = (() => {
   function evidenceCell(check) {
     const o = observation(check);
     return `<span class="desk-room-observed desk-room-${o.tone}" title="${escape(o.note || o.label)}">${escape(o.label)}</span>
-      <span class="desk-room-quoted ${o.amount === null ? "desk-unquoted" : ""}">${o.amount === null ? "표시가 미확인" : "표시가 " + o.amount.toLocaleString("ko-KR") + "원"}</span>`;
+      <span class="desk-room-quoted ${o.amount === null ? "desk-unquoted" : ""}">${o.amount === null ? "표시가 미확인" : "표시가 " + o.amount.toLocaleString("ko-KR") + "원"}</span>` +
+      (check?.price_source === "catalog_high" && Number.isSafeInteger(check.price_amount) && check.price_amount > 0
+        ? `<small>선택일 적용 ${check.price_amount.toLocaleString("ko-KR")}원 · 원장 최고단가</small>` : "");
   }
   function nameCounts(rows) {
     const counts = new Map();
@@ -167,7 +242,7 @@ var BookingDeskEditor = (() => {
       <button type="button" data-desk-rename aria-label="${escape(row.name || index + "번째")} 객실명 수정" aria-expanded="${editing}" title="객실명 수정"><i data-lucide="pencil" aria-hidden="true"></i></button>
       </div>
       <div class="desk-room-source" data-desk-room-observation="${escape(sourceName)}">${evidenceCell(sourceName ? check : null)}</div>
-      <input data-desk-room-price aria-label="${index}번째 객실 직접 단가 (원)" aria-invalid="${invalidPrice(row.price)}" type="text" inputmode="numeric" value="${escape(row.price)}" placeholder="미입력" autocomplete="off">
+      <div class="desk-unit-rate"><input data-desk-room-price aria-label="${index}번째 객실 직접 단가 (원)" aria-invalid="${invalidPrice(row.price)}" type="text" inputmode="numeric" value="${escape(row.price)}" placeholder="미입력" autocomplete="off"><span data-desk-catalog-rate>${catalogRate(entry, sourceName, check)}</span></div>
       <button data-desk-remove type="button" class="desk-room-remove" aria-label="${index}번째 객실 목록에서 빼기" title="객실 목록에서 빼기">×</button>
     </div>`;
   }
@@ -200,6 +275,7 @@ var BookingDeskEditor = (() => {
     const html = `<section class="desk-editor" data-desk-editor="${escape(entry.key)}" aria-labelledby="${slug}">
       <header class="desk-edit-header"><h3 id="${slug}">${escape(entry.sheet_title)} <span>객실 편집</span></h3>
         ${link ? `<a href="${escape(link)}" target="_blank" rel="noopener noreferrer">예약 원본 열기 ↗</a>` : ""}</header>
+      ${catalogSummary(entry)}
       ${category?.capacity > 0 ? `<p class="desk-category-figures">선택일 분류 집계 · 저장 기준　예약 완료 <b>${category.reserved}/${category.capacity}실</b> · 예약률 <b>${(category.reservationRate * 100).toLocaleString("ko-KR", {maximumFractionDigits:1})}%</b> · 가동률 <b>${category.occupancyRate === null ? "미확인" : (category.occupancyRate * 100).toLocaleString("ko-KR", {maximumFractionDigits:1}) + "%"}</b></p>` : ""}
       ${issue ? `<div class="desk-edit-issue"><strong>점검 사유</strong><span>${escape(issue)}</span></div>` : ""}
       <fieldset class="desk-edit-fields" aria-describedby="${slug}-error" ${locked || entry.archived ? "disabled" : ""}>
@@ -266,6 +342,7 @@ var BookingDeskEditor = (() => {
           if (source.dataset.deskRoomObservation !== name) {
             source.dataset.deskRoomObservation = name;
             source.innerHTML = evidenceCell(checks.get(name));
+            input.closest(".desk-room-line").querySelector("[data-desk-catalog-rate]").innerHTML = catalogRate(entry,name,checks.get(name));
           }
         }
       });

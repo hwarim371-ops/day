@@ -1098,11 +1098,12 @@ function publishedAiSource(options = {}) {
   const h = harness(), date = '2026-12-06';
   h.setClock(date + 'T14:00:00+09:00');
   const id = requestId(), key = 'a'.repeat(20);
-  const start = h.context.uiRequest('/api/start',{kind:'collect',all:true,date,revision:h.state.revision,change_review:true,ai_monitor:true},id);
+  const start = h.context.uiRequest('/api/start',{kind:'catalog',all:true,revision:h.state.revision,ai_monitor:true},id);
   assert.equal(start.ok,true);
   assert.equal(h.context.uiRequest('/api/state').value.ai_monitor.state,'collecting');
   const bundle = options.bundle ? options.bundle(h) : h.bundle;
-  const outcome = {kind:'collect',date,state:'issues',completed:1,total:1,normal:0,issues:1,...options.outcome};
+  const catalog_review = {total:1,processed:1,normal:0,needs_review:1,unprocessed:0,changed_entries:0,verified_after_fix:0,prices_saved:2};
+  const outcome = {kind:'catalog',date:null,state:'issues',completed:1,total:1,normal:0,issues:1,catalog_review,...options.outcome};
   function commit(jobId, out, body = bundle) {
     const lease = h.claim(jobId).value.lease;
     assert.ok(lease);
@@ -1113,11 +1114,11 @@ function publishedAiSource(options = {}) {
   const base = h.props.get('CURRENT_MANIFEST_ID');
   const monitor = () => h.context.uiRequest('/api/state').value.ai_monitor;
   function receipt(keys=[key], changes={}, filename='codex-review-' + id + '.json') {
-    return h.context.jobsFolder_().createFile(filename,JSON.stringify({version:1,source_job_id:id,base_manifest:base,date,keys,checked:true,...changes}),'application/json');
+    return h.context.jobsFolder_().createFile(filename,JSON.stringify({version:2,source_job_id:id,base_manifest:base,kind:'catalog',keys,checked:true,...changes}),'application/json');
   }
   return {h,id,key,date,base,commit,monitor,receipt};
 }
-test('manual AI and 22h scheduled full collect await a bound review after verified publication; ordinary work opts out',() => {
+test('undated AI catalogs receive review while the nightly job measures dated bookings',() => {
   const {h,id,date,base,monitor}=publishedAiSource();
   assert.deepEqual([monitor().state, monitor().source_job_id, monitor().base_manifest],['waiting',id,base]);
   assert.equal(h.context.uiRequest('/api/job',{id}).value.ai_monitor_requested,true);
@@ -1125,11 +1126,51 @@ test('manual AI and 22h scheduled full collect await a bound review after verifi
   h.context.monitorAiReviewTimer_(); assert.equal(h.dispatchCount(),1);
   const ordinary=harness();ordinary.start();assert.equal(ordinary.context.uiRequest('/api/state').value.ai_monitor,null);
   const daily=harness();daily.setClock(date+'T22:00:01+09:00');daily.context.installDailyCollection();
-  const job=daily.context.scheduledDailyCollection_();assert.equal(daily.context.findJob_(job.job_id).payload.ai_monitor,true);
+  const job=daily.context.scheduledDailyCollection_();assert.equal(daily.context.findJob_(job.job_id).payload.ai_monitor,undefined);assert.equal(daily.context.findJob_(job.job_id).payload.date,date);
   assert.equal(daily.context.ScriptApp.getProjectTriggers().map(t=>t.getHandlerFunction()).join(),'scheduledDailyCollection_');
-  assert.equal(daily.context.readAiMonitor_().scheduled_date,date);assert.equal(monitor().scheduled_date,null);
+  assert.equal(daily.context.readAiMonitor_(),null);assert.equal(monitor().schema_type,'catalog');assert.equal(monitor().date,null);assert.equal(monitor().source_catalog.prices_saved,2);assert.equal(h.context.publicJob_(h.context.findJob_(id)).catalog_review.prices_saved,2);
   const unfinished=publishedAiSource({outcome:{completed:0}});
   assert.equal(unfinished.monitor().state,'failed');
+});
+test('partial catalog publication reports the counts and reason without dispatching a review', () => {
+  for (const [reason, label, count, state] of [
+    ['time_budget','수집 시간 한도',2,'issues'],
+    ['access_limited','예약 원본 접근 제한',1,'issues'],
+    ['stopped','사용자가 수집을 중지',0,'stopped']
+  ]) {
+    const summary = {total:3,processed:count,normal:0,needs_review:count,unprocessed:3-count,
+      changed_entries:count ? 1 : 0,verified_after_fix:0,prices_saved:count,defer_reason:reason};
+    const out = {state,total:3,completed:count,normal:0,issues:count,catalog_review:summary};
+    const x = publishedAiSource({outcome:out}), status = x.monitor();
+    assert.equal(status.state,'issues'); assert.equal(status.base_manifest,x.base);
+    assert.equal(status.source_catalog.defer_reason,reason);
+    for (const part of ['Drive에 수집 기록 저장','처리 '+count+'/3','미처리 '+(3-count)+'개',label]) assert.ok(status.message.includes(part));
+    assert.equal(x.h.context.uiRequest('/api/job',{id:x.id}).value.catalog_review.unprocessed,3-count);
+    x.receipt(); x.h.context.monitorAiReviewTimer_(); assert.equal(x.h.dispatchCount(),1);
+    // A property write failure after the commit leaves the timer to reconcile the stopped/partial job.
+    x.h.context.saveAiMonitor_(status,'collecting','저장 확인 중');
+    x.h.context.runAiMonitorTick_(); assert.equal(x.monitor().state,'issues'); assert.equal(x.monitor().base_manifest,x.base);
+  }
+  const h=harness(), id=requestId();
+  h.context.uiRequest('/api/start',{kind:'catalog',all:true,ai_monitor:true,revision:h.state.revision},id);
+  h.context.uiRequest('/api/stop',{});
+  h.advance(61000);
+  h.context.runAiMonitorTick_();
+  const stopped=h.context.readAiMonitor_();
+  assert.equal(stopped.state,'failed'); assert.equal(stopped.base_manifest,null);
+  assert.match(stopped.message,/저장 결과를 확인할 수 없습니다/);
+});
+test('partial Codex follow-up publication keeps the saved manifest and the unanswered reason', () => {
+  const x=publishedAiSource(); x.receipt(); x.h.context.monitorAiReviewTimer_();
+  const id=x.monitor().review_job_id;
+  const report={source_job_id:x.id,total:1,processed:0,normal:0,needs_review:0,unprocessed:1,
+    changed_entries:0,verified_after_fix:0,prices_saved:0,defer_reason:'time_budget'};
+  x.commit(id,{kind:'catalog',date:null,state:'issues',completed:0,total:1,normal:0,issues:0,ai_review:report,catalog_review:report});
+  const status=x.monitor();
+  assert.equal(status.state,'issues'); assert.equal(status.result.defer_reason,'time_budget');
+  assert.equal(status.result_manifest,x.h.props.get('CURRENT_MANIFEST_ID'));
+  assert.match(status.message,/처리 0\/1개 분류.*미처리 1개.*수집 시간 한도/);
+  x.h.context.monitorAiReviewTimer_(); assert.equal(x.h.dispatchCount(),2);
 });
 test('Codex receipt can verify zero changes without a write job or changing manifest; no extra daily trigger is installed',() => {
   const {h,base,monitor,receipt}=publishedAiSource();
@@ -1146,18 +1187,18 @@ test('AI correction only dispatches reviewed keys once and preserves published o
   assert.equal(monitor().state,'working');assert.equal(h.dispatchCount(),2);
   assert.equal(job.id,h.context.aiReviewId_(id));assert.equal(job.base_manifest,base);
   assert.equal(job.payload.source_job_id,id);assert.equal(job.payload.ai_review,true);assert.equal(job.payload.all,false);
-  assert.deepEqual([...job.payload.keys],[key]);assert.equal(job.payload.change_review,true);
+  assert.deepEqual([...job.payload.keys],[key]);assert.equal(job.kind,'catalog');assert.equal(job.payload.date,undefined);assert.equal(job.payload.change_review,undefined);
   h.context.monitorAiReviewTimer_();assert.equal(h.dispatchCount(),2);
-  const report={source_job_id:id,total:1,processed:1,normal:1,needs_review:0,unprocessed:0,changed_entries:1,verified_after_fix:1,
+  const report={source_job_id:id,total:1,processed:1,normal:1,needs_review:0,unprocessed:0,changed_entries:1,verified_after_fix:1,prices_saved:3,
     rows:[{key,outcome:'fixed_verified'}]};
-  commit(job.id,{kind:'collect',date,state:'completed',completed:1,total:1,normal:1,issues:0,ai_review:report});
+  commit(job.id,{kind:'catalog',date:null,state:'completed',completed:1,total:1,normal:1,issues:0,ai_review:report,catalog_review:report});
   const final=monitor();assert.equal(final.state,'completed');assert.equal(final.result.verified_after_fix,1);
   assert.equal(final.result_manifest,h.props.get('CURRENT_MANIFEST_ID'));assert.notEqual(final.result_manifest,base);
   h.context.monitorAiReviewTimer_();assert.equal(h.dispatchCount(),2);
   for (const partial of [{}, {source_job_id:requestId()}, {needs_review:1}, {verified_after_fix:2}]) {
     const x=publishedAiSource();x.receipt();x.h.context.monitorAiReviewTimer_();
     const invalid=Object.keys(partial).length===0?null:{...report,source_job_id:x.id,...partial};
-    x.commit(x.monitor().review_job_id,{kind:'collect',date:x.date,state:'completed',completed:1,total:1,normal:1,issues:0,ai_review:invalid});
+    x.commit(x.monitor().review_job_id,{kind:'catalog',date:null,state:'completed',completed:1,total:1,normal:1,issues:0,ai_review:invalid,catalog_review:report});
     assert.equal(x.monitor().state,'issues');
   }
 });
@@ -1197,22 +1238,48 @@ test('AI queue waits for other work without dispatch, expires, and the public AP
   expired.h.context.monitorAiReviewTimer_();assert.equal(expired.monitor().state,'failed');assert.equal(expired.h.dispatchCount(),1);
 });
 
-test('pending Codex ticket fences another manual request and lets the existing nightly schedule supersede it',() => {
+test('a dated full run preserves the reviewed undated catalog and a pending request is deduplicated',() => {
   const x=publishedAiSource();
-  const request={kind:'collect',all:true,date:x.date,revision:x.h.state.revision,ai_monitor:true};
+  const request={kind:'catalog',all:true,revision:x.h.state.revision,ai_monitor:true};
   assert.equal(x.h.context.uiRequest('/api/start',request,requestId()).ok,false);
   assert.equal(x.h.dispatchCount(),1);assert.equal(x.monitor().source_job_id,x.id);
   x.h.setClock(x.date+'T22:00:00+09:00');x.h.context.installDailyCollection();
   const daily=x.h.context.scheduledDailyCollection_();
-  assert.equal(x.h.dispatchCount(),2);assert.equal(x.monitor().source_job_id,daily.job_id);
-  assert.equal(x.monitor().superseded_review.source_job_id,x.id);
+  assert.equal(x.h.dispatchCount(),2);assert.equal(x.monitor().source_job_id,x.id);
+  x.commit(daily.job_id,{kind:'collect',date:x.date,state:'completed',total:1,completed:1,normal:1,issues:0});
+  const dailyManifest=x.h.props.get('CURRENT_MANIFEST_ID');
+  x.receipt();x.h.context.monitorAiReviewTimer_();
+  const review=x.h.context.findJob_(x.monitor().review_job_id);
+  assert.equal(review.kind,'catalog');assert.equal(review.base_manifest,dailyManifest);assert.equal(review.ai_receipt_manifest,x.base);
+  assert.equal(x.monitor().base_manifest,x.base);assert.equal(x.monitor().state,'working');
 });
 test('queued stopped manual AI source releases its pointer and reports failure without an open dashboard',() => {
   const h=harness(),date='2026-12-06';h.setClock(date+'T15:01:00+09:00');
-  const r=h.context.uiRequest('/api/start',{kind:'collect',all:true,date,revision:h.state.revision,ai_monitor:true},requestId());
+  const r=h.context.uiRequest('/api/start',{kind:'catalog',all:true,revision:h.state.revision,ai_monitor:true},requestId());
   assert.equal(r.ok,true);h.context.uiRequest('/api/stop',{});
   h.advance(61000);h.context.monitorAiReviewTimer_();
   assert.equal(h.props.has('ACTIVE_JOB_ID'),false);
   assert.equal(JSON.parse(h.props.get('AI_REVIEW_MONITOR')).state,'failed');
+});
+test('today-only full collection uses the Korean calendar across UTC midnight and preserves the dispatched date on retry',() => {
+  const h=harness(), id=requestId();
+  h.setClock('2026-12-05T15:10:00Z');
+  const payload={kind:'collect',all:true,today_only:true,date:'2026-11-12',revision:h.state.revision};
+  const first=h.context.uiRequest('/api/start',payload,id);
+  assert.equal(first.value.date,'2026-12-06');assert.equal(h.context.findJob_(id).payload.date,'2026-12-06');
+  h.advance(24*3600000);
+  assert.equal(h.context.uiRequest('/api/start',payload,id).value.date,'2026-12-06');
+  assert.equal(h.dispatchCount(),1);
+});
+test('catalog rejects dated, mixed or unsigned scopes; review cannot overwrite a changed unit ledger',() => {
+  for (const extra of [{date:'2026-12-06'},{date:null},{all:false},{change_review:true},{ai_monitor:false},{keys:['abc']},{today_only:true}]) {
+    const h=harness();
+    assert.equal(h.context.uiRequest('/api/start',{kind:'catalog',all:true,ai_monitor:true,revision:h.state.revision,...extra},requestId()).ok,false);
+    assert.equal(h.dispatchCount(),0);
+  }
+  const x=publishedAiSource(), data=JSON.parse(x.h.bundle), st=JSON.parse(Buffer.from(data['state.json']));
+  st.entries[0].unit_prices={A:80000};data['state.json']=[...Buffer.from(JSON.stringify(st))];
+  x.h.props.set('CURRENT_MANIFEST_ID',x.h.context.storeBundle_([...Buffer.from(JSON.stringify(data))],requestId(),{kind:'collect',state:'completed'},{}).id);
+  x.receipt();x.h.context.monitorAiReviewTimer_();assert.equal(x.monitor().state,'stale');
 });
 console.log(`${tests} Apps Script boundary tests passed (Google services mocked).`);

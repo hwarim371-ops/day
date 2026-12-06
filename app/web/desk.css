@@ -481,3 +481,8 @@ body {
 .desk-latest { color: var(--desk-green); margin: 0 0 10px; border: 0; padding: 2px 0; min-height: 26px; font-size: 12px; text-decoration: underline; text-underline-offset: 3px; }
 .desk-latest[hidden] { display: none; }
 .desk-tools:has(#connection[data-status="error"]) .desk-connection-dot { background: #f8a896; }
+
+.desk-catalog-alert { display: block; margin-top: 2px; color: #79500c; font-size: 11px; }
+
+.desk-collect-caption { display: grid; justify-items: start; gap: 1px; line-height: 1.15; }
+.desk-collect-caption small { font-size: 10px; font-weight: 500; line-height: 1.15; }

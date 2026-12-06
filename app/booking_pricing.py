@@ -1,13 +1,55 @@
 """Conservative nightly list-price extraction from matched accommodation cards."""
 import re
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
 
+from booking_catalog_source import catalog_merchant
 from room_classifier import classify
-from room_stays import BOOKING_CLOSED_LABELS, CONFIRMED_SALE_LABELS, stay_length
+from room_stays import BOOKING_CLOSED_LABELS, BOOKING_ITEM, CONFIRMED_SALE_LABELS, dated_item_url, stay_length
 
 NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
 PRICE_LINE = re.compile(
     rf"({NUMBER})\s*(?:원\s*)?(?:[~～–-]\s*({NUMBER})\s*)?원"
     r"(?:\s*(?:Npay|네이버페이)\s*\+?)?", re.I)
+
+PRICE_SOURCE_LABELS = {
+    "manual": "DB 직접 입력",
+    "catalog_high": "날짜 없는 해당 객실 상품 최고 기준단가",
+    "selected_date": "선택 날짜 예약 원본",
+}
+KST = timezone(timedelta(hours=9))
+
+
+def apply_catalog_rates(checks, records, checkin):
+    """Attach the room's saved estimate basis to its newly verified dated receipt."""
+    if not records or not isinstance(checkin, date) or checkin == date.max:
+        return
+    identities = Counter(check.get("identity_item_key") for check in checks)
+    for check in checks:
+        identity = check.get("identity_item_key")
+        record = records.get(identity)
+        if (not isinstance(record, dict) or check.get("matched") is not True or identities[identity] != 1
+                or not dated_item_url(check.get("source_url"), identity, checkin)):
+            continue
+        low, high = record.get("min_amount"), record.get("max_amount")
+        if (record.get("basis") != "catalog_high" or type(low) is not int or type(high) is not int
+                or not 0 < low <= high <= 100_000_000 or type(record.get("amount")) is not int or record["amount"] != high
+                or not isinstance(record.get("title"), str) or not record["title"].strip()):
+            continue
+        merchant = BOOKING_ITEM.fullmatch(identity).group(1)
+        if catalog_merchant(record.get("source_url")) != merchant or record.get("merchant_path", merchant) != merchant:
+            continue
+        try:
+            stamp = datetime.fromisoformat(record["checked_at"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if stamp.tzinfo is None or stamp.astimezone(KST).date() > checkin:
+            continue
+        check["catalog_price"] = {**record, "item_key": identity}
+        if check.get("price_source") != "manual":
+            check.update(price_amount=high, price_source="catalog_high", price_issue=None)
+            if check.get("issue") in PRICE_ISSUE_LABELS.values():
+                check["issue"] = ""
 
 
 def nightly_max(card, *, confirmed_room=False):

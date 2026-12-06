@@ -174,7 +174,8 @@ function summaryJob_(id, manifest) {
 }
 function publicJob_(job) {
   if (!job) return {state: 'idle', message: '대기 중', total: 0, completed: 0, logs: []};
-  return {id: job.id, kind: job.kind, state: job.state, date: job.payload.date,
+  return {id: job.id, kind: job.kind, state: job.state, date: job.payload.date || null,
+    catalog_review: job.catalog_review || null,
     scheduled_date: job.scheduled_date || null, retry_count: job.retry_count || 0,
     change_review_requested: job.payload.change_review === true, change_review: job.change_review || null,
     ai_monitor_requested: job.payload.ai_monitor === true, ai_review_requested: job.payload.ai_review === true,
@@ -443,7 +444,7 @@ function uiRequest(path, payload, requestId) {
       }
       const routes = {'/api/start': payload && payload.kind, '/api/apply': 'apply', '/api/archive': 'archive', '/api/hold': 'hold', '/api/room-rules': 'room-rules', '/api/approve-review': 'approve-review', '/api/business-refresh': 'business-refresh'};
       const kind = routes[path];
-      if (!['collect', 'scan', 'discover', 'verify', 'apply', 'archive', 'hold', 'room-rules', 'approve-review', 'business-refresh'].includes(kind)) throw new Error('알 수 없는 요청');
+      if (!['collect', 'catalog', 'scan', 'discover', 'verify', 'apply', 'archive', 'hold', 'room-rules', 'approve-review', 'business-refresh'].includes(kind)) throw new Error('알 수 없는 요청');
       return dispatch_(kind, payload, requestId);
     });
     return {ok: true, value: value};
@@ -469,19 +470,34 @@ function dispatch_(kind, payload, requestId, origin) {
     throw new Error('일괄 저장 요청이 올바르지 않습니다.');
   if (payload.ai_review === true && (!origin || !origin.ai_receipt || origin.ai_source_manifest !== setting_('CURRENT_MANIFEST_ID')))
     throw new Error('Codex 원본 점검 파일이 승인된 작업만 재수집할 수 있습니다.');
-  if (payload.ai_monitor === true && (kind !== 'collect' || payload.all !== true || payload.ai_review === true ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(payload.date || ''))) throw new Error('AI 자동 점검에는 날짜가 지정된 전체 수집이 필요합니다.');
   const existing = findJob_(requestId);
+  if (payload.today_only === true) {
+    if (kind !== 'collect' || payload.all !== true || payload.review_all || payload.review_batch || payload.ai_monitor || payload.ai_review)
+      throw new Error('오늘 전체 수집 범위를 다시 확인해 주세요.');
+    const day = existing && existing.payload.today_only ? existing.payload.date
+      : Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd');
+    payload = {...payload, date:day};
+  }
+  const recovery = origin && origin.retry_of;
+  if (payload.ai_monitor === true && (payload.all !== true || payload.ai_review === true || (kind !== 'catalog' && !(recovery && kind === 'collect'))))
+    throw new Error('새 화면의 AI 자동 수집에서 날짜 없는 사이트·단가 목록을 요청해 주세요.');
+  if (kind === 'catalog' && (Object.prototype.hasOwnProperty.call(payload, 'date') || payload.change_review || payload.review_all
+      || payload.review_batch || !((payload.ai_monitor === true && payload.all === true && !payload.keys)
+        || (payload.ai_review === true && payload.all === false && Array.isArray(payload.keys) && payload.keys.length))))
+    throw new Error('AI 자동 수집은 날짜를 선택하지 않고 사이트 목록과 기준 단가를 확인합니다.');
   if (existing) {
     if (existing.kind !== kind || JSON.stringify(existing.payload) !== JSON.stringify(payload)) throw new Error('중복 요청 내용이 다릅니다.');
     if (existing.state === 'failed') throw new Error(existing.message);
-    return {job_id: existing.id, queued: true};
+    return {job_id: existing.id, queued: true, ...(payload.today_only ? {date:payload.date} : {})};
   }
   if (payload.ai_monitor === true && !origin) {
     const old = readAiMonitor_();
     if (pendingAiMonitor_(old)) {
-      if (old.expires_at <= Date.now()) saveAiMonitor_(old,'failed','이전 점검 확인 기한이 지났습니다.');
-      else if (old.state === 'waiting' && old.base_manifest !== setting_('CURRENT_MANIFEST_ID'))
+      if (old.state === 'waiting' && old.schema_type !== 'catalog')
+        saveAiMonitor_(old,'stale','날짜 지정 AI 점검을 마치고 날짜 없는 사이트·단가 수집으로 전환합니다.');
+      else if (old.expires_at <= Date.now()) saveAiMonitor_(old,'failed','이전 점검 확인 기한이 지났습니다.');
+      else if (old.state === 'waiting' && old.base_manifest !== setting_('CURRENT_MANIFEST_ID') &&
+          !(old.schema_type === 'catalog' && (current_().outcome || {}).kind === 'collect'))
         saveAiMonitor_(old,'stale','새 원장이 저장되어 이전 점검을 종료했습니다.');
       else throw new Error('요청한 AI 점검이 진행 중입니다. 운영 현황에서 진행 상태를 확인해 주세요.');
     }
@@ -515,7 +531,7 @@ function dispatch_(kind, payload, requestId, origin) {
     if (payload.all === true || !state.entries.some(e => !e.archived && !e.held && e.review_recollection_pending === true && requested.has(e.key))) {
       throw new Error('저장 후 재수집을 기다리는 항목이 없습니다. 목록을 새로고침해 주세요.');
     }
-  } else if (['collect', 'scan'].includes(kind)) {
+  } else if (['collect', 'catalog', 'scan'].includes(kind)) {
     const keys = state.entries.filter(e => !e.archived && !e.held).map(e => e.key);
     if (payload.all === true && !keys.length) throw new Error('수집할 활성 업체가 없습니다.');
     if (payload.all !== true && (!Array.isArray(payload.keys) || !payload.keys.length || payload.keys.some(k => !keys.includes(k)))) throw new Error('수집할 항목을 선택해 주세요.');
@@ -534,6 +550,7 @@ function dispatch_(kind, payload, requestId, origin) {
     if (origin.ai_receipt) {
       job.ai_receipt = origin.ai_receipt;
       job.ai_source_manifest = origin.ai_source_manifest;
+      job.ai_receipt_manifest = origin.ai_receipt_manifest || origin.ai_source_manifest;
     }
     if (job.retry_of) {
       job.message = '수집 시작 전 실패 자동복구 1/1 · GitHub 실행 대기 중';
@@ -546,8 +563,8 @@ function dispatch_(kind, payload, requestId, origin) {
   if (payload.ai_monitor === true) startAiMonitor_(job);
   if (payload.ai_review === true) {
     const monitor = readAiMonitor_();
-    if (monitor && monitor.source_job_id === payload.source_job_id && monitor.base_manifest === job.base_manifest)
-      saveAiMonitor_(monitor,'working','Codex가 지정한 분류의 예약 원본을 다시 확인합니다.',
+    if (monitor && monitor.source_job_id === payload.source_job_id && monitor.base_manifest === (job.ai_receipt_manifest || job.base_manifest))
+      saveAiMonitor_(monitor,'working', kind === 'catalog' ? 'Codex가 선택한 사이트 목록과 표시 최고가를 재검증합니다.' : 'Codex가 지정한 분류의 예약 원본을 다시 확인합니다.',
         {review_job_id:job.id, target_count:payload.keys.length, receipt_file:job.ai_receipt});
   }
   props_().setProperty('ACTIVE_JOB_ID', job.id);
@@ -583,7 +600,7 @@ function dispatch_(kind, payload, requestId, origin) {
       saveJob_(job);
     } else throw error;
   }
-  return {job_id: job.id, queued: true};
+  return {job_id: job.id, queued: true, ...(payload.today_only ? {date:payload.date} : {})};
 }
 
 function installDailyCollection() {
@@ -638,7 +655,7 @@ function scheduledDailyCollection_() {
     if (active && !TERMINAL.includes(active.state)) return;
     const state = json_(current_().files['state.json']);
     if (!state.entries.some(e => !e.archived && !e.held)) return;
-    const result = dispatch_('collect', {kind: 'collect', date: date, all: true, change_review: true, ai_monitor:true, revision: state.revision}, id, {scheduled_date: date});
+    const result = dispatch_('collect', {kind: 'collect', date: date, all: true, change_review: true, revision: state.revision}, id, {scheduled_date: date});
     props_().setProperty('DAILY_COLLECTION_DATE', date);
     return result;
   });
@@ -709,7 +726,7 @@ function monitorActiveJob_() {
 // Only a confirmed ended runner that never started work may be replaced, once.
 function retryUnstartedJob_(job, run) {
   const today = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd');
-  if (job.kind !== 'collect' || job.payload.date !== today || job.worker_started || job.stopRequested
+  if (!['collect','catalog'].includes(job.kind) || (job.kind === 'collect' ? job.payload.date : job.started_at.slice(0,10)) !== today || job.worker_started || job.stopRequested
       || (job.retry_count || 0) >= 1 || !['failed', 'interrupted'].includes(job.state)
       || !['failure', 'timed_out'].includes(run.conclusion)
       || (job.startup_failure_code && !STARTUP_RETRY_CODES.includes(job.startup_failure_code))
@@ -720,8 +737,8 @@ function retryUnstartedJob_(job, run) {
   job.logs = (job.logs || []).concat([{time: iso_(), text: '객실 수집 전 실패 확인 · 자동복구 1/1 요청'}]).slice(-150);
   job.retry_job_id = id;
   saveJob_(job);
-  dispatch_('collect', job.payload, id, {retry_count: 1, retry_of: job.id, scheduled_date: job.scheduled_date,
-    ai_receipt:job.ai_receipt, ai_source_manifest:job.ai_source_manifest});
+  dispatch_(job.kind, job.payload, id, {retry_count: 1, retry_of: job.id, scheduled_date: job.scheduled_date,
+    ai_receipt:job.ai_receipt, ai_source_manifest:job.ai_source_manifest, ai_receipt_manifest:job.ai_receipt_manifest});
 }
 
 function decode_(body) {
@@ -781,6 +798,10 @@ function progress_(job, progress, published) {
       job.unpublished_review = {pending: report.pending, collection_failed: report.collection_failed};
     }
   }
+  if (published && job.kind === 'catalog' && progress.kind === 'catalog' && progress.date == null) {
+    const summary = catalogSummary_(progress);
+    if (summary) job.catalog_review = summary;
+  }
   const audit = progress.ai_review;
   const counts = ['total', 'processed', 'normal', 'needs_review', 'unprocessed', 'changed_entries', 'verified_after_fix'];
   if (published && audit && job.payload.ai_review === true && audit.source_job_id === job.payload.source_job_id
@@ -819,7 +840,7 @@ function worker_(payload, nonce, context) {
     job.execution = payload.execution;
     job.startup_failure_code = code;
     failJob_(job, '수집 시작 전 Google 연결 복구에 실패했습니다. 객실 수집은 시작하지 않았으며 이전 자료를 유지합니다. [' + code + '; claim]');
-    if (job.kind === 'collect' && !job.retry_count && STARTUP_RETRY_CODES.includes(code))
+    if (['collect','catalog'].includes(job.kind) && !job.retry_count && STARTUP_RETRY_CODES.includes(code))
       props_().setProperty('STARTUP_RETRY_JOB_ID', job.id);
     return {recorded: true};
   }
@@ -990,8 +1011,9 @@ function startAiMonitor_(job) {
   const previous = readAiMonitor_();
   const earlier = pendingAiMonitor_(previous) && previous.source_job_id !== job.id && previous.source_job_id !== job.retry_of
     ? {source_job_id:previous.source_job_id, date:previous.date, state:'stale', message:'새 정기 전체 수집이 이전 원본의 점검을 대체했습니다.'} : null;
-  return saveAiMonitor_({}, 'collecting', '전체 수집 결과를 기다리고 있습니다.', {
-    superseded_review:earlier, source_job_id: job.id, review_job_id: null, base_manifest: null, date: job.payload.date,
+  return saveAiMonitor_({}, 'collecting', job.kind === 'catalog' ? '날짜 없는 예약 사이트 목록과 표시 단가를 수집합니다.' : '전체 수집 결과를 기다리고 있습니다.', {
+    schema_type:job.kind,
+    superseded_review:earlier, source_job_id: job.id, review_job_id: null, base_manifest: null, date: job.payload.date || null,
     scheduled_date:job.scheduled_date || null,
     target_count: 0, expires_at: Date.now() + 26 * 3600000
   });
@@ -1021,18 +1043,46 @@ function monitorAiReviewTimer_() {
     });
   }
 }
-function completedAiSource_(job, manifest) {
-  const out = manifest.outcome || {};
-  return job && job.kind === 'collect' && job.payload.all === true && manifest.job_id === job.id
-    && ['completed', 'issues'].includes(job.state) && job.state === out.state && out.kind === 'collect'
-    && job.payload.date === out.date && Number.isSafeInteger(out.total) && out.total > 0 && out.total === out.completed;
+function catalogSummary_(out) {
+  const report = out.catalog_review;
+  const fields = ['total','processed','normal','needs_review','unprocessed','changed_entries','verified_after_fix','prices_saved'];
+  if (!report || !fields.every(k => Number.isSafeInteger(report[k]) && report[k] >= 0)
+      || report.total !== out.total || report.processed !== out.completed || report.normal !== out.normal
+      || report.needs_review !== out.issues || report.processed + report.unprocessed !== report.total
+      || report.normal + report.needs_review !== report.processed || report.changed_entries > report.processed
+      || report.processed === 0 && report.prices_saved !== 0
+      || report.verified_after_fix > Math.min(report.normal,report.changed_entries)) return null;
+  const summary = Object.fromEntries(fields.map(k => [k, report[k]]));
+  if (report.unprocessed && ['time_budget','access_limited','stopped','interrupted'].includes(report.defer_reason))
+    summary.defer_reason = report.defer_reason;
+  return summary;
+}
+function incompleteCatalogMessage_(summary, stopped) {
+  const reasons = {time_budget:'수집 시간 한도 도달', access_limited:'예약 원본 접근 제한',
+    stopped:'사용자가 수집을 중지함', interrupted:'수집 실행 중단'};
+  const reason = stopped ? reasons.stopped : reasons[summary.defer_reason] || '미처리 사유 미확인';
+  return 'Drive에 수집 기록 저장 · 처리 ' + summary.processed + '/' + summary.total + '개 분류 · 정상 '
+    + summary.normal + '개 · 확인 필요 ' + summary.needs_review + '개 · 미처리 ' + summary.unprocessed
+    + '개 · 기준 단가 ' + summary.prices_saved + '건 저장 · ' + reason;
 }
 function waitForAiReceipt_(monitor, job, manifestId, manifest) {
-  if (!completedAiSource_(job, manifest))
-    return saveAiMonitor_(monitor, 'failed', '전체 처리·Drive 저장을 확인할 수 없어 점검을 시작하지 않았습니다.');
-  return saveAiMonitor_(monitor, 'waiting', '수집 결과가 저장됐습니다. Codex의 원본 점검 결과를 기다립니다.', {
-    base_manifest: manifestId, source_total: manifest.outcome.total, source_issues: Number.isSafeInteger(manifest.outcome.issues) ? manifest.outcome.issues : null,
-    expires_at: Date.now() + 24 * 3600000
+  const out = manifest.outcome || {}, catalog = job && job.kind === 'catalog' ? catalogSummary_(out) : null;
+  if (!job || job.id !== monitor.source_job_id || job.payload.ai_monitor !== true || job.payload.all !== true
+      || manifest.job_id !== job.id || !manifestId || out.kind !== job.kind || job.state !== out.state
+      || !Number.isSafeInteger(out.total) || out.total <= 0
+      || (job.kind === 'catalog' ? !['completed','issues','stopped'].includes(out.state)
+        || !catalog || job.payload.date != null || out.date != null
+        : job.kind !== 'collect' || !['completed','issues'].includes(out.state) || !job.payload.date
+        || job.payload.date !== out.date || out.completed !== out.total))
+    return saveAiMonitor_(monitor, 'failed', '원본 작업과 저장 스냅샷의 처리 결과를 대조할 수 없습니다.');
+  if (catalog && (catalog.unprocessed || out.state === 'stopped'))
+    return saveAiMonitor_(monitor, 'issues', incompleteCatalogMessage_(catalog, out.state === 'stopped'),
+      {base_manifest:manifestId, source_total:out.total, source_issues:out.issues, source_catalog:catalog});
+  const message = catalog ? '사이트 목록 확인 · 기준 단가 ' + catalog.prices_saved + '건 저장 · Codex 점검 대기'
+    : '수집 결과가 저장됐습니다. Codex의 원본 점검 결과를 기다립니다.';
+  return saveAiMonitor_(monitor, 'waiting', message, {
+    base_manifest: manifestId, source_total: manifest.outcome.total, source_issues: manifest.outcome.issues,
+    source_catalog: catalog, expires_at: Date.now() + 24 * 3600000
   });
 }
 function aiReceipt_(monitor) {
@@ -1051,13 +1101,13 @@ function aiReceipt_(monitor) {
     if (!(error instanceof SyntaxError)) throw error;
     throw bridgeError_('INVALID_AI_RECEIPT', '점검 파일 JSON을 해석할 수 없습니다.');
   }
-  const fields = ['version', 'source_job_id', 'base_manifest', 'date', 'keys', 'checked'];
+  const fields = ['version', 'source_job_id', 'base_manifest', 'kind', 'keys', 'checked'];
   if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt) || Object.keys(receipt).some(k => !fields.includes(k))
-      || receipt.version !== 1 || receipt.checked !== true || receipt.source_job_id !== monitor.source_job_id
-      || receipt.base_manifest !== monitor.base_manifest || receipt.date !== monitor.date
+      || receipt.version !== 2 || receipt.checked !== true || receipt.source_job_id !== monitor.source_job_id
+      || receipt.base_manifest !== monitor.base_manifest || receipt.kind !== 'catalog'
       || !Array.isArray(receipt.keys) || receipt.keys.length > 1000 || !receipt.keys.every(k => typeof k === 'string' && /^[a-f0-9]{20}$/.test(k))
       || new Set(receipt.keys).size !== receipt.keys.length)
-    throw bridgeError_('INVALID_AI_RECEIPT', '원본 작업·날짜·점검 대상 또는 파일 형식이 일치하지 않습니다.');
+    throw bridgeError_('INVALID_AI_RECEIPT', '상품 원장 수집 기록·점검 대상 또는 파일 형식이 일치하지 않습니다.');
   return {keys: receipt.keys, id: file.getId()};
 }
 function aiReviewId_(sourceId) {
@@ -1066,28 +1116,55 @@ function aiReviewId_(sourceId) {
 }
 function aiOutcome_(monitor, job, manifest) {
   const out = manifest.outcome || {}, report = out.ai_review;
-  if (manifest.job_id !== job.id || out.kind !== 'collect' || out.date !== monitor.date ||
-      !['completed','issues'].includes(out.state) || out.state !== job.state || !report || report.source_job_id !== monitor.source_job_id ||
+  const catalog = monitor.schema_type === 'catalog';
+  const catalogSummary = catalog ? catalogSummary_(out) : null;
+  if (manifest.job_id !== job.id || out.kind !== (catalog ? 'catalog' : 'collect') || job.kind !== out.kind
+      || (catalog ? out.date != null || !catalogSummary : out.date !== monitor.date)
+      || !(['completed','issues'].includes(out.state) || catalog && out.state === 'stopped')
+      || out.state !== job.state || !report || report.source_job_id !== monitor.source_job_id ||
       !['total','processed','normal','needs_review','unprocessed','changed_entries','verified_after_fix'].every(k => Number.isSafeInteger(report[k]) && report[k] >= 0)
       || report.total !== monitor.target_count || out.total !== report.total || out.completed !== report.processed
       || report.processed + report.unprocessed !== report.total || report.normal + report.needs_review !== report.processed
       || report.normal !== out.normal || report.needs_review !== out.issues || report.changed_entries > report.processed
-      || report.verified_after_fix > Math.min(report.normal,report.changed_entries))
+      || report.verified_after_fix > Math.min(report.normal,report.changed_entries)
+      || catalog && (catalogSummary.changed_entries !== report.changed_entries || catalogSummary.verified_after_fix !== report.verified_after_fix))
     return saveAiMonitor_(monitor, 'issues', '재수집된 원본과 작업별 수정 결과를 확인할 수 없습니다.');
   const summary = {};
   for (const key of ['total','processed','normal','needs_review','unprocessed','changed_entries','verified_after_fix']) summary[key] = report[key];
+  if (catalog) {
+    summary.prices_saved = catalogSummary.prices_saved;
+    if (catalogSummary.defer_reason) summary.defer_reason = catalogSummary.defer_reason;
+    if (catalogSummary.unprocessed || out.state === 'stopped')
+      return saveAiMonitor_(monitor,'issues','Codex 점검 후 ' + incompleteCatalogMessage_(catalogSummary, out.state === 'stopped')
+        + ' · 원장 수정 ' + report.changed_entries + '개', {result:summary, result_manifest:setting_('CURRENT_MANIFEST_ID')});
+  }
   return saveAiMonitor_(monitor, report.needs_review || report.unprocessed || out.state === 'issues' ? 'issues' : 'completed',
     'Codex 점검 후 재수집 · 처리 ' + report.processed + '/' + report.total + ' · 정상 ' + report.normal
-    + ' · 원장 수정 ' + report.changed_entries + ' · 확인 필요 ' + report.needs_review, {result:summary, result_manifest:setting_('CURRENT_MANIFEST_ID')});
+    + ' · 원장 수정 ' + report.changed_entries + (catalog ? ' · 기준 단가 저장 ' + summary.prices_saved + '건' : '') + ' · 확인 필요 ' + report.needs_review, {result:summary, result_manifest:setting_('CURRENT_MANIFEST_ID')});
 }
 function runAiMonitorTick_() {
   // A transient review-inbox/Drive fault cannot stop the regular collection or its startup recovery.
   try { return locked_(() => aiMonitorTick_()); }
   catch (error) { console.error(JSON.stringify({event:'ai_review_monitor_deferred', code:error.bridgeCode || 'SERVICE_TEMPORARY'})); }
 }
+// A daily booking observation can be published while Codex reviews a catalog.
+// Reuse the review only while the registered units, prices, rules and source receipts still match.
+function sameCatalogLedger_(now, original) {
+  if (!original.revision || now.revision !== original.revision || !Array.isArray(now.entries)
+      || !Array.isArray(original.entries) || now.entries.length !== original.entries.length) return false;
+  const fields = ['company_id','sheet_title','rooms','archived','held','room_authority','rules_revision',
+    'unit_prices','price_amount','price_policy','catalog_review','catalog_prices'];
+  const previous = new Map(original.entries.map(e => [e.key,e]));
+  return now.entries.every(e => {
+    const old = previous.get(e.key);
+    return old && fields.every(k => JSON.stringify(e[k]) === JSON.stringify(old[k]));
+  });
+}
 function aiMonitorTick_() {
   const monitor = readAiMonitor_();
   if (!pendingAiMonitor_(monitor)) return;
+  if (monitor.state === 'waiting' && monitor.schema_type !== 'catalog')
+    return saveAiMonitor_(monitor,'stale','이전 버전의 날짜 지정 검토가 종료됐습니다. AI 자동 수집으로 사이트·단가를 점검하세요.');
   if (monitor.expires_at <= Date.now())
     return saveAiMonitor_(monitor, 'failed', '점검 결과 확인 기한이 지났습니다. 수집 기록에서 마지막 작업을 확인하세요.');
   const props = props_(), manifestId = setting_('CURRENT_MANIFEST_ID');
@@ -1103,25 +1180,30 @@ function aiMonitorTick_() {
       }
     }
     const job = findJob_(id);
-    if (!job || !['completed','issues'].includes(job.state)) {
+    const stoppedCatalog = job && job.kind === 'catalog' && job.state === 'stopped';
+    if (!job || !(['completed','issues'].includes(job.state) || stoppedCatalog)) {
       const reason = job && job.message || '작업기록을 확인할 수 없습니다.';
       return saveAiMonitor_(monitor, 'failed', String(reason).slice(0,400));
     }
     const manifest = manifest_(manifestId);
-    if (manifest.job_id !== id) return saveAiMonitor_(monitor, 'stale', '더 최근 원장이 저장되어 이전 원본의 점검을 종료했습니다.');
+    if (manifest.job_id !== id) {
+      if (stoppedCatalog) return saveAiMonitor_(monitor,'failed','수집이 중지됐습니다. 현재 Drive 스냅샷에서 이 작업의 저장 결과를 확인할 수 없습니다.');
+      return saveAiMonitor_(monitor, 'stale', '더 최근 원장이 저장되어 이전 원본의 점검을 종료했습니다.');
+    }
     return monitor.state === 'collecting' ? waitForAiReceipt_(monitor,job,manifestId,manifest) : aiOutcome_(monitor,job,manifest);
   }
   if (monitor.base_manifest !== manifestId) {
     const manifest = manifest_(manifestId);
     if (manifest.job_id === aiReviewId_(monitor.source_job_id)) {
       const published = findJob_(manifest.job_id);
-      if (published && published.ai_receipt && published.base_manifest === monitor.base_manifest &&
+      if (published && published.ai_receipt && (published.ai_receipt_manifest || published.base_manifest) === monitor.base_manifest &&
           published.payload.ai_review === true && published.payload.source_job_id === monitor.source_job_id) {
         return aiOutcome_({...monitor,review_job_id:published.id,target_count:published.payload.keys.length,
           receipt_file:published.ai_receipt},published,manifest);
       }
     }
-    return saveAiMonitor_(monitor, 'stale', '새 원장이 저장되어 이전 점검 대상의 재수집을 종료했습니다.');
+    if (monitor.schema_type !== 'catalog' || (manifest.outcome || {}).kind !== 'collect')
+      return saveAiMonitor_(monitor, 'stale', '새 원장이 저장되어 이전 점검 대상의 재수집을 종료했습니다.');
   }
   if (props.getProperty('STARTUP_RETRY_JOB_ID')) return;
   if (props.getProperty('ACTIVE_JOB_ID')) {
@@ -1135,18 +1217,22 @@ function aiMonitorTick_() {
     throw error;
   }
   if (!receipt) return;
-  if (!receipt.keys.length) return saveAiMonitor_(monitor, 'completed', 'Codex 검토 완료 · 자동 수정 대상 0개' +
+  const manifest = manifest_(manifestId), source = manifest_(monitor.base_manifest);
+  if (source.job_id !== monitor.source_job_id) return saveAiMonitor_(monitor,'stale','원본 작업이 변경되었습니다.');
+  const state = json_(manifest.files['state.json']);
+  if (manifestId !== monitor.base_manifest && !sameCatalogLedger_(state, json_(source.files['state.json'])))
+    return saveAiMonitor_(monitor,'stale','사이트 목록이나 단가 원장이 변경되어 이전 검토를 종료했습니다.');
+  if (!receipt.keys.length) return saveAiMonitor_(monitor, 'completed', 'Codex 검토 완료 · 추가 수정 대상 0개' +
+    (monitor.source_catalog ? ' · 기준 단가 ' + monitor.source_catalog.prices_saved + '건 저장' : '') +
     (monitor.source_issues == null ? '' : ' · 원본 수집 당시 확인 필요 ' + monitor.source_issues + '개 분류'),
     {target_count:0, receipt_file:receipt.id});
-  const manifest = manifest_(manifestId);
-  if (manifest.job_id !== monitor.source_job_id) return saveAiMonitor_(monitor,'stale','원본 작업이 변경되었습니다.');
-  const state = json_(manifest.files['state.json']), activeKeys = new Set(state.entries.filter(e => !e.archived && !e.held).map(e => e.key));
+  const activeKeys = new Set(state.entries.filter(e => !e.archived && !e.held).map(e => e.key));
   if (receipt.keys.some(key => !activeKeys.has(key)))
     return saveAiMonitor_(monitor, 'failed', '점검 대상에 삭제·보류되었거나 현재 원장에 없는 분류가 있습니다.');
   const id = aiReviewId_(monitor.source_job_id);
-  const payload = {kind:'collect', date:monitor.date, revision:state.revision, all:false, keys:receipt.keys,
-    change_review:true, ai_review:true, source_job_id:monitor.source_job_id};
-  const origin = {ai_receipt:receipt.id, ai_source_manifest:manifestId};
+  const payload = {kind:'catalog', revision:state.revision, all:false, keys:receipt.keys,
+    ai_review:true, source_job_id:monitor.source_job_id};
+  const origin = {ai_receipt:receipt.id, ai_source_manifest:manifestId, ai_receipt_manifest:monitor.base_manifest};
   // Recover a saved job even if the monitor property update was interrupted.
   const existing = findJob_(id);
   if (existing) {
@@ -1156,7 +1242,7 @@ function aiMonitorTick_() {
     if (TERMINAL.includes(existing.state)) return saveAiMonitor_(monitor,'failed','재점검 작업이 종료되었습니다. 저장된 작업기록을 확인하세요.',detail);
     return saveAiMonitor_(monitor,'working','이미 접수된 재점검 작업의 결과를 확인합니다.',detail);
   }
-  dispatch_('collect',payload,id,origin);
+  dispatch_(payload.kind,payload,id,origin);
 }
 
 // Run once in the Apps Script editor after setting the documented properties.

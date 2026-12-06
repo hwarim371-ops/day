@@ -297,6 +297,9 @@ class Store:
                         if isinstance(cell.value, str):
                             cell.data_type = "s"
                 review_pending = self.meta.setdefault("review_recollection_pending", {})
+                catalog_prices = self.meta.get("catalog_prices", {})
+                renamed_prices = {entry_key(entry): catalog_prices[key] for key, entry in replacement.items()
+                                  if key != entry_key(entry) and key in catalog_prices and by_key[key].company_id == entry.company_id}
                 for key, entry in replacement.items():
                     old = by_key[key].sheet_title
                     if old != entry.sheet_title and result_wb and old in result_wb.sheetnames:
@@ -319,9 +322,14 @@ class Store:
                         unit_prices = self.meta.setdefault("unit_prices", {}).pop(key, None)
                         if unit_prices:
                             self.meta["unit_prices"][new_key] = unit_prices
+                        catalog_prices.pop(key, None)
+                        catalog_prices.pop(new_key, None)
                         pricing = self.meta.setdefault("price_policy", {}).pop(key, None)
                         if pricing:
                             self.meta["price_policy"][new_key] = pricing
+                for entry in added:
+                    catalog_prices.pop(entry_key(entry), None)
+                catalog_prices.update(renamed_prices)
                 for edit, key in zip(edits, touched):
                     entry = next(e for e in final if entry_key(e) == key)
                     unit_prices = self.meta.setdefault("unit_prices", {})

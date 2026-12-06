@@ -33,6 +33,21 @@ class FakeBridge:
 
 
 class CloudTests(unittest.TestCase):
+    def test_repeated_catalog_audits_keep_details_once_in_history_and_publish_current_receipt(self):
+        details = [{"key": "a", "prices_saved": 1}]
+        report = {"rows": details, "prices_saved": 1, "source_job_id": "source"}
+        job = {"kind": "catalog", "state": "completed", "catalog_review": report, "ai_review": report}
+        current = {**self.manager.job, **job}
+        different = {**job, "ai_review": {**report, "rows": [{"outcome": "needs_review"}]}}
+        self.manager.job = current
+        self.manager.data["jobs"] = [current, dict(job), different]
+        self.manager.persist()
+        latest, prior, separate = json.loads(self.manager.state_path.read_bytes())["jobs"]
+        self.assertEqual(latest["ai_review"], report)
+        self.assertEqual(prior["catalog_review"], report)
+        self.assertEqual(prior["ai_review"], {"prices_saved": 1, "source_job_id": "source"})
+        self.assertEqual(separate["ai_review"], different["ai_review"])
+
     def test_historical_catalog_backfill_is_optional_checksummed_and_resumable(self):
         claim = {'job': {'kind': 'collect', 'payload': {'all': True}}}
         manager = self.manager

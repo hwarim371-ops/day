@@ -679,8 +679,10 @@ def read_result_history_from_ws(ws) -> list[dict[str, object]]:
         reserved, total = counts
         rate = calc_rate(reserved, total)
         price = values[4]
-        revenue = values[5]
-        if revenue in (None, ""):
+        revenue = None if values[5] == "" else values[5]
+        if revenue is None and not evidence:
+            # Legacy rows lacked a per-room estimate. A dated observation's blank
+            # amount must survive even if the category has a representative rate.
             amount = parse_price_amount(price)
             revenue = reserved * amount if amount is not None else None
         days[date_text] = {
@@ -1327,7 +1329,7 @@ def booking_listing_issue(snapshot, requested_url):
 class BrowserCollector:
     def __init__(
         self,
-        checkin: date,
+        checkin: date | None,
         status_words: list[str],
         show_browser: bool,
         wait_seconds: int,
@@ -1540,6 +1542,28 @@ class BrowserCollector:
                 return alternate["url"], alternate
         return primary, {**snapshot, "occupancy_evidence": "unknown", "occupancy_issue": issue}
 
+    def get_base_catalog(self, company_id: str) -> dict:
+        from booking_catalog_source import collect_base_catalog
+        return collect_base_catalog(self, company_id)
+
+    def _read_base_catalog_page(self, url, deadline):
+        from booking_catalog_source import CATALOG_DOM
+        if url == "button":
+            if not self._page.evaluate(CATALOG_DOM, True):
+                return {"catalogIncomplete": True}
+            self._page.wait_for_timeout(900)
+            settled = self._scroll_to_bottom(deadline, base_catalog=True)
+            snap = self._page.evaluate(EXTRACT_SCRIPT, {"statusKeys": self.status_words})
+            if any(word in snap.get("bodyText", "") for word in ("서비스 이용이 제한", "접근이 제한", "자동입력 방지", "비정상적인 접근")):
+                raise RuntimeError("네이버 접근 제한: 기본 목록 확인을 중단합니다.")
+            snap["listingStable"] = bool(settled and not snap.get("pendingListing"))
+        else:
+            snap = self._read_snapshot(url, deadline=deadline, base_catalog=True)
+        extra = self._page.evaluate(CATALOG_DOM, False)
+        if extra.get("url") != snap.get("url"):
+            return {**snap, "catalogIncomplete": True}
+        return {**snap, **extra}
+
     def get_snapshot(self, company_id: str) -> tuple[str, dict]:
         if company_id in self._snapshots:
             cached = self._snapshots[company_id]
@@ -1701,7 +1725,7 @@ class BrowserCollector:
             return None
         return self._page.url
 
-    def _read_snapshot(self, url: str, *, deadline=None) -> dict:
+    def _read_snapshot(self, url: str, *, deadline=None, base_catalog=False) -> dict:
         if not self._page:
             raise RuntimeError("브라우저가 준비되지 않았습니다.")
         if self._detail_reader.blocked:
@@ -1722,11 +1746,12 @@ class BrowserCollector:
         if any(word in response_text for word in ("서비스 이용이 제한", "접근이 제한", "자동입력 방지", "비정상적인 접근")):
             raise RuntimeError("네이버 접근 제한: DB를 변경하지 않고 중단합니다.")
         try:
-            self._page.wait_for_load_state("networkidle", timeout=min(remaining_ms(), 3500) if deadline else timeout_ms)
+            idle_timeout = 2000 if base_catalog else 3500
+            self._page.wait_for_load_state("networkidle", timeout=min(remaining_ms(), idle_timeout) if deadline else timeout_ms)
         except self._timeout_error:
             pass
-        self._page.wait_for_timeout(min(2000, remaining_ms()))
-        listing_stable = self._scroll_to_bottom(deadline)
+        self._page.wait_for_timeout(min(600 if base_catalog else 2000, remaining_ms()))
+        listing_stable = self._scroll_to_bottom(deadline, base_catalog=True) if base_catalog else self._scroll_to_bottom(deadline)
         remaining_ms()
         snapshot = self._page.evaluate(EXTRACT_SCRIPT, {"statusKeys": self.status_words})
         if any(word in snapshot.get("bodyText", "") for word in ("서비스 이용이 제한", "접근이 제한", "자동입력 방지", "비정상적인 접근")):
@@ -1753,32 +1778,43 @@ class BrowserCollector:
         finally:
             self._reviewing = False
 
-    def _scroll_to_bottom(self, deadline=None) -> bool:
+    def _scroll_to_bottom(self, deadline=None, *, base_catalog=False) -> bool:
         if not self._page:
             return False
-        last_height = 0
+        last_signature = None
         stable_count = 0
+        pause_ms = 600 if base_catalog else 1200
+        observed_items = set()
         origin = urlsplit(self._page.url)
         room_tab = (origin.scheme == "https" and origin.netloc in {"m.place.naver.com", "place.naver.com",
                     "m.booking.naver.com", "booking.naver.com"} and re.fullmatch(
                         r"/(?:(?:accommodation|place|camping)/\d+/(?:booking|room)|booking/\d+/bizes/\d+)/?", origin.path))
         for _ in range(12):
-            if deadline is not None and time.monotonic() + 1.2 >= deadline:
+            if deadline is not None and time.monotonic() + pause_ms / 1000 >= deadline:
                 return False
             try:
-                new_height = self._page.evaluate("document.body ? document.body.scrollHeight : 0")
+                if base_catalog:
+                    signature = self._page.evaluate("""() => [document.body?.scrollHeight || 0,
+                      [...document.querySelectorAll('a[href*="/bizes/"][href*="/items/"]')].map(a=>a.href)]""")
+                    current_items = set(signature[1])
+                    if observed_items - current_items:
+                        # A virtual list dropped an earlier viewport. Its final DOM is not a complete catalog.
+                        return False
+                    observed_items = current_items
+                else:
+                    signature = self._page.evaluate("document.body ? document.body.scrollHeight : 0")
                 self._page.evaluate("window.scrollTo(0, document.body ? document.body.scrollHeight : 0)")
                 expanded = room_tab and urlsplit(self._page.url) == origin and self._page.evaluate(EXPAND_ROOMS_SCRIPT)
-                self._page.wait_for_timeout(1200)
+                self._page.wait_for_timeout(pause_ms)
             except Exception:
                 return False
-            if new_height == last_height and not expanded:
+            if signature == last_signature and not expanded:
                 stable_count += 1
                 if stable_count >= 2:
                     return True
             else:
                 stable_count = 0
-                last_height = new_height
+                last_signature = signature
         return False
 
 

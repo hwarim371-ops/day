@@ -102,3 +102,30 @@ test("검증된 구역은 각 사이트에만 날짜별 상품을 연결하며 �
     assert.doesNotMatch(render(invalid,null,{day}),/data-desk-unit-link /);
   }
 });
+
+test("날짜 미지정 원장 상품과 최고단가를 선택일 표시가·직접 입력 단가와 구별한다", () => {
+  const item=available.identity_item_key, source="https://m.booking.naver.com/booking/3/bizes/123";
+  const stored={basis:"catalog_high",min_amount:60000,max_amount:95000,amount:95000,title:"A",source_url:source,checked_at:"2026-12-03T01:23:00Z"};
+  const row={room_name:"A",title:"예약상품 A",item_key:item,min_price:60000,max_price:95000,price_evidence:"1박 60,000~95,000원"};
+  const review={verified:true,source_url:source,checked_at:stored.checked_at,source_count:2,
+    registered_count:2,matched_count:1,priced_count:1,rooms:[row,{room_name:"",title:"다른 상품",item_key:"product:/booking/3/bizes/123/items/89"}]};
+  const e={...entry,catalog_review:review,catalog_prices:{[item]:stored}};
+  const html=render(e,null,{day});
+  assert.match(html,/판매상품 2개 · 등록 객실 2개 · 상품 연결 1개 · 가격 확인 1개/);
+  assert.match(html,/AI 기준가 95,000원/); assert.match(html,/60,000–95,000원 · 2026-12-03 10:23/);
+  assert.match(html,/원본 표시 · 1박 60,000~95,000원/);
+  assert.match(html,/원장 연결 미확인 · 가격 미확인/);
+  assert.match(html,/134,000원/);assert.match(html,/data-desk-room-price[^>]+value="110000"/);
+  assert.doesNotMatch(html,/체크인 2026-12-03/);
+  const grouped=render({...e,catalog_review:{...review,source_inventory_complete:false,unresolved_count:2}},null,{day});
+  assert.match(grouped,/실물 수량 미확인 상품 2개/);
+  const untrusted=render({...e,catalog_prices:{[item]:{...stored,source_url:source+"4"}}},null,{day});
+  assert.doesNotMatch(untrusted,/AI 기준가 95,000원/);
+  assert.match(untrusted,/AI 기준가 미확인/);
+  const older={...available,price_source:"catalog_high",price_amount:95000,catalog_price:{...stored,item_key:item}};
+  const cleared=render({...e,catalog_prices:{},result:{...e.result,room_checks:[older]}},null,{day});
+  assert.match(cleared,/선택일 적용 95,000원 · 원장 최고단가/);
+  assert.match(cleared,/AI 기준가 미확인/); assert.doesNotMatch(cleared,/<strong>AI 기준가 95,000원/);
+  const failed=render({...entry, catalog_review:{...review,verified:false,reason:"상품 목록 미확인",needs_review:true}},null,{day});
+  assert.match(failed,/판매상품 원본 미확인/); assert.doesNotMatch(failed,/판매상품 2개|AI 기준가 95,000원/);
+});

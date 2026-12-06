@@ -95,7 +95,7 @@
   .desk-room-head { grid-template-areas: "name price remove"; }
   .desk-room-head > :nth-child(2) { display: none; }
   .desk-room-name-cell { grid-area: name; }
-  .desk-room-head > :nth-child(3), .desk-room-line [data-desk-room-price] { grid-area: price; }
+  .desk-room-head > :nth-child(3), .desk-room-line .desk-unit-rate { grid-area: price; }
   .desk-editor .desk-room-remove { grid-area: remove; width: 26px; }
   .desk-room-source { grid-area: source; }
   .desk-room-source::before { content: "선택일"; font-size: 11px; color: var(--edit-muted); }
@@ -113,3 +113,17 @@
 .desk-editor .desk-room-name-cell button { padding: 4px; width: 28px; height: 28px; flex: none; min-height: 28px; border-color: transparent; color: var(--edit-muted); background: transparent; }
 .desk-editor .desk-room-name-cell button:hover, .desk-editor .desk-room-name-cell button:focus-visible { color: var(--edit-green); border-color: #a3b7ad; }
 .desk-room-name-cell button svg { width: 15px; height: 15px; }
+
+.desk-catalog-summary { margin-block: 5px 10px; font-size: 12px; color: var(--edit-muted); }
+.desk-catalog-summary strong { color: var(--edit-green); margin-right: 5px; }
+.desk-catalog-summary small { display: block; color: var(--edit-amber); }
+.desk-unit-rate { min-width: 0; }
+[data-desk-catalog-rate] { display: block; text-align: right; line-height: 1.4; overflow-wrap: anywhere; }
+[data-desk-catalog-rate] strong, [data-desk-catalog-rate] small { display: block; color: var(--edit-muted); font-size: 11px; }
+[data-desk-catalog-rate] strong { color: var(--edit-green); padding-top: 3px; }
+.desk-catalog-summary a, [data-desk-catalog-rate] a { color: var(--edit-green); text-decoration: underline; }
+
+[data-desk-catalog-products] { margin-top: 4px; }
+[data-desk-catalog-products] ul { margin: 6px 0; padding-inline-start: 20px; }
+[data-desk-catalog-products] li { padding-block: 2px; overflow-wrap: anywhere; }
+.desk-catalog-summary [data-desk-catalog-products] small { color: var(--edit-muted); }

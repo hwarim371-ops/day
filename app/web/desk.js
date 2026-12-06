@@ -58,7 +58,7 @@ const CampingDesk = (() => {
     return [...known];
   }
   function attention(group) {
-    return group.entries.some(e => drafts.conflict(e)) || reasons(group).length > 0;
+    return group.entries.some(e => drafts.conflict(e) || e.catalog_review?.needs_review === true) || reasons(group).length > 0;
   }
   function setMessage(text, isError = false) {
     message = text;
@@ -294,13 +294,15 @@ const CampingDesk = (() => {
     const source = deskVenueUrl(group.entries, day());
     const companyName = source ? `<a class="desk-place-link" data-desk-company-link="${esc(group.id)}" href="${esc(source)}" target="_blank" rel="noopener noreferrer" aria-label="${esc(group.label)} 예약 사이트 열기 (새 탭)">${esc(group.label)}${icon("external-link")}</a>` : `<strong>${esc(group.label)}</strong>`;
     const toggle = `<button type="button" data-desk-company="${esc(group.id)}" class="desk-expand" aria-label="${esc(group.label)} 객실 편집 ${isOpen ? "접기" : "펼치기"}" title="객실 편집 ${isOpen ? "접기" : "펼치기"}" aria-expanded="${isOpen}" aria-controls="desk-detail-${esc(group.id)}">${icon(isOpen ? "chevron-down" : "chevron-right")}</button>`;
+    const needsCatalog = group.entries.filter(e => e.catalog_review?.needs_review === true).length;
+    const catalogStatus = needsCatalog ? `<small class="desk-catalog-alert">AI 상품 원장 점검${needsCatalog > 1 ? " · " + needsCatalog + "개 분류" : ""}</small>` : "";
     const cell = v => `<td${v === "미확인" ? ' class="desk-unmeasured"' : ""}>${esc(v)}</td>`;
-    return `<td><div class="desk-company-cell">${toggle}<div>${companyName}${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}</div></div></td><td>${formatNumber(n)}</td>${cell(rate(group.reservationRate))}${cell(rate(group.occupancyRate))}${cell(won(group.revenue))}<td>${tone(...state)}</td><td class="desk-choice"><label><input type="checkbox" data-desk-select-company="${esc(group.id)}" aria-label="${esc(group.label)} 선택"></label></td>`;
+    return `<td><div class="desk-company-cell">${toggle}<div>${companyName}${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}</div></div></td><td>${formatNumber(n)}</td>${cell(rate(group.reservationRate))}${cell(rate(group.occupancyRate))}${cell(won(group.revenue))}<td>${tone(...state)}${catalogStatus}</td><td class="desk-choice"><label><input type="checkbox" data-desk-select-company="${esc(group.id)}" aria-label="${esc(group.label)} 선택"></label></td>`;
   }
   function editorFor(group) {
     const e = group.entries.find(item => item.key === openedCategory.get(group.id)) || group.entries[0];
     const category = group.categories.find(c => c.key === e.key);
-    const tabs = group.entries.length > 1 ? `<div class="desk-category-switch" role="group" aria-label="편집할 분류">${group.entries.map(item => `<button data-desk-category="${esc(item.key)}" aria-pressed="${item.key === e.key}">${esc(item.sheet_title)}${drafts.has(item.key) ? " · 수정 중" : ""}</button>`).join("")}</div>` : "";
+    const tabs = group.entries.length > 1 ? `<div class="desk-category-switch" role="group" aria-label="편집할 분류">${group.entries.map(item => `<button data-desk-category="${esc(item.key)}" aria-pressed="${item.key === e.key}">${esc(item.sheet_title)}${drafts.has(item.key) ? " · 수정 중" : ""}${item.catalog_review?.needs_review ? " · 원장 점검" : ""}</button>`).join("")}</div>` : "";
     const draft = drafts.get(e.key);
     const toolbar = `<div class="desk-category-head"><div>${tabs}</div><div class="desk-row-tools"><button data-desk-graph="${esc(group.id)}">${icon("chart-no-axes-combined")}업체 추이</button><button data-desk-archive="${esc(e.key)}" aria-label="${esc(e.sheet_title)} 보관">${icon("archive")}보관</button></div></div>`;
     const conflict = drafts.conflict(e) ? `<p class="desk-warning" role="status">편집 중 원장이 변경됐습니다. <button data-desk-compare="${esc(e.key)}">변경 내용 비교</button></p>` : "";

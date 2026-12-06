@@ -168,7 +168,7 @@ def execute(bridge, manager, job, published_state=None):
             return response, {"state": "completed", "message": "DB 수정 및 저장 완료", "completed": 1, "total": 1}
         kind = "collect"
         payload = {"date": payload["date"], "revision": response["revision"], "keys": response["keys"]}
-    if kind not in {"collect", "scan", "discover", "verify"}:
+    if kind not in {"collect", "scan", "discover", "verify", "catalog"}:
         raise ValueError("Unsupported job kind")
     manager.start(kind, payload, published_state=published_state)
     try:

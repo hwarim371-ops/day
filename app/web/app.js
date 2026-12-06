@@ -42,6 +42,7 @@ const kinds = {
   "business-refresh": "영업 보정 재계산",
   "approve-review": "객실 확인 · DB 저장",
   collect: "예약현황 수집",
+  catalog: "AI 상품·기준가 수집",
   scan: "객실명 점검",
   discover: "지역 업체 검색",
   verify: "업체 링크 확인",
@@ -542,7 +543,7 @@ async function refresh(force = false) {
     );
     $("#connection").dataset.status = data.preview ? "preview" : "ok";
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.19.0 · 수집기 " + data.version;
+    $("#version").textContent = "화면 2.20.0 · 수집기 " + data.version;
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -596,8 +597,10 @@ function renderAiMonitor() {
   button.disabled = $("#collectAll").disabled || pending;
   strip.hidden = !supported || !monitor?.message;
   if (!strip.hidden) {
+    const catalog = monitor.schema_type === "catalog";
+    $("#deskAiTitle").textContent = catalog ? "AI 상품·기준가 수집" : "예약 수집 검토";
     const cadence = monitor.state === "waiting" && !monitor.scheduled_date ? "요청 확인은 시간당 1회" : "";
-    $("#deskAiMessage").textContent = [monitor.date, monitor.message, cadence].filter(Boolean).join(" · ");
+    $("#deskAiMessage").textContent = [catalog ? "날짜 미지정 원장" : monitor.date, monitor.message, cadence].filter(Boolean).join(" · ");
     strip.dataset.state = monitor.state || "";
     const id = monitor.result_manifest || monitor.base_manifest;
     const receipt = $("#deskAiReceipt");
@@ -791,7 +794,7 @@ function unitDetail(e, value) {
     const check = (e.result?.room_checks || []).find(item => item.room === room);
     const price = check ? check.price_amount : e.price_amount;
     const amount = !checked ? null : value.closed || !sold ? 0 : price;
-    const priceLabel = check ? ({selected_date:"선택 날짜 수집", manual:"직접 입력", catalog:"이전 참고 가격"}[check.price_source] || "금액 미확인") : e.rooms.length === 1 ? "개별 단가" : "분류 기준단가";
+    const priceLabel = check ? ({selected_date:"선택 날짜 수집", manual:"직접 입력", catalog_high:"AI 원장 최고단가", catalog:"이전 참고 가격"}[check.price_source] || "금액 미확인") : e.rooms.length === 1 ? "개별 단가" : "분류 기준단가";
     return `<tr class="unit-row"><td>　　${esc(room)}</td><td>${value.confirmedClosed ? "영업 제외 확인" : !checked ? "미확인" : value.closed ? "미영업 추정" : sold ? "예약 마감" : "마감 아님"}</td><td></td><td>${money(price)}</td><td>${money(amount)}</td><td>${priceLabel}</td><td><button class="icon-button" data-unit-price="${e.key}" data-unit-index="${i}" title="이 동의 단가 수정" aria-label="${esc(room)} 단가 수정" ${data.busy ? "disabled" : ""}>${icon("pencil")}</button></td></tr>`;
   }).join("");
 }
@@ -1329,19 +1332,50 @@ async function saveInspector(collect) {
   toast("객실 DB 반영 및 원본 백업 완료");
   if (collect) await start("collect", saved.keys);
 }
+function koreaToday(now = new Date()) {
+  return new Intl.DateTimeFormat("sv-SE", {timeZone:"Asia/Seoul",year:"numeric",month:"2-digit",day:"2-digit"}).format(now);
+}
+async function startTopCollection(catalog) {
+  const button = $(catalog ? "#deskAiCollect" : "#collectAll");
+  if (!data || button.disabled || aiDispatching) return;
+  if (drawerDirty) throw new Error("입력한 내용을 먼저 저장해 주세요.");
+  aiDispatching = true;
+  CampingDesk.refreshActions?.();
+  renderAiMonitor();
+  try {
+    if (catalog) {
+      await api("/api/start", {kind:"catalog",all:true,ai_monitor:true,revision:data.revision});
+      await refresh(true);
+      toast("날짜 미지정 상품·기준가 수집을 요청했습니다.");
+    } else {
+      const today = koreaToday(), input = $("#checkin");
+      if (input.value !== today) {input.value = today; tableSignature = ""; render();}
+      await start("collect", null, true, {today_only:true});
+    }
+  } finally {
+    aiDispatching = false;
+    CampingDesk.refreshActions?.();
+    renderAiMonitor();
+  }
+}
 async function start(kind, keys, all = false, extra = {}) {
   if (drawerDirty) throw new Error("입력한 내용을 먼저 저장해 주세요.");
   if (!$("#checkin").value) throw new Error("체크인 날짜를 선택해 주세요.");
-  await api("/api/start", {
+  const chosen = $("#checkin").value;
+  const receipt = await api("/api/start", {
     kind,
-    date: $("#checkin").value,
+    date: chosen,
     revision: data.revision,
     keys,
     all,
     ...extra,
   });
+  if (extra.today_only && receipt?.date && historyStamp(receipt.date) !== null && $("#checkin").value === chosen) {
+    $("#checkin").value = receipt.date;
+    tableSignature = "";
+  }
   await refresh(true);
-  toast(extra.ai_monitor ? "AI 자동 수집이 접수됐습니다." : (kinds[kind] || "작업") + " 시작");
+  toast((extra.today_only ? "오늘 예약 전체 수집" : kinds[kind] || "작업") + " 시작");
 }
 function openDialog(title, body, actions = []) {
   $("#dialogTitle").textContent = title;
@@ -2197,12 +2231,23 @@ async function addDiscoveries() {
   toast(saved.keys.length + "개 업체를 DB에 추가했습니다.");
 }
 function jobTitle(job) {
+  if (job.kind === "catalog") return job.ai_review_requested ? "AI 상품·기준가 재검증" : "AI 상품·기준가 수집";
   if (job.ai_review_requested) return "AI 검토 항목 재수집";
-  if (job.ai_monitor_requested && !job.scheduled_date) return "AI 자동 수집";
+  if (job.ai_monitor_requested && !job.scheduled_date) return "예약현황 수집 · AI 검토";
   if (job.scheduled_date) return "22시 예약 수집" + (job.retry_count ? " · 시작 재시도" : "");
   return kinds[job.kind] || job.kind || "활동 로그";
 }
 function changeReviewText(job) {
+  if (job.kind === "catalog") {
+    if (job.state === "queued") return "원장 수집 대기";
+    if (job.state === "running") return "판매상품·기준가 확인 중";
+    if (!["completed","issues"].includes(job.state)) return "원장 저장 완료 미확인";
+    const r = job.catalog_review;
+    if (!r) return "저장된 원장 점검 집계 없음";
+    const fields = [["processed","원장 점검"],["changed_entries","분류 수정"],["needs_review","확인 필요"],["unprocessed","미처리"],["prices_saved","상품 기준가 저장"]];
+    return fields.filter(([key]) => Number.isSafeInteger(r[key]) && r[key] >= 0)
+      .map(([key,label]) => `${label} ${r[key]}${key === "prices_saved" ? "개" : "개 분류"}`).join(" · ");
+  }
   const audit = job.ai_review;
   if (audit && ["completed", "issues", "stopped"].includes(job.state) &&
       ["total","processed","normal","needs_review","unprocessed","changed_entries","verified_after_fix"]
@@ -2236,7 +2281,7 @@ function renderJobs() {
   $("#jobCount").textContent = data.jobs.length + "개 작업";
   $("#jobList").innerHTML = data.jobs.map((j, i) => {
     const review = changeReviewText(j);
-    return `<div class="job-row" data-job="${i}" tabindex="0" role="button"><div>${esc(formatTime(j.started_at))}<small>체크인 ${esc(j.date)}</small></div><div><strong>${esc(jobTitle(j))}</strong><small>처리 ${j.completed}/${j.total} · 정상 ${j.normal} · 확인 필요 ${j.issues}</small>${review ? `<small>${esc(review)}</small>` : ""}</div><span class="badge ${j.state === "completed" ? "ok" : j.state === "failed" ? "error" : "warn"}">${esc(states[j.state])}</span><span class="muted">${j.finished_at ? esc(j.finished_at.slice(11, 16)) : "진행 중"}</span></div>`;
+    return `<div class="job-row" data-job="${i}" tabindex="0" role="button"><div>${esc(formatTime(j.started_at))}<small>${j.kind === "catalog" ? "날짜 미지정 원장" : j.date ? "체크인 " + esc(j.date) : ""}</small></div><div><strong>${esc(jobTitle(j))}</strong><small>${j.kind === "catalog" ? "분류 처리 " + esc(j.completed ?? "—") + "/" + esc(j.total ?? "—") : `처리 ${j.completed}/${j.total} · 정상 ${j.normal} · 확인 필요 ${j.issues}`}</small>${review ? `<small>${esc(review)}</small>` : ""}</div><span class="badge ${j.state === "completed" ? "ok" : j.state === "failed" ? "error" : "warn"}">${esc(states[j.state])}</span><span class="muted">${j.finished_at ? esc(j.finished_at.slice(11, 16)) : "진행 중"}</span></div>`;
   }).join("") || empty("작업 이력이 없습니다", "clipboard-list");
 }
 function showLog(job = data.job) {
@@ -2349,21 +2394,9 @@ $("#catalogRows").onclick = (e) => {
 $("#catalogRows").onkeydown = (e) => {
   if (e.key === "Enter" && e.target.matches("tr")) e.target.click();
 };
-$("#collectAll").onclick = guarded(() => !$("#collectAll").disabled && start("collect", null, true));
+$("#collectAll").onclick = guarded(() => startTopCollection(false));
 $("#deskAiHistory").onclick = () => showView("history");
-$("#deskAiCollect").onclick = guarded(async () => {
-  if ($("#deskAiCollect").disabled || !data) return;
-  aiDispatching = true;
-  CampingDesk.refreshActions?.();
-  renderAiMonitor();
-  try {
-    await start("collect", null, true, {ai_monitor:true, change_review:true});
-  } finally {
-    aiDispatching = false;
-    CampingDesk.refreshActions?.();
-    renderAiMonitor();
-  }
-});
+$("#deskAiCollect").onclick = guarded(() => startTopCollection(true));
 $("#collectSelected").onclick = guarded(() => start("collect", [...selected]));
 $("#scanSelected").onclick = guarded(() => start("scan", [...selected]));
 $("#stop").onclick = guarded(async () => {

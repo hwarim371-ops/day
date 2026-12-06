@@ -64,7 +64,8 @@ def pack(manager):
     state = manager.state()
     # Carry published exclusions across workers, including saved edits with no
     # new observation yet. Verified retries clear their own dates on collection.
-    for entry in state["entries"]:
+    catalog_only = manager.job.get("kind") == "catalog"
+    for entry in (() if catalog_only else state["entries"]):
         marker = history_review_marker(entry)
         if marker:
             manager.data["history_reviews"].setdefault(entry["key"], {})[marker["date"]] = marker
@@ -74,15 +75,20 @@ def pack(manager):
     state.pop("downloads", None)
     state["job"] = dict(state["job"])
     state["job"].pop("csv", None)
-    history = reviewed_histories(manager.histories(), state["entries"])
+    original_history = manager.store.folder / FILES["history.json"]
+    if catalog_only and original_history.is_file():
+        history_bytes = original_history.read_bytes()
+    else:
+        history = reviewed_histories(manager.histories(), [] if catalog_only else state["entries"])
+        history_bytes = json.dumps(history, ensure_ascii=False).encode("utf-8")
     viewer_state = {**state, "entries": [legacy_viewer_entry(row, state["parser_version"]) for row in state["entries"]]}
     values = {
         "db.xlsx": manager.store.db.read_bytes(),
-        "result.xlsx": workbook_bytes(manager.store.result, state, history),
+        "result.xlsx": manager.store.result.read_bytes() if catalog_only else workbook_bytes(manager.store.result, state, history),
         "catalog.json": manager.store.meta_path.read_bytes(),
         "workspace.json": manager.state_path.read_bytes(),
         "state.json": json.dumps(viewer_state, ensure_ascii=False).encode("utf-8"),
-        "history.json": json.dumps(history, ensure_ascii=False).encode("utf-8"),
+        "history.json": history_bytes,
     }
     if sum(map(len, values.values())) > MAX_EXPANDED:
         raise ValueError("Snapshot exceeded Apps Script storage transfer limit")

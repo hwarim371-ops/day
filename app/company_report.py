@@ -5,7 +5,7 @@ import math
 import re
 from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Font, PatternFill
-from booking_pricing import pending_detail_reads
+from booking_pricing import PRICE_SOURCE_LABELS, pending_detail_reads
 from booking_business import entry_counting_blocked, history_review_marker, normalize_history, percent_number_format, valid_counts, valid_day
 
 MARK = "camping-insights:company-report:"
@@ -289,7 +289,7 @@ def add_company_views(wb, state, histories):
                 check = checks.get(room, {})
                 price = check.get("price_amount")
                 if (not _amount(price) or price == 0
-                        or check.get("price_source") not in ("selected_date", "manual")):
+                        or check.get("price_source") not in PRICE_SOURCE_LABELS):
                     price = None
                 room_identifiable = (ok and check.get("matched") is True and type(check.get("reserved")) is bool
                                      if check else identifiable)
@@ -316,7 +316,7 @@ def add_company_views(wb, state, histories):
                         status, room_identifiable, sold, closed = "예약 완료", True, True, False
                     elif check.get("availability_state") == "available":
                         status, room_identifiable, sold, closed = "예약 가능", True, False, False
-                source = {"manual": "DB 직접 입력", "selected_date": "선택 날짜 예약 원본"}.get(check.get("price_source"))
+                source = PRICE_SOURCE_LABELS.get(check.get("price_source"))
                 if source and check.get("price_source") == "selected_date" and check.get("observed_price_origin") == "detail":
                     source = "선택 날짜 상품 상세"
                 _append(detail, [str(cid), name, e["sheet_title"], room, price, r.get("date"), status,

@@ -2,6 +2,7 @@ import copy
 import tempfile
 import unittest
 from dataclasses import asdict
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,7 +10,7 @@ from test_manager import fixture, FakeCollector
 from test_cloud import FakeBridge
 from booking_manager import Manager, price_review_status, review_diagnosis
 from booking_store import entry_key
-from booking_pricing import nightly_max, nightly_exact, nightly_price_check
+from booking_pricing import apply_catalog_rates, nightly_max, nightly_exact, nightly_price_check
 import naver_room_booking_upgraded as core
 from cloud.runner import execute
 from cloud.snapshot import pack, unpack
@@ -207,6 +208,94 @@ class PricingIntegration(unittest.TestCase):
         self.save(price="80000")
         self.collect(PricedCollector)
         self.assertEqual(self.m.state()["entries"][0]["price"], "80000")
+
+    def test_room_catalog_maxima_are_estimates_with_separate_dated_quotes(self):
+        class Dated(FakeCollector):
+            def get_snapshot(self, company):
+                url, snapshot = super().get_snapshot(company)
+                for index, item in enumerate(snapshot["roomCards"], 1):
+                    path = f"/booking/3/bizes/44/items/{index}"
+                    item.update(itemKey="product:" + path, schemaVersion=3, unitEvidence=True, overnightEvidence=True,
+                                itemUrl=f"https://m.booking.naver.com{path}?startDate=2026-11-15&endDate=2026-11-16",
+                                availabilityState="closed" if item["reserved"] else "available")
+                    if item["reserved"]:
+                        item["text"] = item["text"].replace("50000원", "")
+                return url, snapshot
+
+        key = self.m.state()["entries"][0]["key"]
+        old_history = self.m.store.history(key)
+        rates = {f"product:/booking/3/bizes/44/items/{i}": {
+            "title": name, "amount": high, "min_amount": low, "max_amount": high, "basis": "catalog_high",
+            "checked_at": "2026-11-15T07:00:00+09:00", "source_url": "https://m.booking.naver.com/booking/3/bizes/44"}
+            for i, name, low, high in [(1, "A-1", 70000, 95000), (2, "A-2", 120000, 120000)]}
+        self.m.store.meta["catalog_prices"] = {key: rates}
+        self.m.store.save_meta()
+        self.assertEqual(self.m.store.history(key), old_history)
+        self.collect(Dated)
+        result = self.m.state()["entries"][0]["result"]
+        self.assertEqual((result["status"], result["reserved"], result["revenue"]), ("정상", 1, 95000))
+        self.assertEqual([(r["room"], r["price_amount"], r["price_source"], r["observed_price_amount"])
+                          for r in result["room_checks"]], [("A-1", 95000, "catalog_high", None),
+                          ("A-2", 120000, "catalog_high", 50000)])
+        self.assertEqual(result["room_checks"][0]["catalog_price"]["min_amount"], 70000)
+        self.assertEqual(result["reservation_fact"], {"reserved": 1, "total": 2, "revenue": 95000})
+        self.assertEqual(self.m.store.history(key)[0], old_history[0])
+        self.assertEqual(self.m.store.history(key)[-1]["revenue"], 95000)
+        rates[next(iter(rates))].update(amount=103000, max_amount=103000)
+        self.m.store.save_meta()
+        reopened = Manager(self.folder)
+        self.assertEqual(reopened.state()["entries"][0]["result"]["room_checks"][0]["catalog_price"]["amount"], 95000)
+        self.assertEqual(reopened.store.history(key)[-1]["revenue"], 95000)
+        self.save(price="85000", unit_prices={"A-1": 90000})
+        self.collect(Dated)
+        result = self.m.state()["entries"][0]["result"]
+        self.assertEqual([(r["price_source"], r["price_amount"], r["catalog_price"]["amount"]) for r in result["room_checks"]],
+                         [("manual", 90000, 103000), ("manual", 85000, 120000)])
+
+    def test_catalog_price_requires_one_dated_identity_and_effective_room_rate(self):
+        key = "product:/booking/3/bizes/44/items/1"
+        url = "https://m.booking.naver.com/booking/3/bizes/44"
+        day = date(2026, 11, 15)
+        check = {"matched": True, "identity_item_key": key, "price_amount": None,
+                 "source_url": url + "/items/1?startDate=2026-11-15&endDate=2026-11-16"}
+        record = {"title": "A-1", "amount": 92000, "min_amount": 63000, "max_amount": 92000, "basis": "catalog_high",
+                  "checked_at": "2026-11-15T07:00:00+09:00", "source_url": url}
+        for bad_check, bad_record in [
+                ({"matched": False}, {}), ({"identity_item_key": key+"0"}, {}),
+                ({"source_url": url+"/items/1"}, {}), ({"source_url": check["source_url"].replace("11-15", "11-14")}, {}),
+                ({}, {"checked_at":"2026-11-15T15:00:01+00:00"}), ({}, {"checked_at":"2026-11-15T07:00:00"}),
+                ({}, {"source_url": url+"2"}), ({}, {"source_url": url+"?startDate=2026-11-15"}),
+                ({}, {"amount": 0}), ({}, {"amount": 300000}), ({}, {"min_amount": 100000}),
+                ({}, {"basis": "room_type"}), ({}, {"min_amount": True})]:
+            probe = {**check, **bad_check}
+            apply_catalog_rates([probe], {key: {**record, **bad_record}}, day)
+            self.assertIsNone(probe["price_amount"], (bad_check, bad_record))
+        dupes = [check.copy(), check.copy()]
+        apply_catalog_rates(dupes, {key: record}, day)
+        self.assertTrue(all("catalog_price" not in row for row in dupes))
+
+    def test_catalog_rate_follows_section_rename_only_within_property(self):
+        e = self.m.state()["entries"][0]
+        rates = {"product:/booking/3/bizes/44/items/1": {"amount": 87000}}
+        self.m.store.meta["catalog_prices"] = {e["key"]: rates}
+        self.m.store.save_meta()
+        self.save(sheet_title="명칭 변경")
+        renamed_key = self.m.state()["entries"][0]["key"]
+        self.assertEqual(self.m.store.meta["catalog_prices"], {renamed_key: rates})
+        with self.assertRaisesRegex(ValueError, "기존 업체번호"):
+            self.save(company_id="876543210")
+        self.assertEqual(self.m.store.meta["catalog_prices"], {renamed_key: rates})
+
+    def test_verified_history_keeps_missing_room_estimate_blank(self):
+        wb = core.load_workbook(self.m.store.result)
+        sheet = wb["오토캠핑"]
+        sheet.cell(1, 7, core.OCCUPANCY_EVIDENCE_HEADER)
+        sheet.append([date(2026, 11, 15), 2, 2, 1, 70000, None, "verified"])
+        sheet.append([date(2026, 11, 16), 1, 2, 0.5, 60000, None])
+        history = core.read_result_history_from_ws(sheet)
+        self.assertIsNone(history[-2]["revenue"])
+        self.assertEqual(history[-1]["revenue"], 60000)
+        wb.close()
 
     def test_unconfirmed_or_missing_price_keeps_previous(self):
         class EmptyCollector(FakeCollector):

@@ -35,6 +35,25 @@ def rows(wb, name):
 
 
 class BookingDailyReport(unittest.TestCase):
+    def test_catalog_estimate_is_separate_from_dated_quote_and_payment(self):
+        a = product('A1', 1, 'closed', None, price_amount=95000, price_source='catalog_high', sale_confirmed=True)
+        b = product('A2', 2, 'available', 75000, price_amount=120000, price_source='catalog_high')
+        entry = section('사이트', ['A1', 'A2'], [a, b], counting_eligible=True)
+        wb = Workbook()
+        add_daily_report(wb, {'entries': [entry]}, {})
+        summary, = rows(wb, '당일 업체 집계')
+        first, second = rows(wb, '당일 객실 근거')
+        self.assertEqual(summary['예약 완료 예상매출(원)'], 95000)
+        self.assertIsNone(summary['마감 상품 표시가 합계(원)'])
+        self.assertIsNone(summary['결제 매출(원)'])
+        self.assertEqual((first['당일 표시가(원)'], first['객실별 적용단가(원)'], first['예약 완료 예상매출(원)']),
+                         (None, 95000, 95000))
+        self.assertEqual((second['당일 표시가(원)'], second['객실별 적용단가(원)'], second['예약 완료 예상매출(원)']),
+                         (75000, 120000, 0))
+        a['sale_confirmed'] = False
+        add_daily_report(wb, {'entries': [entry]}, {})
+        self.assertIsNone(rows(wb, '당일 업체 집계')[0]['예약 완료 예상매출(원)'])
+
     def test_partial_prices_confirmations_and_type_inventory(self):
         entry = section('글램핑', ['A1', 'A2', 'B1', 'B2', 'C1'], [
             product('A1', 1, 'closed', 65000, sale_confirmed=True),

@@ -20,7 +20,7 @@ import unicodedata
 from collections import Counter
 import webbrowser
 from dataclasses import asdict, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -41,14 +41,15 @@ from room_classifier import (PARSER_VERSION, MANUAL_SCOPE_REASON, USER_EXCLUSION
 from room_reconcile import exact_bindings, plan_changes, catalog_signature, verified_room_patch
 from booking_matches import (annotate_room_matches, record_room_identities, annotate_catalog_matches,
                              dated_bindings, exact_catalog_products, merge_catalog_proofs, confirmed_reservation_fact)
+from booking_catalog_review import collect_catalog
 from booking_detail import dated_item_url
 from room_stays import booking_closed_label
 from booking_group_matches import annotate_group_matches, ingest_group_catalogs
-from booking_pricing import nightly_price_check, PRICE_ISSUE_LABELS, only_price_changed, pending_detail_reads
+from booking_pricing import apply_catalog_rates, nightly_price_check, PRICE_ISSUE_LABELS, only_price_changed, pending_detail_reads
 from booking_schedule import zone_offers
 from booking_business import POLICY, assess, desk_history, expected_room_count, valid_counts, valid_day, history_review_marker, recover_history_reviews, reviewed_histories
 
-VERSION = "2.19.0"
+VERSION = "2.20.0"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -297,6 +298,14 @@ class Manager:
 
     def persist(self):
         with self.lock:
+            # The current receipt is published in full. Keep historical detail once
+            # under catalog_review so repeated AI checks fit in a Drive snapshot.
+            for job in self.data["jobs"]:
+                if job is self.job or job.get("kind") != "catalog":
+                    continue
+                audit = job.get("ai_review") or {}
+                if "rows" in audit and audit["rows"] == (job.get("catalog_review") or {}).get("rows"):
+                    job["ai_review"] = {k: v for k, v in audit.items() if k != "rows"}
             atomic_json(self.state_path, self.data)
 
     def busy(self):
@@ -392,6 +401,8 @@ class Manager:
                     "items_checked_at": catalog.get("checked_at") if catalog else None})
                 rows[-1]["room_inventory"] = [{"room": room, **inventory} for room in e.rooms
                     if (inventory := grouped_room_inventory(room))]
+                rows[-1]["catalog_review"] = self.data.get("catalog_reviews", {}).get(key)
+                rows[-1]["catalog_prices"] = self.store.meta.get("catalog_prices", {}).get(key, {})
                 rows[-1]["unit_prices"] = self.store.meta.get("unit_prices", {}).get(key, {})
                 rows[-1]["room_authority"] = "manual" if manual else "auto"
                 rows[-1]["review_reason_type"], rows[-1]["review_blocked_count"] = review_diagnosis(rows[-1])
@@ -464,7 +475,18 @@ class Manager:
         with self.lock:
             if self.busy():
                 raise ValueError("작업 중입니다. 완료 또는 중지 후 다시 실행해 주세요.")
-            checkin = core.parse_date(payload.get("date") or date.today().isoformat())
+            if payload.get("today_only") is True:
+                if kind != "collect" or payload.get("all") is not True:
+                    raise ValueError("오늘 수집은 전체 예약 수집에서만 실행할 수 있습니다.")
+                # The leased cloud payload already contains the date fixed at admission in Korea.
+                checkin = (core.parse_date(payload["date"]) if published_state is not None and payload.get("date")
+                           else datetime.now(timezone(timedelta(hours=9))).date())
+            elif kind == "catalog":
+                if payload.get("date"):
+                    raise ValueError("기준정보 수집은 체크인 날짜 없이 실행합니다.")
+                checkin = None
+            else:
+                checkin = core.parse_date(payload.get("date") or date.today().isoformat())
             review_all = payload.get("review_all") is True
             if payload.get("company_scope") is True and kind != "collect":
                 raise ValueError("선택 업체 수집 범위를 확인해 주세요.")
@@ -481,8 +503,8 @@ class Manager:
                 if not keys:
                     raise ValueError("재수집 대기 중인 저장 항목이 없습니다.")
                 payload = {**payload, "all": False, "keys": keys}
-            selected = self.select(payload) if kind in {"collect", "scan"} else []
-            if kind not in {"collect", "scan", "discover", "verify"}:
+            selected = self.select(payload) if kind in {"collect", "scan", "catalog"} else []
+            if kind not in {"collect", "scan", "discover", "verify", "catalog"}:
                 raise ValueError("알 수 없는 작업입니다.")
             if kind == "verify" and not payload.get("links", "").strip():
                 raise ValueError("네이버 플레이스 링크 또는 업체번호를 입력해 주세요.")
@@ -504,32 +526,40 @@ class Manager:
                     selected.sort(key=review_priority)
             self.stop.clear()
             self.job = {"id": datetime.now().strftime("%Y%m%d_%H%M%S_%f"), "kind": kind,
-                "state": "running", "date": checkin.isoformat(), "started_at": now(),
+                "state": "running", "date": checkin.isoformat() if checkin else None, "started_at": now(),
                 "message": "작업 준비 중", "total": len(selected), "completed": 0, "normal": 0, "issues": 0, "logs": []}
             self.data["jobs"].insert(0, self.job)
             self.data["jobs"] = self.data["jobs"][:100]
             self.persist()
             self.worker = threading.Thread(target=self._execute, args=(kind, selected, checkin, payload, reviews), daemon=True)
             self.worker.start()
-            return {"job_id": self.job["id"]}
+            response = {"job_id": self.job["id"]}
+            if payload.get("today_only") is True:
+                response["date"] = self.job["date"]
+            return response
 
     def _execute(self, kind, selected, checkin, payload, reviews):
         try:
             with core.collection_run_lock(self.store.folder):
                 if payload.get("ai_review") is True:
                     keys = payload.get("keys")
-                    if (kind != "collect" or payload.get("all") or payload.get("review_all") or not isinstance(keys, list)
+                    if (kind not in {"collect", "catalog"} or payload.get("all") or payload.get("review_all") or not isinstance(keys, list)
                             or {entry_key(e) for e in selected} != set(keys)
                             or not isinstance(payload.get("source_job_id"), str) or not payload["source_job_id"]
                             or self.store.entries()[1] != payload.get("revision")):
                         raise ValueError("Codex 점검의 원본 작업, 대상 또는 DB 버전을 확인할 수 없습니다.")
                     self.job["ai_review"] = {"source_job_id": payload["source_job_id"], "changes": {}}
-                if kind in {"collect", "scan"}:
+                if kind == "catalog":
+                    if self.store.entries()[1] != payload.get("revision"):
+                        raise ValueError("객실 DB가 변경되었습니다. 기준정보 수집을 다시 시작해 주세요.")
+                    collect_catalog(self, selected, payload)
+                elif kind in {"collect", "scan"}:
                     processed = self._inspect(kind, selected, checkin, reviews=reviews)
                 else:
                     self._discover(kind, checkin, payload)
             with self.lock:
-                self.job["state"] = "stopped" if self.stop.is_set() else ("issues" if self.job["issues"] else "completed")
+                deferred_catalog = self.job.get("catalog_review", {}).get("unprocessed", 0)
+                self.job["state"] = "stopped" if self.stop.is_set() else ("issues" if self.job["issues"] or deferred_catalog else "completed")
                 message = f"{'중지' if self.stop.is_set() else '완료'}: 처리 {self.job['completed']}/{self.job['total']}"
                 if kind == "collect":
                     report = self._room_match_counts(processed, checkin)
@@ -541,6 +571,8 @@ class Manager:
                                 f" · 예약·금액 집계 정상 {self.job['normal']}, 점검 {self.job['issues']}")
                 else:
                     message += f", 정상 {self.job['normal']}, 확인 필요 {self.job['issues']}"
+                if deferred_catalog:
+                    message += f" · 미처리 {deferred_catalog}개 · {self.job['catalog_review']['defer_message']}"
                 self.log(message)
                 counts = self.job.get("auto_changes", {})
                 if counts:
@@ -1122,6 +1154,7 @@ class Manager:
                             result.occupancy_evidence = evidence = "unknown"
                         room_checks = self._room_checks(counted, matches, result, snapshot.get("missingDetailChecks"), checkin)
                         record_room_identities(room_checks, matches, snapshot)
+                        apply_catalog_rates(room_checks, self.store.meta.get("catalog_prices", {}).get(key, {}), checkin)
                         reservation_fact = None
                         if kind == "collect" and ok and not catalog_failed and evidence == "verified" and not zone_reviews:
                             reservation_fact = confirmed_reservation_fact(room_checks, checkin, len(counted.rooms))
@@ -1612,12 +1645,23 @@ class Manager:
                                       _capture_names=capture_names, _history_on_change_only=_desk_batch)
             after_entries = {entry_key(e): e for e in self.store.entries()[0]}
             queued = set(result.get("review_recollection_pending", []))
+            catalog_reviews = self.data.get("catalog_reviews", {})
+            renamed_reviews = {}
+            for edit, new_key in zip(edits, result["keys"]):
+                old_key = edit.get("key")
+                old = before_entries.get(old_key)
+                new = after_entries[new_key]
+                if old_key != new_key and old and old.company_id == new.company_id and old.rooms == new.rooms and old_key in catalog_reviews:
+                    renamed_reviews[new_key] = catalog_reviews[old_key]
             for edit, new_key in zip(edits, result["keys"]):
                 old_key = edit.get("key")
                 if old_key != new_key and old_key in self.data["history_reviews"]:
                     self.data["history_reviews"][new_key] = self.data["history_reviews"].pop(old_key)
                 old = before_entries.get(old_key)
                 new = after_entries[new_key]
+                if old_key != new_key or (old and old.rooms != new.rooms):
+                    catalog_reviews.pop(old_key, None)
+                    catalog_reviews.pop(new_key, None)
                 if old_key != new_key:
                     self.data["catalog_evidence"].pop(old_key, None)
                 elif old and old.rooms != new.rooms:
@@ -1658,6 +1702,7 @@ class Manager:
                     previous["superseded"] = True
                     if old_key != new_key:
                         self.data["results"][new_key] = self.data["results"].pop(old_key)
+            catalog_reviews.update(renamed_reviews)
             for proposal in self.data["proposals"].values():
                 if proposal.get("revision") == payload["revision"]:
                     proposal["revision"] = result["revision"]
