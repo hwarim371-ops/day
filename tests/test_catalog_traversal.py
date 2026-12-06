@@ -41,6 +41,10 @@ class CatalogTraversalTests(unittest.TestCase):
             result = self.collector([page([card()],catalogScope=False,**kwargs)]).get_base_catalog(COMPANY)
             self.assertFalse(result["verified"], result)
             self.assertEqual(result["rooms"],[])
+        skipped = self.collector([page([card()],url=STORE+"?page=3")]).get_base_catalog(COMPANY)
+        self.assertTrue(skipped["verified"])
+        self.assertFalse(skipped["inventory_complete"])
+        self.assertIsNone(skipped["source_count"])
         conflicting=[page([card()],catalogScope=False,catalogNext=STORE+"?page=2"),
                      page([card(2,"A-1")],url=STORE+"?page=2")]
         self.assertFalse(self.collector(conflicting).get_base_catalog(COMPANY)["verified"])

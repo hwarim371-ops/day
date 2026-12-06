@@ -134,10 +134,15 @@ def parse_catalog(pages, merchant, company_id, published=False, *, allow_partial
     visible_items = set()
     totals = set()
     incomplete = ""
+    previous_page = 0
     for idx, snap in enumerate(pages):
         error = _page_issue(snap, merchant)
         if error:
             return _failure(error, merchant)
+        page_number = int(dict(parse_qsl(_parts(snap["url"]).query)).get("page", "1"))
+        if page_number > previous_page + 1:
+            incomplete = incomplete or "상품 목록 중간 페이지가 누락됨"
+        previous_page = page_number
         incomplete = incomplete or _inventory_issue(snap)
         if bool(snap.get("catalogNext")) != (idx < len(pages)-1):
             incomplete = incomplete or "다음 상품 페이지를 끝까지 확인하지 못함"
