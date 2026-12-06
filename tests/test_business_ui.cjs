@@ -75,6 +75,17 @@ assert.equal(g[1].revenue,null);
 assert.equal(ctx.rollup([]).rate,null);
 console.log('PASS company identity, weighted occupancy, partial coverage and historical rates');
 
+vm.runInContext(section('function reviewPriceInput(', 'function reviewEdit('),ctx);
+const newVenue = {company_id:'874923611',major:'신규 캠핑장',sheet_title:'',price:'',rooms:''};
+assert.deepEqual(JSON.parse(JSON.stringify(ctx.newCompanyEdit(newVenue,[]))),{...newVenue,sheet_title:newVenue.major,rooms:[],room_authority:'auto'});
+const withRooms=ctx.newCompanyEdit({...newVenue,rooms:'A 1\nB 2',price:'80,000원'},[]);
+assert.equal(withRooms.room_authority,'manual');assert.deepEqual([...withRooms.rooms],['A 1','B 2']);assert.equal(withRooms.price,'80000원');
+for (const extra of [{archived:true},{held:true},{}]) {
+  assert.throws(()=>ctx.newCompanyEdit(newVenue,[{...newVenue,...extra}]),/업체/);
+}
+assert.throws(()=>ctx.newCompanyEdit({...newVenue,rooms:'A 1\nA1'},[]),/중복/);
+assert.throws(()=>ctx.newCompanyEdit(newVenue,[{sheet_title:'신규 캠핑장'}]),/분류명/);
+assert.throws(()=>ctx.newCompanyEdit({...newVenue,sheet_title:'A/B'},[]),/분류명/);
 const individual = {...entry,result:{...entry.result,revenue:65000,room_checks:[{room:'A',price_amount:65000,price_source:'selected_date',matched:true,sale_confirmed:true},{room:'B',price_amount:85000,price_source:'selected_date',reserved:false}]}};
 assert.equal(ctx.businessValue(individual).revenue,null);
 individual.result.room_checks[0].price_source="manual"; assert.equal(ctx.businessValue(individual).revenue,65000);

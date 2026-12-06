@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import csv
 import booking_file_lock
 import os
@@ -42,6 +43,7 @@ OCCUPANCY_EVIDENCE_HEADER = "관측근거"
 OCCUPANCY_REASON_HEADER = "관측사유"
 RAW_OCCUPANCY_HEADER = "마감 관측"
 PRICE_BASIS_HEADER = "예상매출 단가 기준"
+REGISTERED_SALES_HEADER = "등록 사이트 집계 근거"
 _LEGACY_ESTIMATE = object()
 PRODUCT_TYPE_OPTIONS = ["일반캠핑", "글램핑", "카라반", "펜션", "방갈로", "기타"]
 SPECIAL_PRODUCT_TYPES = ["글램핑", "카라반", "펜션", "방갈로"]
@@ -534,7 +536,7 @@ def occupancy_columns(ws) -> dict[str, int]:
     headers = next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ())
     columns = {}
     for column, label in enumerate(headers, 1):
-        if label in (OCCUPANCY_EVIDENCE_HEADER, OCCUPANCY_REASON_HEADER, RAW_OCCUPANCY_HEADER, PRICE_BASIS_HEADER) or label in RESERVATION_COLUMNS:
+        if label in (OCCUPANCY_EVIDENCE_HEADER, OCCUPANCY_REASON_HEADER, RAW_OCCUPANCY_HEADER, PRICE_BASIS_HEADER, REGISTERED_SALES_HEADER) or label in RESERVATION_COLUMNS:
             columns.setdefault(label, column)
     return columns
 
@@ -578,11 +580,13 @@ def read_raw_occupancy(value: object) -> dict[str, int] | None:
 
 
 def write_result_row(wb, result: EntryResult, target_date: date, *, reservation_fact=None,
-                     ledger_revenue=_LEGACY_ESTIMATE) -> bool:
+                     ledger_revenue=_LEGACY_ESTIMATE, registered_sales=None) -> bool:
+    from booking_business import selected_sales_summary
+    roster = selected_sales_summary(registered_sales, target_date.isoformat()) if registered_sales else None
     observed_closed = result.occupancy_evidence == "closed"
     observed_unknown = result.occupancy_evidence == "unknown"
     has_counts = not observed_closed and not observed_unknown
-    if has_counts and (result.status != "정상" or result.missing_count or result.saved_total <= 0):
+    if not roster and has_counts and (result.status != "정상" or result.missing_count or result.saved_total <= 0):
         return False
     ws = get_or_create_result_sheet(wb, result.entry.sheet_title)
 
@@ -592,6 +596,8 @@ def write_result_row(wb, result: EntryResult, target_date: date, *, reservation_
     evidence_column = columns.get(OCCUPANCY_EVIDENCE_HEADER)
     for row in matches:
         previous = ws.cell(row, evidence_column).value if evidence_column else None
+        if roster and roster["count_basis"] == "registered_closure":
+            continue
         if (observed_closed or observed_unknown) and previous == "verified":
             return False
         if observed_unknown and (previous == "closed" or (previous != "unknown"
@@ -602,21 +608,25 @@ def write_result_row(wb, result: EntryResult, target_date: date, *, reservation_
         ws.delete_rows(duplicate)
     ws[f"A{write_row}"] = target_date
     ws[f"A{write_row}"].number_format = "yyyy-mm-dd"
-    ws[f"B{write_row}"] = result.reserved_count if has_counts else None
-    ws[f"C{write_row}"] = result.saved_total if has_counts else None
-    rate = calc_rate(result.reserved_count, result.saved_total) if has_counts else None
+    reserved = roster["reserved"] if roster else result.reserved_count if has_counts else None
+    total = roster["total"] if roster else result.saved_total if has_counts else None
+    ws[f"B{write_row}"] = reserved
+    ws[f"C{write_row}"] = total
+    rate = calc_rate(reserved, total) if total else None
     ws[f"D{write_row}"] = rate
     ws[f"D{write_row}"].number_format = percent_number_format(rate)
     if ledger_revenue is _LEGACY_ESTIMATE and (reservation_fact or {}).get("price_basis") == "ledger":
         same_count = (reservation_fact.get("reserved") == result.reserved_count
                       and reservation_fact.get("total") == result.saved_total)
         ledger_revenue = reservation_fact.get("revenue") if same_count else None
+    if roster:
+        ledger_revenue = roster["revenue"]
     from_ledger = ledger_revenue is not _LEGACY_ESTIMATE
     if from_ledger:
         # The official session priced individual booked sites. A section rate
         # cannot fill a missing site rate, even when every booking is known.
         ws[f"E{write_row}"] = None
-        ws[f"F{write_row}"] = ledger_revenue if has_counts else None
+        ws[f"F{write_row}"] = ledger_revenue if roster or has_counts else None
     else:
         price = parse_price_amount(result.entry.price)
         ws[f"E{write_row}"] = price if price is not None else result.entry.price
@@ -628,6 +638,7 @@ def write_result_row(wb, result: EntryResult, target_date: date, *, reservation_
         OCCUPANCY_REASON_HEADER: occupancy_observation_reason(result.status) if observed_unknown else None,
         RAW_OCCUPANCY_HEADER: format_raw_occupancy(result.raw_observation) if observed_unknown else None,
         PRICE_BASIS_HEADER: "원장" if from_ledger else None,
+        REGISTERED_SALES_HEADER: json.dumps(roster, ensure_ascii=False, separators=(",", ":")) if roster else None,
     }
     for name, value in details.items():
         column = columns.get(name)
@@ -640,6 +651,8 @@ def write_result_row(wb, result: EntryResult, target_date: date, *, reservation_
         cell.value = value
         if value is not None:
             cell.data_type = "s"
+    if roster:
+        ws.column_dimensions[ws.cell(1, occupancy_columns(ws)[REGISTERED_SALES_HEADER]).column_letter].hidden = True
     for header, field in RESERVATION_COLUMNS.items():
         column = columns.get(header)
         if not column and reservation_fact is None:
@@ -663,12 +676,22 @@ def read_result_history_from_ws(ws) -> list[dict[str, object]]:
         ledger = PRICE_BASIS_HEADER in columns and values[columns[PRICE_BASIS_HEADER] - 1] == "원장"
         basis = {"price_basis": "ledger"} if ledger else {}
         fact = {}
+        if REGISTERED_SALES_HEADER in columns:
+            receipt = values[columns[REGISTERED_SALES_HEADER] - 1]
+            if isinstance(receipt, str):
+                from booking_business import selected_sales_summary
+                try:
+                    projected = selected_sales_summary(json.loads(receipt), date_text)
+                except (ValueError, TypeError):
+                    projected = None
+                if projected:
+                    basis["selected_day_sales"] = projected
         if evidence in {"verified", "unknown"} and all(header in columns for header in RESERVATION_COLUMNS):
             candidate = {field: values[columns[header] - 1] for header, field in RESERVATION_COLUMNS.items()}
             reserved, total, amount = (candidate[field] for field in ("reserved", "total", "revenue"))
             if (type(total) is int and type(reserved) is int and total > 0 and 0 <= reserved <= total
                     and (amount is None or type(amount) is int and amount >= 0)):
-                fact = {"reservation_fact": {**candidate, **basis}}
+                fact = {"reservation_fact": {**candidate, **({"price_basis": "ledger"} if ledger else {})}}
         if evidence in {"closed", "unknown"}:
             if evidence == "closed" or date_text not in days:
                 point = {
@@ -775,6 +798,12 @@ def write_status_sheet(wb, entries: list[DbEntry]) -> None:
         price = latest.get("price") if latest and latest.get("price_basis") == "ledger" else entry.price
         numeric_price = parse_price_amount(price)
         revenue = latest.get("revenue") if valid else None
+        roster = (latest or {}).get("selected_day_sales")
+        if roster:
+            valid = True
+            reserved, total, revenue = roster["reserved"], roster["registered"], roster["revenue"]
+            rate = calc_rate(reserved, total)
+            status = "일부 조회" if roster["unknown"] else "등록 사이트 예약 확인"
         values = [
             status,
             entry.excel_row,
@@ -784,7 +813,7 @@ def write_status_sheet(wb, entries: list[DbEntry]) -> None:
             numeric_price if numeric_price is not None else price,
             latest["date"] if latest else "",
             reserved if valid else "",
-            total if evidence not in {"closed", "unknown"} else "",
+            total if roster or evidence not in {"closed", "unknown"} else "",
             rate,
             revenue,
             latest.get("observation_reason", "") if latest else "",

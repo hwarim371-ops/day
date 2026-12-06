@@ -4,7 +4,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
-from booking_selected_sales import selected_day_sales
+from booking_selected_sales import selected_day_sales, valid_roster_room, valid_roster_source
 from booking_pricing import pending_detail_reads
 from test_booking_schedule import OFFER, card, listing
 
@@ -61,6 +61,72 @@ class SelectedDaySalesTests(unittest.TestCase):
         self.assertEqual(pending_detail_reads([observed, {**observed, "availability_state": "closed",
                                                          "sale_confirmed": True}], sale=True), 0)
         self.assertEqual(pending_detail_reads([{**observed, "availability_state": "unknown"}], sale=True), 1)
+
+    def test_verified_roster_keeps_five_named_units_without_turning_absence_into_direct_observation(self):
+        rooms = ["햇빛동", "불빛동", "물빛동", "별빛동", "달빛동"]
+        cards = [source(name, i, booked=i in (2, 4)) for i, name in enumerate(rooms)]
+        card = cards[0]
+        cards[0] = {**card, "availabilityState": "unknown", "availabilityEvidence": False}
+        cards[1]["text"] += "\n90,000원"
+        checks = [receipt(c) for c in cards]
+        checks[0]["matched"] = False
+        # The fourth registered room is missing on the complete, same-day list.
+        del cards[3]
+        checks[3] = {"room": rooms[3], "matched": False, "availability_state": "unknown"}
+        source_ref = {"merchant_path": "/booking/3/bizes/123", "company_id": "91", "date": DAY.isoformat(),
+                      "url": "https://m.booking.naver.com/booking/3/bizes/123/items?startDate=2026-12-06&endDate=2026-12-07&guests=2"}
+        snapshot = {**listing(cards), "checkin_date": DAY.isoformat(), "selectedSaleSource": source_ref}
+        fact = selected_day_sales(rooms, snapshot, checks, DAY, company_id="91", registered_roster=True, excluded_ids={None})
+        self.assertEqual((fact["count_basis"], fact["registered"], fact["reserved"], fact["available"],
+                          fact["unknown"], fact["inferred_available"]), ("registered_closure", 5, 2, 3, 0, 2))
+        self.assertEqual([r["room"] for r in fact["rooms"]], rooms)
+        visible, missing = fact["rooms"][0], fact["rooms"][3]
+        self.assertEqual((visible["source_url"], missing["source_url"]), (cards[0]["itemUrl"], source_ref["url"]))
+        self.assertEqual((visible["item_key"], missing["item_key"]), (cards[0]["itemKey"], None))
+        self.assertTrue(all(valid_roster_room(r, source_ref, DAY) for r in (visible, missing)))
+        self.assertFalse(valid_roster_room({**missing, "sale_confirmed": True}, source_ref, DAY))
+        self.assertIsNone(fact["revenue"])
+        for other in [dict(source_ref, date="2026-12-05"), dict(source_ref, company_id="92"),
+                      dict(source_ref, url=source_ref["url"] + "&filter=available"),
+                      dict(source_ref, url=source_ref["url"].replace("bizes/123", "bizes/456"))]:
+            self.assertFalse(valid_roster_source(other, DAY, "91"))
+            result = selected_day_sales(rooms, dict(snapshot, selectedSaleSource=other), checks, DAY,
+                                        company_id="91", registered_roster=True)
+            self.assertEqual((result["count_basis"], result["total"], result["unknown"], result["inferred_available"]),
+                             ("registered_partial", 5, 2, 0))
+        for change in [dict(listingStable=False), dict(occupancy_evidence="closed"), dict(checkin_date="2026-12-07")]:
+            self.assertIsNone(selected_day_sales(rooms, dict(snapshot, **change), checks, DAY,
+                                                 company_id="91", registered_roster=True))
+
+    def test_closure_conflicts_prevent_inference_and_unregistered_units_stay_out(self):
+        a = source("사이트 1", 1, booked=True)
+        b = source("사이트 2", 2, booked=True, detailAvailability="conflict")
+        extra = source("사이트 3", 3, booked=True)
+        src = {"company_id": "91", "merchant_path": "/booking/3/bizes/123", "date": DAY.isoformat(),
+               "url":"https://m.place.naver.com/accommodation/91/room?level=top&entry=pll&checkin=20261206&checkout=20261207"}
+        self.assertTrue(valid_roster_source(src, DAY))
+        self.assertFalse(valid_roster_source(dict(src, url=src["url"].replace("level=top", "level=selected")), DAY))
+        snap = {**listing([a, b, extra]), "checkin_date": DAY.isoformat(), "selectedSaleSource": src}
+        fact = selected_day_sales(["사이트 1", "사이트 2", "사이트 4"], snap, [receipt(a), receipt(b)], DAY,
+                                  company_id="91", registered_roster=True)
+        self.assertEqual((fact["reserved"], fact["total"], fact["unknown"], fact["inferred_available"]), (1, 3, 2, 0))
+        self.assertFalse(fact["added"])
+
+    def test_registered_closed_businesses_and_non_operating_units_are_not_classified_open(self):
+        active = source("독채 햇살", 1)
+        off = source("사이트 2", 2, booked=False, availabilityState="not_operating", statusLabels=["휴장"],
+                     availabilityEvidence=False)
+        grouped = source("A 사이트 (A1-A6)", 3)
+        source_ref = {"company_id": "91", "merchant_path": "/booking/3/bizes/123", "date": DAY.isoformat(),
+                      "url":"https://m.place.naver.com/accommodation/91/booking?guest=2&checkin=20261206&checkout=20261207"}
+        rooms = [c["title"] for c in [active, off, grouped]]
+        snap = {**listing([active, off, grouped]), "checkin_date": DAY.isoformat(), "selectedSaleSource": source_ref}
+        checks = [receipt(c) for c in [active, off, grouped]]
+        fact = selected_day_sales(rooms, snap, checks, DAY, company_id="91", registered_roster=True)
+        self.assertEqual((fact["registered"], fact["available"], fact["inferred_available"]), (1, 1, 0))
+        for notice in ("closed", "cutoff"):
+            self.assertIsNone(selected_day_sales(rooms, dict(snap, availabilityNotice=notice), checks, DAY,
+                                                 company_id="91", registered_roster=True))
 
     def test_unique_dated_new_pitches_count_without_writing_registration_or_manufacturing_rates(self):
         cards = [source(f"*D구역/호수뷰 {i}*데크/차박X", i, booked=True) for i in range(1, 21)]

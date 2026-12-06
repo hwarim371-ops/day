@@ -52,6 +52,17 @@ var BookingDeskEditor = (() => {
     }
     return checks;
   }
+  function shownChecks(entry, day, category) {
+    const checks = selectedChecks(entry,day);
+    const rows = category?.confirmedRooms ?? (typeof deskSelectedRooms === "function" ? deskSelectedRooms(entry,day) : null);
+    if (rows) {
+      for (const row of rows) {
+        if (row.availability_state !== "unknown") checks.set(row.room, {...row, matched:true, identity_item_key:row.item_key});
+        else if (!checks.get(row.room)) checks.set(row.room,null);
+      }
+    }
+    return checks;
+  }
   function observation(check) {
     if (!check) return {label:"미확인", tone:"unknown", note:""};
     let label = "미확인", tone = "unknown";
@@ -65,7 +76,7 @@ var BookingDeskEditor = (() => {
       if (check.sale_confirmed === true) { label = "예약 완료"; tone = "confirmed"; }
       else { label = "마감 · 사유 미확인"; tone = "review"; }
     }
-    return {label, tone, note:check.issue || ""};
+    return {label, tone, note:check.status_basis === "no_closure" ? "선택일 원본에 예약마감 표시 없음" : check.issue || ""};
   }
   function roomBadge(status, label = status.label) {
     return `<span class="desk-status desk-room-${status.tone}" data-state="${status.tone}" title="${escape(status.note || label)}"><span class="desk-status-mark" aria-hidden="true"></span>${escape(label)}</span>`;
@@ -232,7 +243,7 @@ var BookingDeskEditor = (() => {
     const groupNote = group ? `<small>${own(entry.result.group_offer_reviews,name) ? "대관 구역의 실물 객실 수 확인 필요" : "선택일 개별 객실 집계 제외"}</small>` : "";
     const amount = ledgerUnitPrice(check);
     const applied = check?.price_source === "manual" ? "직접 입력" : "AI 원장 최고가";
-    return roomBadge(o,label) +
+    return roomBadge(o,label) + (check?.status_basis === "no_closure" ? "<small>마감 표시 없음</small>" : "") +
       (amount !== null ? `<small>수집 시 원장 단가 ${amount.toLocaleString("ko-KR")}원 · ${applied}</small>` : "") + groupNote;
   }
   function confirmedRooms(entry, day, checks, category) {
@@ -257,19 +268,29 @@ var BookingDeskEditor = (() => {
     }
     return rooms;
   }
-  function salesTable(rooms, day) {
-    if (!rooms.length) return '<p class="desk-sales-empty">선택일 예약 상태를 확인한 개별 자리가 없습니다.</p>';
+  function salesTable(rooms, day, category) {
+    if (!rooms.length) {
+      const empty = category?.off ? "휴장일입니다." : category?.entry.held ? "수집 보류 중입니다." : "선택일 예약 상태를 확인할 수 없습니다.";
+      return `<p class="desk-sales-empty">${empty}</p>`;
+    }
     const next = nextNight(day);
     const available = rooms.filter(row => row.availability_state === "available").length;
-    const counts = `<p class="desk-category-figures">판매 자리 <b>${rooms.length}개</b> · 예약 가능 <b>${available}개</b> · 예약 완료 <b>${rooms.length - available}개</b></p>`;
+    const reserved = rooms.filter(row => row.sale_confirmed === true).length;
+    const unknown = rooms.length - available - reserved;
+    const rate = (100 * reserved / rooms.length).toLocaleString("ko-KR",{maximumFractionDigits:1});
+    const counts = `<p class="desk-category-figures">예약 완료 <b>${reserved}개</b> / 등록 사이트 <b>${rooms.length}개</b> · 가동률 <b>${rate}%</b> · 예약 가능 <b>${available}개</b>${unknown ? " · 일부 조회 · 상태 미확인 " + unknown + "개" : ""}</p>`;
     const rows = rooms.map(row => {
       const o = observation(row), price = ledgerUnitPrice(row);
       const amount = price !== null ? price.toLocaleString("ko-KR") + "원" : "";
       const source = row.price_source === "manual" ? "직접 입력" : "AI 원장 최고가";
       const basis = amount ? amount + "<small>" + source + "</small>" : "단가 미확인";
-      const estimate = o.tone === "available" ? "—" : amount || "단가 미확인";
-      return `<tr><td>${productAnchor(row.room,productUrl(row.item_key,day,next),"data-desk-live-room")}${row.registered === false ? "<small>원장 미등록</small>" : ""}</td>
-        <td>${roomBadge(o)}</td><td>${basis}</td><td>${estimate}</td></tr>`;
+      const estimate = o.tone === "confirmed" ? amount || "단가 미확인" : "—";
+      const url = productUrl(row.item_key,day,next);
+      const name = url ? productAnchor(row.room,url,"data-desk-live-room")
+        : row.status_basis === "no_closure" && row.source_url ? `<a href="${escape(row.source_url)}" target="_blank" rel="noopener noreferrer" aria-label="${escape(row.room)} 당일 예약 목록 열기">${escape(row.room)}</a>`
+        : escape(row.room);
+      return `<tr><td>${name}</td>
+        <td>${roomBadge(o)}${row.status_basis === "no_closure" ? "<small>마감 표시 없음</small>" : ""}</td><td>${basis}</td><td>${estimate}</td></tr>`;
     }).join("");
     return counts + `<table class="desk-sales-table"><caption class="desk-sr">${escape(day)} 개별 자리 예약 현황</caption>
       <thead><tr><th scope="col">판매 자리</th><th scope="col">예약 상태</th><th scope="col">수집 시 원장 단가</th><th scope="col">예약 건 추정 매출</th></tr></thead><tbody>${rows}</tbody></table>`;
@@ -313,7 +334,7 @@ var BookingDeskEditor = (() => {
       group.units.every(unit => typeof unit === "string" && unit.trim())).map(group => [group.room, group.units]));
   }
   function render(entry, draft, {day = "", locked = false, category} = {}) {
-    const form = currentForm(entry, draft), rows = roomLines(form), checks = selectedChecks(entry, day);
+    const form = currentForm(entry, draft), rows = roomLines(form), checks = shownChecks(entry,day,category);
     const counts = nameCounts(rows), confirmed = confirmedRooms(entry,day,checks,category);
     const result = entry.result || {}, proposal = entry.proposal || {};
     const ranges = groupRanges(entry);
@@ -332,8 +353,7 @@ var BookingDeskEditor = (() => {
         <div class="desk-source-links">
           ${catalogLink ? `<a href="${escape(catalogLink)}" target="_blank" rel="noopener noreferrer">상품 소개 최고가 ↗</a>` : ""}
           ${link ? `<a href="${escape(link)}" target="_blank" rel="noopener noreferrer">${catalogLink ? "당일 예약 목록" : "등록 플레이스 예약 페이지"} ↗</a>` : ""}</div></header>
-      ${salesTable(confirmed,day)}
-      ${category?.capacity > 0 ? `<p class="desk-category-figures">선택일 판매 ${category.capacity}자리 기준 · 예약률 <b>${(category.reservationRate * 100).toLocaleString("ko-KR", {maximumFractionDigits:1})}%</b> · 가동률 <b>${category.occupancyRate === null ? "미확인" : (category.occupancyRate * 100).toLocaleString("ko-KR", {maximumFractionDigits:1}) + "%"}</b></p>` : ""}
+      ${salesTable(confirmed,day,category)}
       <details class="desk-registered-editor" ${draft ? "open" : ""}><summary>등록 객실 편집 · ${(entry.rooms || []).length}개</summary>
       ${catalogSummary(entry)}
       ${issue ? `<div class="desk-edit-issue"><strong>점검 사유</strong><span>${escape(issue)}</span></div>` : ""}
@@ -392,7 +412,7 @@ var BookingDeskEditor = (() => {
       const message = validation(entry, draft);
       const note = editor.querySelector("[data-desk-validation]");
       note.hidden = !message; note.textContent = message;
-      const checks = confirmReset ? selectedChecks(entry, selectedDay()) : null;
+      const checks = confirmReset ? shownChecks(entry, selectedDay()) : null;
       [...editor.querySelectorAll("[data-desk-room-name]")].forEach((input, i) => {
         const invalid = invalidName(rows[i].name, counts);
         input.setAttribute("aria-invalid", String(invalid));
@@ -412,7 +432,7 @@ var BookingDeskEditor = (() => {
       onDraft(entry, draft);
     }
     function replaceRows(editor, entry, rows) {
-      const checks = selectedChecks(entry, selectedDay()), counts = nameCounts(rows);
+      const checks = shownChecks(entry, selectedDay()), counts = nameCounts(rows);
       editor.querySelector("[data-desk-lines]").innerHTML = rows.map((r,i) => line(r, checks.get(r.name.trim()), i, counts, entry, selectedDay())).join("");
       capture(editor, entry, true);
     }

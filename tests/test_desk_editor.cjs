@@ -145,7 +145,7 @@ test("수정 후 같은 원장을 재수집한 날에는 확인된 개별 자리
       group_offer_checks:[room("통대관 A","30")]}};
   const [live,ledger] = render(sample,null,{day}).split('<details class="desk-registered-editor"');
   assert.equal((live.match(/data-desk-live-room /g) || []).length,2);
-  assert.match(live,/판매 자리 <b>2개<\/b> · 예약 가능 <b>1개<\/b> · 예약 완료 <b>1개/);
+  assert.match(live,/예약 완료 <b>1개<\/b> \/ 등록 사이트 <b>2개<\/b> · 가동률 <b>50%<\/b> · 예약 가능 <b>1개/);
   assert.match(live,/50,000원<small>직접 입력<\/small><\/td><td>50,000원/);
   assert.doesNotMatch(live,/통대관 A|재고 미확인|data-desk-room-name|data-desk-remove/);
   assert.equal((ledger.match(/data-desk-room-name /g) || []).length,4);
@@ -156,13 +156,13 @@ test("수정 후 같은 원장을 재수집한 날에는 확인된 개별 자리
   assert.doesNotMatch(notYet,/data-desk-live-room/);
 });
 
-test("새로 판매한 개별 자리는 선택일 목록에만 추가하고 원장 편집·삭제 수에 영향을 주지 않는다", () => {
+test("미등록 상품은 등록 사이트 예약률과 편집 목록에 포함하지 않는다", () => {
   const added={room:"새 자리",item_key:available.identity_item_key.replace("456","900"),source_url:available.source_url.replace("456","900"),
     availability_state:"available",sale_confirmed:false,registered:false,price_source:"selected_date",price_amount:40000};
   const saved={...entry,result:{...entry.result,checked_at:day+"T12:00:00",
     selected_day_sales:{date:day,total:1,available:1,reserved:0,added:1,registered:0,revenue:0,priced_reserved:0,rooms:[added]}}};
   const [live,ledger]=render(saved,null,{day}).split('<details class="desk-registered-editor"');
-  assert.match(live,/새 자리<\/a><small>원장 미등록/); assert.doesNotMatch(live,/40,000원/);
+  assert.doesNotMatch(live,/새 자리<\/a>|원장 미등록/); assert.doesNotMatch(live,/40,000원/);
   assert.doesNotMatch(live,/data-desk-room-name|>A<\/a>/);
   assert.doesNotMatch(ledger,/새 자리|기존 이름 \d개가 목록에서 빠지는/);
   assert.equal((ledger.match(/data-desk-room-name /g)||[]).length,2);

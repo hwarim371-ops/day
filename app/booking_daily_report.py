@@ -5,7 +5,7 @@ from datetime import date, timedelta
 
 from openpyxl.comments import Comment
 
-from booking_business import observed_day_sales, unique_dated_entries, valid_day
+from booking_business import observed_day_sales, registered_section_size, unique_dated_entries, valid_day
 from booking_detail import dated_item_url
 from booking_pricing import PRICE_SOURCE_LABELS, ledger_rate
 from company_report import _append, _sheet
@@ -126,24 +126,30 @@ def observed_product(entry, name, result, checks, day, parser_version, has_histo
 def add_confirmed_daily_report(wb, entries, day, protected=()):
     """One row per verified physical site, with company rates using the same rows."""
     summary = _sheet(wb, "당일 업체 집계",
-                     ["체크인", "업체 ID", "캠핑장", "확인된 자리", "예약 완료", "예약 가능", "확인 자리 예약률",
-                      "단가 확인 예약 자리", "확인 자리 예상매출(원)"],
-                     [16, 18, 54, 16, 15, 15, 23, 23, 26], protected)
+                     ["체크인", "업체 ID", "캠핑장", "등록 사이트", "예약 완료", "예약 가능", "예약률·가동률",
+                      "단가 확인 예약 자리", "예상매출(원)", "일부 조회 미확인", "마감 표시 없음"],
+                     [16, 18, 54, 16, 15, 15, 23, 23, 26, 21, 20], protected)
     detail = _sheet(wb, "당일 객실 근거",
                     ["체크인", "업체 ID", "캠핑장", "분류", "확인한 사이트·객실", "예약 상태", "적용 단가(원)",
                      "단가 근거", "예약 예상매출(원)", "확인 시각", "해당 날짜 예약 원본", "원장 등록"],
                     [16, 18, 32, 30, 52, 16, 21, 26, 24, 25, 27, 16], protected)
-    summary["G1"].comment = Comment("확인된 예약 완료 자리 ÷ (확인된 예약 완료 + 예약 가능 자리)", "Camping Insights")
+    summary["G1"].comment = Comment("예약 완료 확인 수 ÷ 해당 날짜의 등록 사이트 수. 일부 조회는 확인된 예약만 포함합니다.", "Camping Insights")
     summary["I1"].comment = Comment("예약 완료 자리의 적용 단가 합계입니다. 단가가 없는 예약이 하나라도 있으면 공란입니다.", "Camping Insights")
     groups = defaultdict(list)
+    totals = {}
+    uncollected = Counter()
     for entry in unique_dated_entries(entries):
-        if not observed_day_sales(entry, day):
+        if entry.get("held") or entry.get("archived"):
             continue
-        result = entry["result"]
-        for room in result["selected_day_sales"]["rooms"]:
-            groups[str(entry.get("company_id") or entry["key"])].append((entry, room))
-    for company, included in groups.items():
-        sold, priced, amount = 0, 0, 0
+        company = str(entry.get("company_id") or entry["key"])
+        fact = observed_day_sales(entry, day)
+        if fact:
+            groups[company].extend((entry, room) for room in entry["result"]["selected_day_sales"].get("rooms", []))
+            totals.setdefault(company, []).append(fact)
+        else:
+            uncollected[company] += registered_section_size(entry, day)
+    for company, facts in totals.items():
+        included = groups[company]
         company_labels = []
         for entry, room in included:
             branch = entry.get("major") or entry["sheet_title"]
@@ -152,21 +158,23 @@ def add_confirmed_daily_report(wb, entries, day, protected=()):
                 company_labels.append(label)
             booked = room["availability_state"] == "closed" and room["sale_confirmed"] is True
             price = ledger_rate(room)
-            sold += booked
-            if booked and price is not None:
-                priced += 1
-                amount += price
             _append(detail, [day, company, branch, entry["sheet_title"], room["room"],
-                             "예약 완료" if booked else "예약 가능", price,
+                             "예약 완료" if booked else "예약 가능 · 마감 표시 없음" if room.get("status_basis") == "no_closure" else "예약 가능", price,
                              PRICE_SOURCE_LABELS[room["price_source"]] if price is not None else None,
                              price if booked else 0, entry["result"]["checked_at"], "원본 열기",
                              "등록" if room["registered"] else "당일 발견"], (), (7, 9))
             link = detail.cell(detail.max_row, 11)
             link.hyperlink = room["source_url"]
             link.style = "Hyperlink"
-        if included:
-            _append(summary, [day, company, " · ".join(company_labels), len(included), sold, len(included)-sold,
-                              sold/len(included), priced, amount if sold == priced else None], (7,), (9,))
+        total = sum(f["registered"] for f in facts) + uncollected[company]
+        sold = sum(f["reserved"] for f in facts)
+        available = sum(f["available"] for f in facts)
+        unknown = sum(f["unknown"] for f in facts) + uncollected[company]
+        inferred = sum(f["inferred_available"] for f in facts)
+        priced = sum(f["priced_reserved"] for f in facts)
+        revenue = sum(f["revenue"] for f in facts) if not unknown and all(f["revenue"] is not None for f in facts) else None
+        _append(summary, [day, company, " · ".join(company_labels), total, sold, available,
+                          sold / total, priced, revenue, unknown, inferred], (7,), (9,))
     for ws in (summary, detail):
         ws.auto_filter.ref = ws.dimensions
 

@@ -51,7 +51,7 @@ from booking_schedule import dated_zone_offers
 from booking_selected_sales import selected_day_sales
 from booking_business import POLICY, assess, desk_history, expected_room_count, valid_counts, valid_day, history_review_marker, observed_day_sales, recover_history_reviews, reviewed_histories, unique_dated_entries
 
-VERSION = "2.22.1"
+VERSION = "2.23.0"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -1202,18 +1202,33 @@ class Manager:
                             elif reservation_fact and (reservation_fact["reserved"], reservation_fact["total"]) == (
                                     result.reserved_count, result.saved_total):
                                 revenue = reservation_fact["revenue"]
-                        written = (wb is not None and (ok and not catalog_failed or closed and not conflict or evidence == "unknown")
-                                   and core.write_result_row(wb, result, checkin, reservation_fact=reservation_fact,
-                                                             ledger_revenue=revenue))
-                        history_changed = history_changed or written
                         selected_sales = None
                         if (kind == "collect" and key not in self.store.meta["archived"]
                                 and e.company_id not in self.store.meta.get("held_companies", ())):
-                            selected_sales = selected_day_sales(e.rooms, {"checkin_date": checkin.isoformat(), **snapshot},
-                                room_checks, checkin, company_id=e.company_id, rules=self.rules(e.company_id), allow_new=False,
+                            selected_sales = selected_day_sales(counted.rooms, {"checkin_date": checkin.isoformat(), **snapshot},
+                                room_checks, checkin, company_id=e.company_id, rules=self.rules(e.company_id),
+                                registered_roster=True, bindings=self.catalog_bindings(e),
                                 excluded_ids=sibling_ids, excluded_names=sibling_names,
                                 excluded_new_ids=archived_ids, excluded_new_names=archived_names,
                                 catalog_prices=self.store.meta.get("catalog_prices", {}).get(key, {}))
+                        roster_complete = bool(selected_sales and selected_sales.get("count_basis") == "registered_closure"
+                            and not selected_sales["unknown"] and not (catalog_failed or conflict or zone_reviews
+                            or proposal.get("changed") or proposal.get("review") or key in preserved_proposals)
+                            and result.occupancy_scope != "room_type" and not result.raw_observation)
+                        if roster_complete:
+                            inferred = {row["room"] for row in selected_sales["rooms"] if row.get("status_basis") == "no_closure"}
+                            pending_identity = (key in selected_review and any(not row.get("item_key")
+                                                for row in selected_sales["rooms"]))
+                            roster_complete = (not pending_identity and set(result.missing_rooms) <= inferred
+                                               and (ok or bool(result.missing_rooms)))
+                        if roster_complete:
+                            ok = True
+                            proposal["collection_review"] = False
+                            proposal.pop("review_reason", None)
+                        written = (wb is not None and (selected_sales or ok and not catalog_failed or closed and not conflict or evidence == "unknown")
+                                   and core.write_result_row(wb, result, checkin, reservation_fact=reservation_fact,
+                                                             ledger_revenue=revenue, registered_sales=selected_sales))
+                        history_changed = history_changed or written
                         checked_at = now()
                         with self.lock:
                             if not catalog_failed:
@@ -1231,7 +1246,7 @@ class Manager:
                                     and not catalog_failed and not proposal["changed"] and not proposal.get("review")
                                     and not conflict)
                                 inventory_verified = identity_inventory_verified and not result.missing_count and not zone_reviews
-                                observation = {"status": result.status, "price_basis": "ledger",
+                                observation = {"status": "정상" if roster_complete else result.status, "price_basis": "ledger",
                                     "reserved": None if evidence in {"closed", "unknown"} else result.reserved_count,
                                     "matched": result.matched_count, "total": None if evidence in {"closed", "unknown"} else result.saved_total,
                                     "occupancy_evidence": evidence, "raw_observation": getattr(result, "raw_observation", None),
@@ -1252,6 +1267,8 @@ class Manager:
                                     "diagnosis": changes,
                                     "stay_units": [dict(title=c["title"], state=c["availabilityState"],
                                         evidence=c["stayEvidence"]) for c in matches if c and c.get("stayEvidence")]}
+                                if roster_complete and result.status != "정상":
+                                    observation["source_status"] = result.status
                                 if reservation_fact is not None:
                                     observation["reservation_fact"] = reservation_fact
                                 if group_offer_checks:
@@ -1261,7 +1278,7 @@ class Manager:
                                 self._record_observation(key, observation)
                                 attempted_keys.add(key)
                                 if key in selected_review:
-                                    if counting_eligible:
+                                    if counting_eligible or roster_complete:
                                         resolved_reviews[key] = (observation["fingerprint"], observation["rules_revision"])
                                     else:
                                         resolved_reviews.pop(key, None)
@@ -1287,7 +1304,12 @@ class Manager:
                         adjustments = [f"{title} {len(items)}개" for title, items in (
                             ("연박 요금제 제외", rate_plans), ("대관 상품 제외", excluded_offers), ("대관 구성 보류", zone_reviews)) if items]
                         scope = f" (DB 등록 {len(e.rooms)}개, {', '.join(adjustments)})" if adjustments else ""
-                        self.log(f"{label} {e.major} / {e.sheet_title}: 마감 {result.reserved_count}/{result.saved_total}, 매칭 {result.matched_count}/{len(counted.rooms)}{scope} · {result.status}")
+                        if roster_complete:
+                            self.log(f"{label} {e.major} / {e.sheet_title}: 정상 · 등록 대상 {selected_sales['total']}개, "
+                                     f"예약 완료 {selected_sales['reserved']}개, 예약 가능 {selected_sales['available']}개 "
+                                     f"(마감 미표시 기준 {selected_sales['inferred_available']}개){scope}")
+                        else:
+                            self.log(f"{label} {e.major} / {e.sheet_title}: 마감 {result.reserved_count}/{result.saved_total}, 매칭 {result.matched_count}/{len(counted.rooms)}{scope} · {result.status}")
                         if changes["summary"] not in {"객실 구성 동일", "등록 객실 예약 상태 확인"}:
                             self.log(f"{e.sheet_title}: {changes['summary']}")
                     except Exception as exc:
@@ -1550,7 +1572,7 @@ class Manager:
         for merged in list(ws.merged_cells.ranges):
             ws.unmerge_cells(str(merged))
         ws.delete_rows(1, ws.max_row)
-        ws.append(["업체번호", "대분류", "중분류", "체크인", "마감 객실", "예약 상태 확인 객실", "DB 객실", "마감률", "입력 금액", "추정 매출", "수집 상태", "확인 시각"])
+        ws.append(["업체번호", "대분류", "중분류", "체크인", "마감 객실", "등록 사이트 수", "DB 객실", "예약률·가동률", "입력 금액", "추정 매출", "수집 상태", "확인 시각"])
         day = checkin.isoformat()
         for entry in self.state(histories={})["entries"]:
             if entry["archived"]:
@@ -1560,6 +1582,8 @@ class Manager:
             if result and result.get("date") != day:
                 status = "이전 기록 / 재수집 필요"
             sales = observed_day_sales(entry, day)
+            if sales and sales["unknown"]:
+                status = f"일부 조회 · 등록 {sales['registered']}개 중 상태 미확인 {sales['unknown']}개"
             reserved = sales["reserved"] if sales else None
             total = sales["total"] if sales else None
             manual = (entry.get("price_policy") or {}).get("mode") == "manual"
@@ -1650,6 +1674,13 @@ class Manager:
         with self.lock:
             if self.busy():
                 raise ValueError("작업 중에는 DB를 저장할 수 없습니다. 중지 후 저장해 주세요.")
+            if payload.get("create_company") is True:
+                edits = payload.get("edits")
+                if (not isinstance(edits, list) or len(edits) != 1 or not isinstance(edits[0], dict)
+                        or any(payload.get(k) for k in ("force_manual", "desk_batch", "review_edit", "from_proposal"))
+                        or any(edits[0].get(k) for k in ("key", "rooms_only", "from_proposal"))
+                        or not str(edits[0].get("major") or "").strip()):
+                    raise ValueError("신규 캠핑장 한 곳의 이름과 업체번호를 입력해 주세요.")
             if payload.get("desk_batch") is True:
                 return self._apply_desk_batch(payload)
             edits = payload.get("edits", [])

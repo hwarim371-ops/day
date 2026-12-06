@@ -46,6 +46,30 @@ class LedgerWorkbookTests(unittest.TestCase):
                 self.assertIsNone(status[5])
         wb.close()
 
+    def test_partial_two_of_five_survives_excel_roundtrip_and_day_overview(self):
+        checkin = date.fromisoformat(DAY)
+        names = [f"사이트 {i}" for i in range(1, 6)]
+        camp = core.DbEntry(2, "821297", "가야지", "사이트", "", names)
+        result = core.EntryResult(camp, 2, 2, 5, 2, 3, "일부 매칭", "", names[:2], names[2:], [],
+                                  occupancy_evidence="unknown")
+        sale = {"date": DAY, "registered": 5, "total": 2, "reserved": 2, "available": 0, "added": 0,
+                "price_basis": "ledger", "priced_reserved": 2, "revenue": 160000}
+        wb = Workbook()
+        self.assertTrue(core.write_result_row(wb, result, checkin, registered_sales=sale))
+        stream = BytesIO()
+        wb.save(stream)
+        wb.close()
+        stream.seek(0)
+        wb = load_workbook(stream)
+        ws = wb[camp.sheet_title]
+        self.assertEqual([ws.cell(2,c).value for c in (2, 3, 4, 6)], [2, 5, .4, None])
+        row, = core.read_result_history_from_ws(ws)
+        fact = row["selected_day_sales"]
+        self.assertEqual((fact["count_basis"], fact["unknown"], fact["available"]), ("registered_partial", 3, 0))
+        core.write_status_sheet(wb, [camp])
+        self.assertEqual(list(wb[core.STATUS_SHEET_NAME].values)[1][7:11], (2, 5, .4, None))
+        wb.close()
+
     def test_official_overview_counts_confirmed_rooms_but_ignores_day_quote(self):
         day = date.fromisoformat(DAY)
         ignored_quote = entry("42", 80000)
@@ -61,7 +85,7 @@ class LedgerWorkbookTests(unittest.TestCase):
         Manager._overview(manager, wb, day)
         _, unknown_amount, priced = list(wb[core.STATUS_SHEET_NAME].values)
         self.assertEqual(unknown_amount[4:10], (1, 3, 3, 1 / 3, None, None))
-        self.assertEqual(priced[4:10], (1, 3, 3, 1 / 3, None, 70000))
+        self.assertEqual(priced[4:10], (1, 3, 3, 1 / 3, None, None))
         wb.close()
 
 

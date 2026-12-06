@@ -36,6 +36,33 @@ class BatchDesk(unittest.TestCase):
             "desk_batch": True, "review_edit": True, "collect_after": False, "revision": self.state["revision"],
             "edits": list(edits), "source_approvals": list(approvals)}})
 
+    def test_new_company_can_start_without_rooms_and_survives_the_cloud_snapshot(self):
+        entries = self.m.store.entries()[0]
+        new = {"company_id":"874923611", "major":"신규 캠핑장", "sheet_title":"신규 캠핑장",
+               "price":"", "room_authority":"auto", "rooms":[]}
+        def register(edit, **extra):
+            return execute(FakeBridge(), self.m, {"kind":"apply", "payload":{
+                "revision":self.m.store.entries()[1], "create_company":True, "edits":[edit], **extra}})
+        reply, outcome = register(new)
+        self.assertEqual(outcome["state"], "completed")
+        revision = self.m.store.entries()[1]
+        with tempfile.TemporaryDirectory() as folder:
+            state = unpack(pack(self.m),folder)
+            row = next(e for e in state["entries"] if e["key"] == reply["keys"][0])
+            self.assertEqual((row["company_id"],row["rooms"],row["archived"]), (new["company_id"],[],False))
+            restored = Manager(Path(folder)).store.entries()[0]
+            self.assertEqual(restored[:-1],entries)
+            self.assertEqual(restored[-1].rooms,[])
+        for edit, extra in [
+            ({**new,"sheet_title":"다른 이름"}, {}),
+            ({**new,"company_id":"874923612"}, {}),
+            ({**new,"key":reply["keys"][0],"rooms":["새 이름"]}, {}),
+            ({**new,"company_id":"874923612","sheet_title":"다른 이름"},{"force_manual":True}),
+        ]:
+            with self.assertRaises(ValueError):
+                register(edit,**extra)
+        self.assertEqual(self.m.store.entries()[1],revision)
+
     def test_mixed_price_and_name_edit_commits_once_and_waits_for_collection(self):
         a,b,c = self.state["entries"]
         history_bytes = self.m.store.result.read_bytes()

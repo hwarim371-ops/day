@@ -1,14 +1,15 @@
 """Booking metrics for the individually verified physical units on a selected day."""
 import re
 from collections import Counter
-from datetime import date
+from datetime import date, timedelta
+from urllib.parse import parse_qs, urlsplit
 
 from booking_catalog_source import RATE_PLAN_TITLE, TYPE, individually_named
 from booking_pricing import apply_catalog_rates, ledger_rate
 from booking_schedule import is_whole_zone
-from room_classifier import grouped_room_inventory, item_key, normalize, partition
+from room_classifier import classify, grouped_room_inventory, item_key, normalize, partition
 from room_stays import (BOOKING_ITEM, BOOKING_CLOSED_LABELS, CONFIRMED_SALE_LABELS, DETAIL_NON_OPERATING,
-                        DETAIL_UNAVAILABLE, WEATHER_CLOSURE, confirmed_sale, dated_item_url, stay_length)
+                        DETAIL_UNAVAILABLE, WEATHER_CLOSURE, confirmed_sale, dated_item_url, stay_length, verified_dates)
 
 
 PRIVATE_HOUSE = re.compile(r"(?m)^\s*독채\s*[,，]\s*기준\s*\d+\s*인")
@@ -21,7 +22,7 @@ MULTIPLE_NUMBERS = re.compile(r"(?<!\d)(?:[A-Z]\s*[-_]?\s*)?\d{1,3}\s*[,，~～�
                               r"(?:[A-Z]\s*[-_]?\s*)?\d{1,3}(?![\d,])", re.I)
 
 
-def individual_unit(card, registered):
+def individual_unit(card, registered, *, roster=False):
     title = card["title"]
     text = str(card.get("text") or "")
     if (card.get("schemaVersion") != 3 or card.get("unitEvidence") is not True or card.get("overnightEvidence") is not True
@@ -32,6 +33,10 @@ def individual_unit(card, registered):
         return False
     if normalize(title) not in {normalize(line) for line in text.splitlines()}:
         return False
+    if roster and registered:
+        # The owner's one-row-per-site register supplies unit identity, unless
+        # the offer itself describes a pool, buyout or alternate stay tariff above.
+        return True
     if card.get("singleUnit") is True or individually_named(title):
         return True
     # A registered named pitch can have a unique product and physical footprint
@@ -61,9 +66,9 @@ def _state(card, check, day):
     return None
 
 
-def _unit_row(card, check, day, catalog_prices):
+def _unit_row(card, check, day, catalog_prices, *, roster=False):
     identity = item_key(card)
-    if not dated_item_url(card.get("itemUrl"), identity, day) or not individual_unit(card, bool(check)):
+    if not dated_item_url(card.get("itemUrl"), identity, day) or not individual_unit(card, bool(check), roster=roster):
         return None
     state = _state(card, check, day)
     if not state:
@@ -80,8 +85,159 @@ def _unit_row(card, check, day, catalog_prices):
             "price_amount": price["price_amount"], "price_source": price["price_source"]}
 
 
+def valid_roster_source(source, day, company_id=None):
+    """Check the saved listing belongs to this merchant and the requested one-night stay."""
+    if not isinstance(source, dict):
+        return False
+    try:
+        day = date.fromisoformat(day) if isinstance(day, str) else day
+        if not isinstance(day, date) or day == date.max or source.get("date") != day.isoformat():
+            return False
+        url = urlsplit(source.get("url") or "")
+    except (TypeError, ValueError):
+        return False
+    owner = source.get("company_id")
+    merchant = source.get("merchant_path")
+    if (not isinstance(owner, str) or not owner.isdecimal() or company_id is not None and owner != company_id
+            or not isinstance(merchant, str) or not re.fullmatch(r"/booking/\d+/bizes/\d+", merchant)
+            or url.scheme != "https" or url.fragment):
+        return False
+    q = parse_qs(url.query, keep_blank_values=True)
+    checkout = day + timedelta(days=1)
+    if url.netloc in {"m.booking.naver.com", "booking.naver.com"}:
+        return (url.path.rstrip("/") == merchant + "/items" and q.get("guests") == ["2"]
+                and not (q.keys() - {"startDate", "endDate", "guests", "area", "lang", "theme", "entry"})
+                and q.get("startDate") == [day.isoformat()] and q.get("endDate") == [checkout.isoformat()])
+    return (url.netloc in {"m.place.naver.com", "place.naver.com"}
+            and re.fullmatch(r"/(?:accommodation|place|camping)/" + owner + r"/(?:room|booking)/?", url.path) is not None
+            and q.get("guest", ["2"]) == ["2"] and q.get("level", ["top"]) == ["top"]
+            and q.get("checkin") == [day.strftime("%Y%m%d")]
+            and q.get("checkout") == [checkout.strftime("%Y%m%d")]
+            and not (q.keys() - {"guest", "businessCategory", "checkin", "checkout", "entry", "lang", "theme", "from", "entryDate", "level"}))
+
+
+def valid_roster_room(room, source, day):
+    if (not isinstance(room, dict) or not valid_roster_source(source, day) or room.get("registered") is not True
+            or not isinstance(room.get("room"), str) or not room["room"].strip()
+            or room.get("status_basis") != "no_closure" or room.get("availability_state") != "available"
+            or room.get("sale_confirmed") is not False):
+        return False
+    item = room.get("item_key")
+    if item is None:
+        return room.get("source_url") == source["url"]
+    day = date.fromisoformat(day) if isinstance(day, str) else day
+    return (dated_item_url(room.get("source_url"), item, day)
+            and BOOKING_ITEM.fullmatch(item)[1] == source["merchant_path"])
+
+
+def _list_source(snapshot, checks, day, owner):
+    if (snapshot.get("listingStable") is not True or snapshot.get("occupancy_evidence") != "verified"
+            or snapshot.get("availabilityNotice") or not snapshot.get("roomCards") or not owner):
+        return None
+    merchants = {hit[1] for c in snapshot["roomCards"] if (hit := BOOKING_ITEM.fullmatch(item_key(c)))}
+    if len(merchants) != 1:
+        return None
+    merchant = next(iter(merchants))
+    products = [card for card in snapshot["roomCards"] if card.get("unitEvidence") and card.get("overnightEvidence")
+                and classify(card)[0] == "room"]
+    if not products or not all(dated_item_url(card.get("itemUrl"), item_key(card), day) for card in products):
+        return None
+    source = snapshot.get("selectedSaleSource")
+    if valid_roster_source(source, day, owner) and source["merchant_path"] == merchant and (
+            not snapshot.get("url") or snapshot["url"] == source["url"]):
+        return source
+    # Older fetchers can still prove a direct visit to the owner's Place tab.
+    source = {"company_id": owner, "date": day.isoformat(), "merchant_path": merchant, "url": snapshot.get("url")}
+    if (valid_roster_source(source, day, owner) and urlsplit(source["url"]).netloc in {"m.place.naver.com", "place.naver.com"}
+            and verified_dates(snapshot, day, 1) and any(dated_item_url(c.get("source_url"), c.get("identity_item_key"), day)
+                                                       for c in checks)):
+        return source
+    return None
+
+
+def _eligible_name(name):
+    text = str(name or "")
+    return bool(text.strip() and not (grouped_room_inventory(text) or is_whole_zone(text) or TYPE.search(text)
+                                      or POOLED.search(text) or MULTIPLE_NUMBERS.search(text) or RATE_PLAN_TITLE.search(text))
+                and classify({"title": text})[0] == "room")
+
+
+def eligible_registered_rooms(rooms, *, rules=None, bindings=None, excluded_ids=(), excluded_names=()):
+    bindings, rules = bindings or {}, rules or {}
+    omitted_names = {normalize(name) for name in excluded_names}
+    omitted_ids = {iid for iid in excluded_ids if iid}
+    return [room for room in rooms if _eligible_name(room) and normalize(room) not in omitted_names
+            and bindings.get(normalize(room)) not in omitted_ids
+            and rules.get(bindings.get(normalize(room)), {}).get("mode") not in {"exclude", "outside_manual_list"}]
+
+
+def _roster_restriction(card, check):
+    labels = {normalize(label) for label in [*(card.get("statusLabels") or []), *(card.get("detailStatusLabels") or [])]}
+    sold = (check.get("sale_confirmed") is True or check.get("reserved") is True or check.get("availability_state") == "closed"
+            or card.get("saleConfirmed") is True or card.get("reserved") is True
+            or card.get("availabilityState") == "closed" or bool(labels & (CONFIRMED_SALE_LABELS | BOOKING_CLOSED_LABELS)))
+    detail = {card.get("detailAvailability"), check.get("detail_availability")}
+    if sold or "conflict" in detail:
+        return "conflict"
+    if (card.get("bookingDisabled") is True or card.get("availabilityState") in {"not_operating", "unavailable"}
+            or "restricted" in detail or labels & (DETAIL_NON_OPERATING | DETAIL_UNAVAILABLE)
+            or any(WEATHER_CLOSURE.fullmatch(normalize(line)) for line in str(card.get("text") or "").splitlines())):
+        return "off"
+    return None
+
+
+def _roster_sales(rooms, snapshot, checks, day, source, rules, catalog_prices, excluded_ids, bindings):
+    raw = snapshot["roomCards"]
+    by_item = {item_key(card): card for card in raw}
+    by_name = {normalize(card.get("title")): card for card in raw}
+    ids = Counter(item_key(card) for card in raw)
+    names = Counter(normalize(card.get("title")) for card in raw)
+    checks_by_name = {normalize(check.get("room")): check for check in checks}
+    check_names = Counter(normalize(check.get("room")) for check in checks)
+    rows, used = [], set()
+    for room in rooms:
+        name = normalize(room)
+        check = checks_by_name.get(name, {})
+        known_id = check.get("identity_item_key") or bindings.get(name)
+        if known_id and (not isinstance(known_id, str) or known_id in used
+                         or not (key := BOOKING_ITEM.fullmatch(known_id)) or key[1] != source["merchant_path"]):
+            return None
+        card = by_item.get(known_id) or by_name.get(name)
+        identity = item_key(card) if card else None
+        if check_names[name] > 1 or (card and (identity in used or ids[identity] > 1 or names[normalize(card.get("title"))] > 1
+                or known_id and identity != known_id or not dated_item_url(card.get("itemUrl"), identity, day)
+                or BOOKING_ITEM.fullmatch(identity)[1] != source["merchant_path"])):
+            return None
+        if known_id:
+            used.add(known_id)
+        if card:
+            used.add(identity)
+            if (identity in excluded_ids or classify(card, rules)[0] != "room" or not individual_unit(card, True, roster=True)):
+                continue
+            bound = {**check, "room": room}
+            if not check.get("matched"):
+                bound["availability_state"] = card.get("availabilityState")
+            observed = _unit_row(card, bound, day, catalog_prices, roster=True)
+            if observed:
+                rows.append({**observed, "status_basis": "observed"})
+                continue
+            restriction = _roster_restriction(card, check)
+            if restriction == "off":
+                continue
+            if restriction:
+                return None
+        if check.get("detail_availability") in {"restricted", "conflict"} or check.get("sale_confirmed") is True:
+            return None
+        rows.append({"room": room, "registered": True, "item_key": identity,
+                     "source_url": card["itemUrl"] if card else source["url"],
+                     "status_basis": "no_closure", "availability_state": "available", "sale_confirmed": False,
+                     "price_amount": ledger_rate(check), "price_source": check.get("price_source") if ledger_rate(check) else None})
+    return summarize_selected_rooms(rows, day.isoformat(), len(rows), source)
+
+
 def selected_day_sales(rooms, snapshot, checks, day, *, rules=None, allow_new=True, excluded_ids=(),
-                       excluded_names=(), excluded_new_ids=(), excluded_new_names=(), catalog_prices=None, company_id=None):
+                       excluded_names=(), excluded_new_ids=(), excluded_new_names=(), catalog_prices=None, company_id=None,
+                       registered_roster=False, bindings=None):
     """Return dated unit receipts. Unresolved rooms and unassigned split-category products are omitted.
 
     For archived replay, pass only the company snapshot saved with this observation,
@@ -90,6 +246,20 @@ def selected_day_sales(rooms, snapshot, checks, day, *, rules=None, allow_new=Tr
     """
     if not isinstance(day, date) or day == date.max or not snapshot or snapshot.get("checkin_date") != day.isoformat():
         return None
+    if registered_roster:
+        bindings = bindings or {}
+        if snapshot.get("availabilityNotice"):
+            return None
+        rooms = eligible_registered_rooms(rooms, rules=rules, bindings=bindings, excluded_ids=excluded_ids,
+                                          excluded_names=excluded_names)
+        if not rooms or len({normalize(room) for room in rooms}) != len(rooms):
+            return None
+        allow_new = False
+        source = _list_source(snapshot, checks, day, company_id)
+        if source:
+            roster = _roster_sales(rooms, snapshot, checks, day, source, rules, catalog_prices, excluded_ids, bindings)
+            if roster:
+                return roster
     raw = snapshot.get("roomCards") or []
     if snapshot.get("listingStable") is not True or snapshot.get("occupancy_evidence") != "verified":
         if snapshot.get("occupancy_evidence") != "unknown" or snapshot.get("availabilityNotice"):
@@ -156,14 +326,28 @@ def selected_day_sales(rooms, snapshot, checks, day, *, rules=None, allow_new=Tr
             row = _unit_row(card, {}, day, catalog_prices)
             if row:
                 rows.append(row)
-    return summarize_selected_rooms(rows, day.isoformat(), len(rooms))
+    fact = summarize_selected_rooms(rows, day.isoformat(), len(rooms), registered_roster=registered_roster)
+    if fact and registered_roster and fact["unknown"]:
+        known = {normalize(row["room"]) for row in rows}
+        fact["unknown_rooms"] = [name for name in rooms if normalize(name) not in known]
+    return fact
 
 
-def summarize_selected_rooms(rows, day, registered):
+def summarize_selected_rooms(rows, day, registered, listing_source=None, *, registered_roster=False):
     if not rows:
         return None
     booked = [row for row in rows if row["sale_confirmed"]]
     prices = [amount for row in booked if (amount := ledger_rate(row)) is not None]
-    return {"date": day, "price_basis": "ledger", "registered": registered, "total": len(rows), "reserved": len(booked),
+    roster = listing_source is not None or registered_roster
+    if roster and (registered < len(rows) or any(not row["registered"] for row in rows)):
+        return None
+    coverage = {}
+    if roster:
+        coverage = {"count_basis": "registered_closure" if listing_source else "registered_partial",
+                    "unknown": registered - len(rows), "inferred_available": sum(row.get("status_basis") == "no_closure" for row in rows)}
+        if listing_source:
+            coverage["listing_source"] = listing_source
+    return {**coverage, "date": day, "price_basis": "ledger", "registered": registered, "total": registered if roster else len(rows), "reserved": len(booked),
             "available": len(rows) - len(booked), "added": sum(not row["registered"] for row in rows),
-            "priced_reserved": len(prices), "revenue": sum(prices) if len(prices) == len(booked) else None, "rooms": rows}
+            "priced_reserved": len(prices), "revenue": sum(prices) if len(prices) == len(booked)
+            and (not roster or len(rows) == registered) else None, "rooms": rows}

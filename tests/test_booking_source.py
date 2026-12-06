@@ -153,11 +153,56 @@ class BookingSource(unittest.TestCase):
             self.assertNotIn("observed_price_amount", check)
             self.assertIsNone(failed["identity_item_key"])
             sales = result["selected_day_sales"]
-            self.assertEqual((sales["registered"], sales["reserved"], sales["total"], sales["revenue"]),
-                             (2, 1, 1, None))
+            self.assertEqual((sales["registered"], sales["reserved"], sales["available"], sales["unknown"],
+                              sales["total"], sales["revenue"]), (2, 1, 0, 1, 2, None))
+            self.assertEqual(sales["unknown_rooms"], [second])
             sold, = sales["rooms"]
             self.assertEqual((sold["room"], sold["item_key"]), (first, key))
             self.assertNotIn("observed_price_origin", sold)
+
+    def test_complete_registered_closure_counts_as_an_operational_success(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from openpyxl import Workbook
+        from booking_manager import Manager
+        from cloud.runner import execute
+        from test_cloud import FakeBridge
+        from test_manager import FakeCollector
+        from test_selected_day_sales import DAY as when, source
+
+        rooms = ["햇빛동", "불빛동", "물빛동", "별빛동", "달빛동"]
+        cards = [source(room, i, booked=i in (2, 4)) for i, room in enumerate(rooms)]
+        for card in cards:
+            if not card["reserved"]:
+                card.update(availabilityState="unknown", availabilityEvidence=False)
+        url = core.build_naver_room_url(COMPANY, when)
+        proof = {"url": url, "date": when.isoformat(), "company_id": COMPANY, "merchant_path": "/booking/3/bizes/123"}
+
+        class RosterCollector(FakeCollector):
+            def get_snapshot(self, company):
+                return url, {"url": url, "roomCards": cards, "listingStable": True, "occupancy_evidence": "verified",
+                             "selectedSaleSource": proof, "checkin_date": when.isoformat()}
+
+        with TemporaryDirectory() as tmp:
+            wb = Workbook()
+            wb.active.title = "DB"
+            wb.active.append(["고유번호", "대분류", "중분류", "금액", *[f"세분류{i}" for i in range(len(rooms))]])
+            wb.active.append([COMPANY, "공주", "히어위고", "", *rooms])
+            wb.save(Path(tmp) / core.DB_FILENAME)
+            wb.close()
+            mgr = Manager(tmp)
+            _, revision = mgr.store.entries()
+            with patch.object(core, "BrowserCollector", RosterCollector):
+                _, job = execute(FakeBridge(), mgr, {"kind": "collect", "payload": {
+                    "all": True, "revision": revision, "date": when.isoformat()}})
+            entry, = mgr.state()["entries"]
+            result = entry["result"]
+            self.assertEqual((job["normal"], job["issues"], result["status"], entry["review_kind"]), (1, 0, "정상", None))
+            self.assertTrue(any("마감 미표시 기준 3개" in log["text"] for log in job["logs"]))
+            self.assertEqual((result["matched"], result["missing"], result["occupancy_evidence"]), (2, 3, "unknown"))
+            self.assertIn("3", result["source_status"])
+            self.assertEqual(result["selected_day_sales"]["reserved"], 2)
+            self.assertEqual(result["selected_day_sales"]["available"], 3)
 
     def test_all_new_units_require_independent_owner_listing_and_one_section(self):
         from booking_selected_sales import selected_day_sales

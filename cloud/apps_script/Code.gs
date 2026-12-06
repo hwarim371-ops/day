@@ -667,6 +667,81 @@ function doGet() {
   } catch (_) { return HtmlService.createHtmlOutput('소유자 Google 계정으로 로그인해 주세요.'); }
 }
 
+function historicalListing_(source, day, next) {
+  if (!source || source.date !== day || typeof source.company_id !== 'string' || !/^\d+$/.test(source.company_id) ||
+      !/^\/booking\/\d+\/bizes\/\d+$/.test(source.merchant_path || '')) return null;
+  const link = /^https:\/\/(?:m\.)?(booking|place)\.naver\.com(\/[^?#]+)\?([^#]+)$/.exec(source.url || '');
+  if (!link) return null;
+  const booking = link[1] === 'booking', path = link[2].replace(/\/$/, '');
+  if (booking ? path !== source.merchant_path + '/items' :
+      !new RegExp('^/(?:accommodation|place|camping)/' + source.company_id + '/(?:room|booking)$').test(path)) return null;
+  const allowed = booking ? ['startDate','endDate','guests','area','entry','lang','theme'] :
+    ['checkin','checkout','guest','businessCategory','entry','lang','theme','from','entryDate','level'];
+  const query = new Map();
+  try {
+    for (const field of link[3].split('&')) {
+      const pos = field.indexOf('='), key = decodeURIComponent(pos < 0 ? field : field.slice(0, pos));
+      if (!allowed.includes(key) || query.has(key)) return null;
+      query.set(key, decodeURIComponent(pos < 0 ? '' : field.slice(pos + 1)));
+    }
+  } catch (_) { return null; }
+  const dated = booking ? query.get('startDate') === day && query.get('endDate') === next && query.get('guests') === '2' :
+    query.get('checkin') === day.replace(/-/g, '') && query.get('checkout') === next.replace(/-/g, '') &&
+      (!query.has('guest') || query.get('guest') === '2') && (!query.has('level') || query.get('level') === 'top');
+  return dated ? {company_id:source.company_id, merchant_path:source.merchant_path, date:day, url:source.url} : null;
+}
+
+function historicalSales_(sales, day) {
+  if (!sales || sales.date !== day || !/^\d{4}-\d\d-\d\d$/.test(day) || day >= '9999-12-31') return null;
+  const stamp = Date.parse(day + 'T00:00:00Z');
+  if (!Number.isFinite(stamp) || new Date(stamp).toISOString().slice(0,10) !== day) return null;
+  const next = new Date(stamp + 86400000).toISOString().slice(0,10);
+  if (!['registered','total','added','reserved','available','priced_reserved'].every(k => Number.isSafeInteger(sales[k]) && sales[k] >= 0)
+      || !sales.registered || !sales.total || sales.priced_reserved > sales.reserved) return null;
+  const source = historicalListing_(sales.listing_source, day, next);
+  if (sales.listing_source && !source) return null;
+  let {reserved, available, priced_reserved, revenue} = sales;
+  let inferred = sales.inferred_available === undefined ? 0 : sales.inferred_available;
+  let ledger = sales.price_basis === 'ledger';
+  if (Array.isArray(sales.rooms)) {
+    const rows = sales.rooms.filter(r => r && r.registered === true);
+    const ids = new Set(), names = new Set();
+    for (const room of rows) {
+      const name = legacyRoomName_(room.room), id = room.item_key;
+      if (typeof room.room !== 'string' || !name || names.has(name) || (id && (typeof id !== 'string' || ids.has(id)))) return null;
+      names.add(name);
+      if (id) ids.add(id);
+      const noClosure = room.status_basis === 'no_closure';
+      if (source && id && !id.startsWith('product:' + source.merchant_path + '/items/')) return null;
+      if (noClosure && (!source || sales.count_basis !== 'registered_closure' || room.availability_state !== 'available')) return null;
+      if (!(noClosure && !id && room.source_url === source.url) && !datedRoomLink_(room.source_url, id, day, next)) return null;
+      if (!(room.availability_state === 'available' && room.sale_confirmed === false ||
+            room.availability_state === 'closed' && room.sale_confirmed === true)) return null;
+    }
+    const booked = rows.filter(r => r.sale_confirmed);
+    const prices = booked.filter(r => ['manual','catalog_high'].includes(r.price_source) && legacyUnitPrice_(r.price_amount));
+    reserved = booked.length;
+    available = rows.length - reserved;
+    inferred = rows.filter(r => r.status_basis === 'no_closure').length;
+    priced_reserved = prices.length;
+    revenue = prices.length === reserved ? prices.reduce((sum,r) => sum + r.price_amount, 0) : null;
+    ledger = true;
+  } else {
+    if (sales.rooms != null || sales.added || (sales.count_basis ?
+        !['registered_closure','registered_partial'].includes(sales.count_basis) || sales.total !== sales.registered ||
+        sales.unknown !== sales.registered - available - reserved : sales.total !== available + reserved)) return null;
+  }
+  const unknown = sales.registered - reserved - available;
+  if (unknown < 0 || !reserved && !available || !Number.isSafeInteger(inferred) || inferred < 0 || inferred > available ||
+      inferred && (!source || sales.count_basis !== 'registered_closure') || sales.count_basis === 'registered_closure' && unknown) return null;
+  return {date:day, reserved, available, total:sales.registered, registered:sales.registered, unknown, added:0,
+    count_basis:unknown || sales.count_basis === 'registered_partial' ? 'registered_partial' : 'registered_closure', inferred_available:inferred,
+    price_basis:ledger ? 'ledger' : null, priced_reserved:ledger ? priced_reserved : 0,
+    revenue:unknown ? null : !reserved ? 0 :
+      ledger && priced_reserved === reserved && Number.isSafeInteger(revenue) && revenue > 0 ? revenue : null,
+    ...(source ? {listing_source:source} : {})};
+}
+
 function deskHistory_(date) {
   const stamp = Date.parse(date + 'T00:00:00Z');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < '0001-01-01' || !Number.isFinite(stamp)
@@ -686,9 +761,7 @@ function deskHistory_(date) {
         ['policy_version', 'date', 'reason', 'assumed_closed', 'day_type', 'sufficient', 'weekday_rate', 'weekend_rate']);
       if (record.reservation_fact) row.reservation_fact = pick(record.reservation_fact, ['reserved', 'total', 'revenue', 'price_basis']);
       if (Object.prototype.hasOwnProperty.call(record, 'selected_day_sales')) {
-        legacySalesLedger_(record.selected_day_sales,record.date);
-        row.selected_day_sales = record.selected_day_sales ? pick(record.selected_day_sales,
-          ['date', 'reserved', 'available', 'total', 'revenue', 'priced_reserved', 'registered', 'added', 'price_basis']) : null;
+        row.selected_day_sales = historicalSales_(record.selected_day_sales, record.date);
       }
       if (record.raw_observation) row.raw_observation = pick(record.raw_observation, ['closed', 'total', 'confirmed_sold']);
       days.set(record.date, row);
@@ -801,6 +874,17 @@ function dispatch_(kind, payload, requestId, origin) {
   if (payload.ai_monitor === true && !origin) installAiMonitorTimer_();
   const manifest = current_();
   const state = json_(manifest.files['state.json']);
+  if (payload.create_company === true) {
+    const edit = Array.isArray(payload.edits) && payload.edits.length === 1 && payload.edits[0];
+    if (kind !== 'apply' || !edit || edit.key || edit.rooms_only || edit.from_proposal || payload.force_manual ||
+        payload.desk_batch || payload.review_edit || payload.from_proposal || !/^\d{5,15}$/.test(edit.company_id) ||
+        typeof edit.major !== 'string' || !edit.major.trim() || typeof edit.sheet_title !== 'string' || !edit.sheet_title.trim())
+      throw new Error('신규 캠핑장 한 곳의 이름과 업체번호를 입력해 주세요.');
+    if (state.entries.some(e => String(e.company_id) === String(edit.company_id)))
+      throw new Error('이미 등록된 업체번호입니다. 원장 전체, 보류 또는 보관한 항목에서 확인해 주세요.');
+    if (state.entries.some(e => String(e.sheet_title).trim().toLowerCase() === edit.sheet_title.trim().toLowerCase()))
+      throw new Error('사용 중인 분류명입니다. 다른 분류명을 입력해 주세요.');
+  }
   const manualForce = kind === 'apply' && payload.force_manual === true && Array.isArray(payload.edits)
     && payload.edits.length > 0 && payload.edits.every(e => e && e.room_authority === 'manual');
   if (payload.revision !== state.revision && !manualForce) throw new Error('DB가 변경되었습니다. 새로고침 후 다시 선택해 주세요.');

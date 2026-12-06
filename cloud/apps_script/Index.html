@@ -2220,7 +2220,7 @@ body {
 .top-actions #collectAll:hover:not(:disabled) { background: #eaf4ee; }
 .desk-kpis {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   padding: 24px 0;
 }
 .desk-kpi {
@@ -2494,9 +2494,9 @@ body {
   .desk-table .desk-company > td { display: block; padding: 0; height: auto; min-width: 0; border: 0; background: transparent; font-size: 13px; }
   .desk-table .desk-company > td:first-child { grid-column: 1 / 3; grid-row: 1; }
   .desk-table .desk-company > td:nth-child(2) { grid-column: 1; grid-row: 2; color: var(--desk-muted); font-size: 11px; padding-left: 23px; }
-  .desk-table .desk-company > td:nth-child(2)::before { content: "확인된 자리 "; }
-  .desk-table .desk-company > td:nth-child(3)::before { content: "예약률"; }
-  .desk-table .desk-company > td:nth-child(4)::before { content: "추정 가동률"; }
+  .desk-table .desk-company > td:nth-child(2)::before { content: "등록 사이트 "; }
+  .desk-table .desk-company > td:nth-child(3)::before { content: "예약 완료"; }
+  .desk-table .desk-company > td:nth-child(4)::before { content: "가동률"; }
   .desk-table .desk-company > td:nth-child(5)::before { content: "예상 매출"; }
   .desk-table .desk-company > td:nth-child(n+3):nth-child(-n+5) { grid-row: 3; }
   .desk-table .desk-company > td:nth-child(n+3):nth-child(-n+5)::before { display: block; margin: 0 0 1px; color: var(--desk-muted); font-weight: 500; font-size: 10px; }
@@ -2542,7 +2542,7 @@ body {
 .desk-warning { color: #8a3e24; background: #fff3e9; padding: 8px 10px; border-left: 3px solid #be7952; }
 .desk-warning button { min-height: 29px; padding: 3px 8px; }
 .desk-bulk-actions button:not(:disabled):active, .desk-tools-panel button:active { transform: translateY(1px); }
-.desk-charts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 4px 0 13px; }
+.desk-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 4px 0 13px; }
 .desk-charts > div { display: grid; gap: 4px; min-width: 0; padding-inline: 16px; }
 .desk-charts > div + div { border-left: 1px solid var(--desk-rule); }
 .desk-charts strong { font-size: 13px; }
@@ -2580,13 +2580,18 @@ body {
 .desk-collect-caption { display: grid; justify-items: start; gap: 1px; line-height: 1.15; }
 .desk-collect-caption small { font-size: 10px; font-weight: 500; line-height: 1.15; }
 
+.desk-brand strong { display: block; }
+.desk-version { display: block; color: #c9e5d8; font-size: 11px; font-weight: 500; line-height: 1.3; }
+.desk-roster-title { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
+.desk-roster-title #addCamp { min-height: 34px; padding: 5px 10px; white-space: nowrap; }
+
 #cloudPending{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:1000;max-width:calc(100% - 32px);padding:12px 18px;background:#163e2e;color:white;border-radius:6px;box-shadow:0 3px 18px #0002;font-size:14px;letter-spacing:0}#cloudPending[hidden]{display:none}</style>
   </head>
   <body>
     <a class="desk-skip" href="#deskMain">본문으로 이동</a>
     <header class="masthead">
       <div class="masthead-inner">
-        <div class="desk-brand"><i data-lucide="tent"></i><strong>캠핑 인사이트</strong></div>
+        <div class="desk-brand"><i data-lucide="tent"></i><div><strong>캠핑 인사이트</strong><small id="version" class="desk-version">화면 2.23.0</small></div></div>
         <nav class="desk-nav" aria-label="주 메뉴">
           <button data-view="desk" class="active">운영 현황</button>
           <button data-view="discovery">지역 검색</button>
@@ -2598,8 +2603,6 @@ body {
             <i data-lucide="chevron-down"></i>
           </summary>
           <div class="desk-tools-panel">
-            <small id="version">Google Drive</small>
-            <button id="addCamp"><i data-lucide="plus"></i>야영장 추가</button>
             <button id="deskOrder"><i data-lucide="arrow-up-down"></i>표시 순서 편집</button>
             <button id="deskArchived"><i data-lucide="archive-restore"></i>보관한 항목</button>
             <div class="file-links">
@@ -2656,25 +2659,21 @@ body {
             <button type="button" id="deskAiHistory" class="text-button">수집 기록</button>
           </div>
           <div id="deskKpis" class="desk-kpis" aria-label="선택 날짜 운영 지표">
-            <div class="desk-kpi"><span>예약률</span><strong>—</strong><small>예약 확인 범위 조회 중</small></div>
-            <div class="desk-kpi"><span>추정 가동률</span><strong>—</strong><small>영업 객실 조회 중</small></div>
+            <div class="desk-kpi"><span>가동률 (예약률)</span><strong>—</strong><small>등록 사이트와 예약 완료 수 조회 중</small></div>
             <div class="desk-kpi"><span>예상 매출</span><strong>—</strong><small>객실 금액 조회 중</small></div>
           </div>
           <button id="deskLatest" class="desk-latest" hidden>최근 수집일 보기</button>
           <details id="deskTrend" class="desk-trend">
-            <summary><i data-lucide="chevron-right"></i><strong>운영 추이</strong><span>예약률 · 가동률 · 예상 매출</span></summary>
-            <div class="desk-trend-controls">
-              <label>계산 기준 <select id="deskMode"><option value="adjusted">영업일 보정</option><option value="raw">원본 관측</option></select></label>
-            </div>
+            <summary><i data-lucide="chevron-right"></i><strong>운영 추이</strong><span>가동률 · 예상 매출</span></summary>
             <div id="deskTrendContent"></div>
           </details>
           <section class="desk-roster" aria-labelledby="deskRosterTitle">
             <div class="desk-roster-controls">
               <div class="desk-toolbar">
-                <h2 id="deskRosterTitle">업체별 운영 현황</h2>
+                <div class="desk-roster-title"><h2 id="deskRosterTitle">업체별 운영 현황</h2><button id="addCamp" type="button" disabled><i data-lucide="plus"></i>캠핑장 추가</button></div>
                 <div id="deskFilters" class="desk-filters" role="group" aria-label="업체 상태 필터">
-                  <button data-desk-filter="all" aria-pressed="true">예약 확인 <span data-desk-filter-count="all"></span></button>
-                  <button data-desk-filter="ledger" aria-pressed="false">원장 전체 <span data-desk-filter-count="ledger"></span></button>
+                  <button data-desk-filter="ledger" aria-pressed="true">원장 전체 <span data-desk-filter-count="ledger"></span></button>
+                  <button data-desk-filter="all" aria-pressed="false">예약 확인 <span data-desk-filter-count="all"></span></button>
                   <button data-desk-filter="issue" aria-pressed="false">점검 필요 <span data-desk-filter-count="issue"></span></button>
                   <button data-desk-filter="draft" aria-pressed="false">수정 중 <span data-desk-filter-count="draft"></span></button>
                   <button data-desk-filter="held" aria-pressed="false">보류 <span data-desk-filter-count="held"></span></button>
@@ -2693,7 +2692,7 @@ body {
             </div>
             <div class="desk-table-wrap">
               <table class="desk-table" aria-labelledby="deskRosterTitle">
-                <thead><tr><th scope="col">업체명</th><th scope="col">확인된 자리</th><th scope="col">예약률</th><th scope="col">추정 가동률</th><th scope="col">예상 매출</th><th scope="col">예약 수집 상태</th><th scope="col" class="desk-choice"><label title="현재 표시된 업체 전체 선택"><input id="deskSelectAll" type="checkbox" aria-label="현재 표시된 업체 전체 선택" disabled><span class="desk-small-select-label">전체 선택</span></label></th></tr></thead>
+                <thead><tr><th scope="col">업체명</th><th scope="col">등록 사이트</th><th scope="col">예약 완료</th><th scope="col">가동률 (예약률)</th><th scope="col">예상 매출</th><th scope="col">예약 수집 상태</th><th scope="col" class="desk-choice"><label title="현재 표시된 업체 전체 선택"><input id="deskSelectAll" type="checkbox" aria-label="현재 표시된 업체 전체 선택" disabled><span class="desk-small-select-label">전체 선택</span></label></th></tr></thead>
                 <tbody id="deskRows"><tr><td colspan="7" class="desk-empty">등록 업체를 불러오는 중입니다.</td></tr></tbody>
               </table>
             </div>
@@ -3314,9 +3313,12 @@ window.BookingDeskDrafts = (() => {
   }
   return {create, initial, validate};
 })();
-</script><script>/* Selected-night operating figures use only identifiable sites observed for that night. */
-function deskMetrics(entries, day, {historyByKey = {}, mode = "adjusted", parserVersion} = {}) {
-  const groups = [], identities = new Map();
+</script><script>/* Daily rates count confirmed reservations against the registered sites for that collection. */
+function deskMetrics(entries, day, {historyByKey = {}, mode = "adjusted", parserVersion, currentDay} = {}) {
+  const groups = [], identities = new Map(), portfolioSites = new Set();
+  const current = currentDay ? day === currentDay : entries.some(entry => entry.result?.date === day);
+  const start = historyStamp(day);
+  const next = start == null ? null : new Date(start + 86400000).toISOString().slice(0,10);
   const remember = identity => identities.set(identity, (identities.get(identity) || 0) + 1);
   const unit = (id, name) => JSON.stringify(["unit", id, name.replace(/[\s\u200b]/g, "").toLowerCase()]);
   for (const [id, members] of companies(entries)) {
@@ -3324,7 +3326,7 @@ function deskMetrics(entries, day, {historyByKey = {}, mode = "adjusted", parser
     for (const c of categories) {
       if (c.entry.held || (!c.confirmedRooms && c.capacity == null)) continue;
       for (const name of c.unitNames) remember(unit(id, name));
-      for (const item of c.itemIds) remember(item);
+      for (const item of c.itemIds) if (item) remember(item);
     }
     groups.push({id, label:companyLabel(members), entries:members, categories});
   }
@@ -3338,17 +3340,68 @@ function deskMetrics(entries, day, {historyByKey = {}, mode = "adjusted", parser
           c.reason = "동일 객실·판매상품의 분류 배정 확인";
         }
         c.confirmedRooms = rooms;
-        if (rooms.length) deskSumRooms(c, rooms, day);
+        if (rooms.some(row => row.availability_state !== "unknown")) deskSumRooms(c, rooms);
+        else Object.assign(c,deskUnknownFigures(),{unknown:rooms.length,inferred:0});
       } else if (c.unitNames.some(name => identities.get(unit(group.id, name)) > 1) ||
                  c.itemIds.some(item => identities.get(item) > 1)) {
         Object.assign(c, deskUnknownFigures(), {off:false, reason:"동일 객실·판매상품의 분류 배정 확인"});
       }
     }
     Object.assign(group, deskCombine(group.categories));
+    const operating = group.categories.filter(c => !c.off && !c.entry.held);
+    if (current) {
+      const approved = new Map();
+      for (const c of operating) {
+        const e = c.entry;
+        const dated = new Map();
+        if (e.result?.date === day && next && !e.result.superseded && !e.changed && !e.pending_collection) {
+          for (const check of e.result.room_checks || []) {
+            if (typeof check?.room !== "string") continue;
+            const key = deskCheckedItem(e,check,day,next);
+            if (key) dated.set(check.room,key);
+          }
+        }
+        const names = c.capacity > 0 && c.confirmedRooms && c.reason !== "동일 객실·판매상품의 분류 배정 확인"
+          ? c.confirmedRooms.map(room => room.room) : deskRosterNames(e);
+        for (const room of c.confirmedRooms || []) if (room.item_key) dated.set(room.room,room.item_key);
+        for (const name of names) {
+          const local = unit(group.id,name);
+          const pin = e.catalog_match?.rooms?.[name];
+          const item = dated.get(name) || (pin?.source_checked_at && /^product:\/booking\/\d+\/bizes\/\d+\/items\/\d+$/.test(pin.item_key) ? pin.item_key : null);
+          if (!approved.has(local)) approved.set(local,new Set());
+          if (item) approved.get(local).add(item);
+        }
+      }
+      const sites = new Set();
+      for (const [name,ids] of approved) {
+        const key = ids.size === 1 ? [...ids][0] : name;
+        sites.add(key);
+        portfolioSites.add(key);
+      }
+      group.registered = sites.size;
+      if (group.capacity > 0 && group.registered > group.capacity) {
+        group.unknown += group.registered - group.capacity;
+        group.capacity = group.occupancyCapacity = group.registered;
+        group.reservationRate = group.occupancyRate = group.reserved / group.registered;
+        group.partial = true;
+        group.revenue = null;
+      }
+    } else if (operating.some(c => !(c.capacity > 0))) {
+      Object.assign(group,deskUnknownFigures(),{partial:true});
+    }
   }
   const active = groups.filter(g => !g.entries.every(e => e.held));
   const totals = deskCombine(active, true);
   totals.companies = active.length;
+  totals.currentRoster = current;
+  if (current) {
+    totals.registered = portfolioSites.size;
+    if (totals.capacity > 0 && totals.registered >= totals.reserved) {
+      totals.unknown += Math.max(0,totals.registered - totals.capacity);
+      totals.capacity = totals.occupancyCapacity = totals.registered;
+      totals.reservationRate = totals.occupancyRate = totals.reserved / totals.registered;
+    }
+  }
   totals.reservationCompanies = active.filter(g => g.reservationRate !== null).length;
   totals.occupancyCompanies = active.filter(g => g.occupancyRate !== null).length;
   totals.revenueCompanies = active.filter(g => g.revenue !== null).length;
@@ -3367,18 +3420,14 @@ function deskQuantity(total, count) {
 function deskCombine(rows, portfolio = false) {
   const out = deskUnknownFigures();
   const operating = rows.filter(r => !r.off);
-  // Each rate is weighted by the sites with evidence for that metric.
-  for (const [rate, numerator, denominator] of [
-    ["reservationRate", "reserved", "capacity"], ["occupancyRate", "occupancyReserved", "occupancyCapacity"]
-  ]) {
-    const applicable = rate === "occupancyRate" ? operating.filter(row => !row.operatingOff) : operating;
-    const eligible = applicable.filter(row => deskQuantity(row[denominator], row[numerator]));
-    if (eligible.length) {
-      out[numerator] = eligible.reduce((sum, row) => sum + row[numerator], 0);
-      out[denominator] = eligible.reduce((sum, row) => sum + row[denominator], 0);
-      out[rate] = out[numerator] / out[denominator];
-    }
+  const eligible = operating.filter(row => deskQuantity(row.capacity, row.reserved));
+  if (eligible.length) {
+    out.reserved = out.occupancyReserved = eligible.reduce((sum, row) => sum + row.reserved, 0);
+    out.capacity = out.occupancyCapacity = eligible.reduce((sum, row) => sum + row.capacity, 0);
+    out.reservationRate = out.occupancyRate = out.reserved / out.capacity;
   }
+  out.inferred = eligible.reduce((sum, row) => sum + (row.inferred || 0), 0);
+  out.unknown = eligible.reduce((sum, row) => sum + (row.unknown || 0), 0);
   const measured = operating.filter(row => row.capacity > 0 || row.occupancyCapacity > 0 || row.operatingOff);
   const priced = measured.filter(row => Number.isFinite(row.revenue) && row.revenue >= 0);
   if (priced.length && (portfolio || priced.length === measured.length)) {
@@ -3396,6 +3445,10 @@ function deskCombine(rows, portfolio = false) {
 
 function deskReservationClearsReview(entry, category, day) {
   const r = entry.result, p = entry.proposal;
+  if (r?.date === day && category?.capacity > 0 && !category.partial && category.confirmedRooms?.length === category.capacity &&
+      !r.superseded && !r.status?.startsWith("오류") && !p?.error && !p?.changed && !p?.review?.length && !p?.added?.length &&
+      !p?.manual_new_review && !Object.keys(r.group_offer_reviews || {}).length && !entry.room_inventory?.length &&
+      !["동일 객실·판매상품의 분류 배정 확인","객실별 판매 근거와 집계 수량 대조 필요"].includes(category.reason)) return true;
   // The collector also flags a complete sale observation when only the rates are pending.
   const fact = r?.reservation_fact;
   const priceHold = entry.review_reason_type === "pricing" && r?.pricing_verified === false
@@ -3409,35 +3462,129 @@ function deskReservationClearsReview(entry, category, day) {
     && entry.room_match?.status !== "quantity";
 }
 
-// A projected room has already passed physical-unit and merchant checks in the collector.
+function deskListingEvidence(source, entry, day, next) {
+  if (!source || !/^\d+$/.test(source.company_id) || source.company_id !== entry.company_id || source.date !== day ||
+      !/^\/booking\/\d+\/bizes\/\d+$/.test(source.merchant_path)) return false;
+  try {
+    if (!/^https:\/\/(?:m\.)?(?:place|booking)\.naver\.com\//.test(source.url)) return false;
+    const url = new URL(source.url), q = url.searchParams;
+    if (url.hash || url.protocol !== "https:" || url.username || url.password || url.port) return false;
+    const path = url.pathname.replace(/\/$/,"");
+    const only = keys => [...q.keys()].every(key => keys.includes(key));
+    const is = (key,value) => q.getAll(key).length === 1 && q.get(key) === value;
+    if (["m.booking.naver.com","booking.naver.com"].includes(url.hostname)) {
+      return path === source.merchant_path + "/items" && is("startDate",day) && is("endDate",next) && is("guests","2") &&
+        only(["startDate","endDate","guests","area","lang","theme","entry"]);
+    }
+    const match = /^\/(?:accommodation|place|camping)\/(\d+)\/(?:room|booking)$/.exec(path);
+    return ["m.place.naver.com","place.naver.com"].includes(url.hostname) && match?.[1] === source.company_id &&
+      is("checkin",day.replaceAll("-","")) && is("checkout",next.replaceAll("-","")) &&
+      (!q.has("guest") || is("guest","2")) && (!q.has("level") || is("level","top")) &&
+      only(["guest","businessCategory","checkin","checkout","entry","lang","theme","from","entryDate","level"]);
+  } catch { return false; }
+}
+
+function deskRosterNames(entry) {
+  const r = entry.result || {};
+  const exempt = new Set([...Object.keys(r.duplicate_rate_plans || {}), ...Object.keys(r.excluded_group_offers || {}),
+    ...Object.keys(r.group_offer_reviews || {}), ...(entry.room_inventory || []).map(item => item.room)]);
+  return (entry.rooms || []).filter(name => typeof name === "string" && name.trim() && !exempt.has(name));
+}
+
 function deskSelectedRooms(entry, day) {
   const r = entry.result, sales = r?.selected_day_sales;
   if (!r || !Object.hasOwn(r, "selected_day_sales")) return null;
-  if (!sales) return [];
-  const start = historyStamp(day);
-  const afterSave = entry.review_recollection_pending === true && entry.review_recollection_attempted === true;
-  if (start == null || r.date !== day || sales.date !== day || !r.checked_at || entry.held || entry.archived ||
-      r.legacy || r.superseded || r.parser_stale_only || confirmedClosure(entry) ||
-      (!afterSave && (entry.pending_collection || entry.review_recollection_pending || entry.changed || r.stale)) ||
-      !Array.isArray(sales.rooms)) return [];
-  const next = new Date(start + 86400000).toISOString().slice(0, 10);
-  return sales.rooms.filter(room => room && typeof room.room === "string" && room.room.trim() &&
-    typeof room.registered === "boolean" && typeof room.item_key === "string" &&
-    datedBookingItem(room.source_url, day, next) === room.item_key &&
-    (room.availability_state === "available" && room.sale_confirmed === false ||
-     room.availability_state === "closed" && room.sale_confirmed === true));
+  const start = historyStamp(day), afterSave = entry.review_recollection_pending && entry.review_recollection_attempted;
+  if (!sales || r.date !== day || sales.date !== day || start == null || !r.checked_at || entry.held || entry.archived ||
+      r.legacy || r.superseded || r.parser_stale_only || confirmedClosure(entry) || r.occupancy_evidence === "closed" ||
+      r.status?.startsWith("오류") || (!afterSave && (entry.pending_collection || entry.review_recollection_pending || entry.changed || r.stale)) ||
+      !Array.isArray(sales.rooms) || !Array.isArray(entry.rooms)) return [];
+  const next = new Date(start + 86400000).toISOString().slice(0,10);
+  const current = sales.count_basis === "registered_closure" || sales.count_basis === "registered_partial";
+  let signedNames = null;
+  if (current && (sales.unknown === 0 || Array.isArray(sales.unknown_rooms))) {
+    const missing = sales.unknown_rooms || [];
+    if (missing.length !== sales.unknown) return [];
+    signedNames = [...sales.rooms.map(room => room?.room), ...missing];
+  }
+  if (signedNames && signedNames.some(name => !entry.rooms.includes(name))) return [];
+  const roster = signedNames || deskRosterNames(entry);
+  if (!roster.length || roster.some(name => typeof name !== "string" || !name.trim()) ||
+      new Set(roster).size !== roster.length) return [];
+  const listing = current && deskListingEvidence(sales.listing_source,entry,day,next);
+  if (current && (sales.registered !== roster.length || sales.total !== roster.length ||
+      (sales.count_basis === "registered_closure" && !listing))) return [];
+  const byName = new Map(), official = new Map(), existingIds = new Set(), merchants = new Set();
+  for (const candidate of sales.rooms) {
+    if (candidate?.registered !== true || !roster.includes(candidate.room)) continue;
+    const key = datedBookingItem(candidate.source_url,day,next), id = candidate.item_key;
+    const inferred = candidate.status_basis === "no_closure";
+    const valid = inferred && !id ? listing && candidate.source_url === sales.listing_source.url : key && key === id;
+    if (!valid || (inferred && (!listing || candidate.availability_state !== "available" || candidate.sale_confirmed !== false)) ||
+        !(candidate.availability_state === "available" && candidate.sale_confirmed === false ||
+          candidate.availability_state === "closed" && candidate.sale_confirmed === true)) continue;
+    if (key) {
+      const path = key.slice(8).split("/items/")[0];
+      if (listing && path !== sales.listing_source.merchant_path || existingIds.has(key)) return [];
+      merchants.add(path); existingIds.add(key);
+    }
+    if (byName.has(candidate.room)) return [];
+    byName.set(candidate.room, candidate);
+  }
+  if (merchants.size > 1) return [];
+  if (current) {
+    const booked = [...byName.values()].filter(row => row.sale_confirmed).length;
+    const inferred = [...byName.values()].filter(row => row.status_basis === "no_closure").length;
+    if (!byName.size || (sales.count_basis === "registered_partial" && inferred) ||
+        booked !== sales.reserved || byName.size - booked !== sales.available ||
+        roster.length - byName.size !== sales.unknown || inferred !== sales.inferred_available) return [];
+  }
+  // Older snapshots keep dated identities for cards whose booking control could not be matched.
+  // Recover an unmarked card only when every registered identity is accounted for at one merchant.
+  for (const check of r.room_checks || []) {
+    if (!check || !roster.includes(check.room)) continue;
+    const key = deskCheckedItem(entry,check,day,next);
+    if (!key) continue;
+    if (official.has(check.room)) return [];
+    official.set(check.room,{...check,item_key:key,registered:true});
+    merchants.add(key.slice(8).split("/items/")[0]);
+  }
+  if (merchants.size > 1 || new Set([...official.values()].map(row => row.item_key)).size !== official.size) return [];
+  const verifiedRoster = !current && (r.identity_inventory_verified || r.inventory_verified) &&
+    official.size === roster.length && byName.size > 0;
+  if (!byName.size) return [];
+  const resolved = [];
+  for (const name of roster) {
+    const found = byName.get(name), check = official.get(name);
+    if (found && check && found.item_key !== check.item_key) return [];
+    if (found) { resolved.push(found); continue; }
+    const open = check?.matched && check.availability_state === "available" && check.sale_confirmed !== true;
+    const booked = check?.matched && check.availability_state === "closed" && check.sale_confirmed === true;
+    const unmarked = check?.availability_state === "unknown" && check.sale_confirmed === false &&
+      ![...(check.source_status_labels || []), ...(check.detail_status_labels || [])].length;
+    const blocked = check && ["conflict","restricted"].includes(check.detail_availability);
+    if (!current && verifiedRoster && !blocked && (open || booked || unmarked)) {
+      resolved.push({...check, sale_confirmed:Boolean(booked), availability_state:booked ? "closed" : "available",
+        status_basis:unmarked ? "no_closure" : "observed"});
+    } else {
+      resolved.push({room:name,item_key:check?.item_key || null,source_url:check?.source_url || null,
+        registered:true,availability_state:"unknown",sale_confirmed:false,status_basis:"unobserved"});
+    }
+  }
+  return resolved;
 }
 
-function deskSumRooms(category, rooms, day) {
+function deskSumRooms(category, rooms) {
   const booked = rooms.filter(room => room.sale_confirmed);
   const priced = booked.filter(room => ledgerUnitPrice(room) !== null);
-  category.capacity = rooms.length;
-  category.reserved = booked.length;
-  category.reservationRate = booked.length / rooms.length;
+  category.capacity = category.occupancyCapacity = rooms.length;
+  category.reserved = category.occupancyReserved = booked.length;
+  category.reservationRate = category.occupancyRate = booked.length / rooms.length;
+  category.inferred = rooms.filter(room => room.status_basis === "no_closure").length;
+  category.unknown = rooms.filter(room => room.availability_state === "unknown").length;
+  category.partial ||= category.unknown > 0;
   category.missingPrices = booked.length - priced.length;
-  const revenue = category.missingPrices ? null : priced.reduce((sum, room) => sum + room.price_amount, 0);
-  return deskApplyOperation(category, {date:day, total:rooms.length, reserved:booked.length, revenue},
-    null, "raw");
+  category.revenue = category.missingPrices || category.unknown ? null : priced.reduce((sum,room) => sum + room.price_amount,0);
 }
 
 function deskCategory(entry, day, historyByKey, mode, parserVersion) {
@@ -3458,8 +3605,7 @@ function deskCategory(entry, day, historyByKey, mode, parserVersion) {
     category.confirmedRooms = projectedRooms;
     category.unitNames = projectedRooms.map(room => room.room);
     category.itemIds = projectedRooms.map(room => room.item_key);
-    category.partial = projectedRooms.filter(room => room.registered).length < (entry.rooms || []).length ||
-      r.inventory_verified !== true || !!r.missing || entry.review_recollection_pending === true;
+    category.partial = projectedRooms.some(room => room.availability_state === "unknown");
     category.off = confirmedClosure(entry) && !r.stale && !entry.pending_collection && !entry.changed;
     return category;
   }
@@ -3522,18 +3668,29 @@ function deskHistoryCategory(category, row, mode) {
   if (row.occupancy_evidence === "closed") return category;
   const sales = row.selected_day_sales;
   if (Object.hasOwn(row, "selected_day_sales")) {
-    if (!sales || sales.date !== row.date || !deskQuantity(sales.total, sales.reserved) ||
-        !Number.isSafeInteger(sales.registered) || sales.registered < 0 ||
-        !Number.isSafeInteger(sales.added) || sales.added < 0 || sales.added > sales.total ||
-        sales.available !== sales.total - sales.reserved || !Number.isSafeInteger(sales.priced_reserved) ||
-        sales.priced_reserved < 0 || sales.priced_reserved > sales.reserved) return category;
+    if (!sales || sales.date !== row.date || !deskQuantity(sales.total,sales.reserved) ||
+        !deskQuantity(sales.registered,sales.reserved) || sales.added !== 0 ||
+        !Number.isSafeInteger(sales.priced_reserved) || sales.priced_reserved < 0 ||
+        sales.priced_reserved > sales.reserved || !Number.isSafeInteger(sales.available) || sales.available < 0) return category;
+    const roster = ["registered_closure","registered_partial"].includes(sales.count_basis);
+    if (sales.listing_source) {
+      const start = historyStamp(row.date), next = start === null ? null : new Date(start + 86400000).toISOString().slice(0,10);
+      if (!next || !deskListingEvidence(sales.listing_source,category.entry,row.date,next)) return category;
+    }
+    if (roster && (!Number.isSafeInteger(sales.inferred_available) || sales.inferred_available < 0 ||
+        sales.inferred_available > sales.available || sales.inferred_available > 0 && !sales.listing_source)) return category;
+    const unknown = roster ? sales.unknown : sales.registered - sales.total;
+    if (!Number.isSafeInteger(unknown) || unknown < 0 || sales.available + sales.reserved + unknown !== sales.registered ||
+        (roster && sales.total !== sales.registered) || !sales.available && !sales.reserved) return category;
+    category.capacity = sales.registered;
     category.reserved = sales.reserved;
-    category.capacity = sales.total;
-    category.reservationRate = sales.reserved / sales.total;
+    category.reservationRate = sales.reserved / sales.registered;
+    category.unknown = unknown;
+    category.inferred = Number.isSafeInteger(sales.inferred_available) ? sales.inferred_available : 0;
+    category.partial = unknown > 0;
     category.missingPrices = sales.reserved - (sales.price_basis === "ledger" ? sales.priced_reserved : 0);
-    const revenue = !category.missingPrices ? ledgerSummaryRevenue(sales) : null;
-    category.partial = sales.total - sales.added < sales.registered;
-    return deskApplyOperation(category, {...sales, revenue, date:row.date}, null, "raw");
+    const revenue = !category.missingPrices && !unknown ? ledgerSummaryRevenue(sales) : null;
+    return deskApplyOperation(category,{revenue});
   }
   if (row.review_recollection_pending) return category;
   const fact = row.reservation_fact;
@@ -3558,22 +3715,10 @@ function deskHistoryCategory(category, row, mode) {
 }
 
 function deskApplyOperation(category, result, adjustment, mode) {
-  const value = operatingValue({
-    valid:true, evidence:"verified", reserved:result.reserved, total:result.total,
-    rate:result.reserved / result.total,
-    revenue:Number.isFinite(result.revenue) && result.revenue >= 0 ? result.revenue : null
-  }, adjustment, result.date, mode);
-  if (value.closed) {
-    // A modelled weekday closure only affects the operating estimate.
-    category.revenue = 0;
-    category.reason = "평일 미영업 추정";
-  } else {
-    category.occupancyReserved = value.reserved;
-    category.occupancyCapacity = value.total;
-    category.occupancyRate = value.rate;
-    category.revenue = value.revenue;
-  }
-  category.operatingOff = value.closed;
+  category.occupancyReserved = category.reserved;
+  category.occupancyCapacity = category.capacity;
+  category.occupancyRate = category.reservationRate;
+  category.revenue = category.capacity > 0 && Number.isFinite(result.revenue) && result.revenue >= 0 ? result.revenue : null;
   return category;
 }
 
@@ -3632,6 +3777,17 @@ var BookingDeskEditor = (() => {
     }
     return checks;
   }
+  function shownChecks(entry, day, category) {
+    const checks = selectedChecks(entry,day);
+    const rows = category?.confirmedRooms ?? (typeof deskSelectedRooms === "function" ? deskSelectedRooms(entry,day) : null);
+    if (rows) {
+      for (const row of rows) {
+        if (row.availability_state !== "unknown") checks.set(row.room, {...row, matched:true, identity_item_key:row.item_key});
+        else if (!checks.get(row.room)) checks.set(row.room,null);
+      }
+    }
+    return checks;
+  }
   function observation(check) {
     if (!check) return {label:"미확인", tone:"unknown", note:""};
     let label = "미확인", tone = "unknown";
@@ -3645,7 +3801,7 @@ var BookingDeskEditor = (() => {
       if (check.sale_confirmed === true) { label = "예약 완료"; tone = "confirmed"; }
       else { label = "마감 · 사유 미확인"; tone = "review"; }
     }
-    return {label, tone, note:check.issue || ""};
+    return {label, tone, note:check.status_basis === "no_closure" ? "선택일 원본에 예약마감 표시 없음" : check.issue || ""};
   }
   function roomBadge(status, label = status.label) {
     return `<span class="desk-status desk-room-${status.tone}" data-state="${status.tone}" title="${escape(status.note || label)}"><span class="desk-status-mark" aria-hidden="true"></span>${escape(label)}</span>`;
@@ -3812,7 +3968,7 @@ var BookingDeskEditor = (() => {
     const groupNote = group ? `<small>${own(entry.result.group_offer_reviews,name) ? "대관 구역의 실물 객실 수 확인 필요" : "선택일 개별 객실 집계 제외"}</small>` : "";
     const amount = ledgerUnitPrice(check);
     const applied = check?.price_source === "manual" ? "직접 입력" : "AI 원장 최고가";
-    return roomBadge(o,label) +
+    return roomBadge(o,label) + (check?.status_basis === "no_closure" ? "<small>마감 표시 없음</small>" : "") +
       (amount !== null ? `<small>수집 시 원장 단가 ${amount.toLocaleString("ko-KR")}원 · ${applied}</small>` : "") + groupNote;
   }
   function confirmedRooms(entry, day, checks, category) {
@@ -3837,19 +3993,29 @@ var BookingDeskEditor = (() => {
     }
     return rooms;
   }
-  function salesTable(rooms, day) {
-    if (!rooms.length) return '<p class="desk-sales-empty">선택일 예약 상태를 확인한 개별 자리가 없습니다.</p>';
+  function salesTable(rooms, day, category) {
+    if (!rooms.length) {
+      const empty = category?.off ? "휴장일입니다." : category?.entry.held ? "수집 보류 중입니다." : "선택일 예약 상태를 확인할 수 없습니다.";
+      return `<p class="desk-sales-empty">${empty}</p>`;
+    }
     const next = nextNight(day);
     const available = rooms.filter(row => row.availability_state === "available").length;
-    const counts = `<p class="desk-category-figures">판매 자리 <b>${rooms.length}개</b> · 예약 가능 <b>${available}개</b> · 예약 완료 <b>${rooms.length - available}개</b></p>`;
+    const reserved = rooms.filter(row => row.sale_confirmed === true).length;
+    const unknown = rooms.length - available - reserved;
+    const rate = (100 * reserved / rooms.length).toLocaleString("ko-KR",{maximumFractionDigits:1});
+    const counts = `<p class="desk-category-figures">예약 완료 <b>${reserved}개</b> / 등록 사이트 <b>${rooms.length}개</b> · 가동률 <b>${rate}%</b> · 예약 가능 <b>${available}개</b>${unknown ? " · 일부 조회 · 상태 미확인 " + unknown + "개" : ""}</p>`;
     const rows = rooms.map(row => {
       const o = observation(row), price = ledgerUnitPrice(row);
       const amount = price !== null ? price.toLocaleString("ko-KR") + "원" : "";
       const source = row.price_source === "manual" ? "직접 입력" : "AI 원장 최고가";
       const basis = amount ? amount + "<small>" + source + "</small>" : "단가 미확인";
-      const estimate = o.tone === "available" ? "—" : amount || "단가 미확인";
-      return `<tr><td>${productAnchor(row.room,productUrl(row.item_key,day,next),"data-desk-live-room")}${row.registered === false ? "<small>원장 미등록</small>" : ""}</td>
-        <td>${roomBadge(o)}</td><td>${basis}</td><td>${estimate}</td></tr>`;
+      const estimate = o.tone === "confirmed" ? amount || "단가 미확인" : "—";
+      const url = productUrl(row.item_key,day,next);
+      const name = url ? productAnchor(row.room,url,"data-desk-live-room")
+        : row.status_basis === "no_closure" && row.source_url ? `<a href="${escape(row.source_url)}" target="_blank" rel="noopener noreferrer" aria-label="${escape(row.room)} 당일 예약 목록 열기">${escape(row.room)}</a>`
+        : escape(row.room);
+      return `<tr><td>${name}</td>
+        <td>${roomBadge(o)}${row.status_basis === "no_closure" ? "<small>마감 표시 없음</small>" : ""}</td><td>${basis}</td><td>${estimate}</td></tr>`;
     }).join("");
     return counts + `<table class="desk-sales-table"><caption class="desk-sr">${escape(day)} 개별 자리 예약 현황</caption>
       <thead><tr><th scope="col">판매 자리</th><th scope="col">예약 상태</th><th scope="col">수집 시 원장 단가</th><th scope="col">예약 건 추정 매출</th></tr></thead><tbody>${rows}</tbody></table>`;
@@ -3893,7 +4059,7 @@ var BookingDeskEditor = (() => {
       group.units.every(unit => typeof unit === "string" && unit.trim())).map(group => [group.room, group.units]));
   }
   function render(entry, draft, {day = "", locked = false, category} = {}) {
-    const form = currentForm(entry, draft), rows = roomLines(form), checks = selectedChecks(entry, day);
+    const form = currentForm(entry, draft), rows = roomLines(form), checks = shownChecks(entry,day,category);
     const counts = nameCounts(rows), confirmed = confirmedRooms(entry,day,checks,category);
     const result = entry.result || {}, proposal = entry.proposal || {};
     const ranges = groupRanges(entry);
@@ -3912,8 +4078,7 @@ var BookingDeskEditor = (() => {
         <div class="desk-source-links">
           ${catalogLink ? `<a href="${escape(catalogLink)}" target="_blank" rel="noopener noreferrer">상품 소개 최고가 ↗</a>` : ""}
           ${link ? `<a href="${escape(link)}" target="_blank" rel="noopener noreferrer">${catalogLink ? "당일 예약 목록" : "등록 플레이스 예약 페이지"} ↗</a>` : ""}</div></header>
-      ${salesTable(confirmed,day)}
-      ${category?.capacity > 0 ? `<p class="desk-category-figures">선택일 판매 ${category.capacity}자리 기준 · 예약률 <b>${(category.reservationRate * 100).toLocaleString("ko-KR", {maximumFractionDigits:1})}%</b> · 가동률 <b>${category.occupancyRate === null ? "미확인" : (category.occupancyRate * 100).toLocaleString("ko-KR", {maximumFractionDigits:1}) + "%"}</b></p>` : ""}
+      ${salesTable(confirmed,day,category)}
       <details class="desk-registered-editor" ${draft ? "open" : ""}><summary>등록 객실 편집 · ${(entry.rooms || []).length}개</summary>
       ${catalogSummary(entry)}
       ${issue ? `<div class="desk-edit-issue"><strong>점검 사유</strong><span>${escape(issue)}</span></div>` : ""}
@@ -3972,7 +4137,7 @@ var BookingDeskEditor = (() => {
       const message = validation(entry, draft);
       const note = editor.querySelector("[data-desk-validation]");
       note.hidden = !message; note.textContent = message;
-      const checks = confirmReset ? selectedChecks(entry, selectedDay()) : null;
+      const checks = confirmReset ? shownChecks(entry, selectedDay()) : null;
       [...editor.querySelectorAll("[data-desk-room-name]")].forEach((input, i) => {
         const invalid = invalidName(rows[i].name, counts);
         input.setAttribute("aria-invalid", String(invalid));
@@ -3992,7 +4157,7 @@ var BookingDeskEditor = (() => {
       onDraft(entry, draft);
     }
     function replaceRows(editor, entry, rows) {
-      const checks = selectedChecks(entry, selectedDay()), counts = nameCounts(rows);
+      const checks = shownChecks(entry, selectedDay()), counts = nameCounts(rows);
       editor.querySelector("[data-desk-lines]").innerHTML = rows.map((r,i) => line(r, checks.get(r.name.trim()), i, counts, entry, selectedDay())).join("");
       capture(editor, entry, true);
     }
@@ -4154,7 +4319,7 @@ function deskVenueUrl(entries, checkin, catalog = false) {
 }
 
 const CampingDesk = (() => {
-  let drafts, scope, filterName = "all", query = "", message = "", errorMessage = false;
+  let drafts, scope, filterName = "ledger", query = "", message = "", errorMessage = false;
   let historyKey = "", historyResponse, historyError = "", generation = 0, renderFrame = 0;
   let model, modelStamp, lastEntries, isSaving = false, collecting = false;
   const opened = new Set(), openedCategory = new Map(), selectedCompanies = new Map();
@@ -4172,8 +4337,8 @@ const CampingDesk = (() => {
     const r = entry.result, p = entry.proposal;
     if (!r && !p?.changed && !p?.error) return "";
     if (r?.status?.startsWith("오류") || p?.error) return "수집 오류";
-    if (p?.added?.length || p?.review?.length || p?.manual_missing?.length || p?.manual_new_review) return "객실 구성 확인";
     if (deskReservationClearsReview(entry, category, day())) return "";
+    if (p?.added?.length || p?.review?.length || p?.manual_missing?.length || p?.manual_new_review) return "객실 구성 확인";
     if (r?.missing > 0 || r?.collection_review || p?.collection_review) return "예약 원본 확인";
     if (r?.status === "정상" && r.parser_stale_only && !p?.changed) return "";
     if (!needsAttention(entry) && !p?.changed) return "";
@@ -4250,7 +4415,7 @@ const CampingDesk = (() => {
     if (modelStamp !== key || !data.manifest && lastEntries !== data.entries) {
       model = deskMetrics(data.entries, day(), {
         historyByKey: historyKey === stamp() ? historyResponse?.historyByKey || {} : {},
-        mode: businessMode, parserVersion: data.parser_version
+        currentDay:data.today, mode: businessMode, parserVersion: data.parser_version
       });
       lastEntries = data.entries;
       modelStamp = key;
@@ -4272,7 +4437,7 @@ const CampingDesk = (() => {
       if (!(group.capacity > 0)) return ["review", "재수집 후 예약 미확인"];
     }
     const issues = reasons(group);
-    if (group.capacity > 0 && group.partial) return ["review", "확인된 자리만 집계"];
+    if (group.capacity > 0 && group.partial) return ["review", "일부 조회 · 확인된 예약 기준"];
     if (issues.length) {
       const label = issues[0] + (issues.length > 1 ? " 외 " + (issues.length - 1) + "건" : "");
       return [issues.includes("수집 오류") ? "conflict" : "review", label];
@@ -4289,9 +4454,14 @@ const CampingDesk = (() => {
   }
   function showKpis(totals) {
     const measured = (n, text) => `<em>${esc(text)}</em><span> · ${n}/${totals.companies}개 업체 확인</span>`;
+    const base = totals.currentRoster ? "등록 사이트" : "당시 원장 수가 확인된 사이트";
+    const registered = totals.capacity ?? totals.registered;
+    const coverage = `${totals.reservationCompanies}/${totals.companies}개 업체 조회`;
+    const count = registered == null ? "" : `${base} ${formatNumber(registered)}개 · `;
+    const booked = totals.reserved == null ? "예약 완료 수 미확인" : `예약 완료 ${formatNumber(totals.reserved)}개`;
+    const scope = totals.capacity > 0 && totals.partial ? " · 일부 조회 · 확인된 예약 기준" : "";
     const list = [
-      ["예약률", rate(totals.reservationRate), measured(totals.reservationCompanies, totals.capacity == null ? "예약 상태 미확인" : `예약 ${formatNumber(totals.reserved)} / 확인 ${formatNumber(totals.capacity)}자리`)],
-      ["추정 가동률", rate(totals.occupancyRate), measured(totals.occupancyCompanies, totals.occupancyCapacity == null ? "영업 객실 근거 미확인" : `가동 ${formatNumber(totals.occupancyReserved)} / 확인 ${formatNumber(totals.occupancyCapacity)}자리`)],
+      ["가동률 (예약률)", rate(totals.reservationRate), `<em>${count}${booked}</em><span> · ${coverage}${scope}</span>`],
       ["예상 매출", won(totals.revenue), measured(totals.revenueCompanies, totals.revenue == null ? "예약·단가 근거 미확인" : "원장 단가 확인 업체 합계")]
     ];
     $("#deskKpis").innerHTML = list.map(([label,value,detail]) => `<div class="desk-kpi"><span>${label}</span><strong${value === "미확인" ? ' class="desk-unknown"' : ""}>${value}</strong><small>${detail}</small></div>`).join("");
@@ -4334,6 +4504,18 @@ const CampingDesk = (() => {
   const held = group => group.entries.some(e => e.held === true);
   const memberKeys = group => JSON.stringify(group.entries.map(e => e.key).sort());
   function filter(value) { filterName = value; }
+  function revealCompany(entry) {
+    filter(entry.held ? "held" : "ledger");
+    query = ""; $("#deskSearch").value = "";
+    const id = String(entry.company_id || entry.key);
+    opened.add(id); openedCategory.set(id,entry.key);
+    render();
+    const detail = document.getElementById("desk-detail-" + id);
+    const ledger = detail?.querySelector(".desk-registered-editor");
+    if (ledger) ledger.open = true;
+    detail?.previousElementSibling?.querySelector("[data-desk-company]")?.focus({preventScroll:true});
+    detail?.previousElementSibling?.scrollIntoView({block:"nearest"});
+  }
   function matches(group) {
     if (held(group) !== (filterName === "held")) return false;
     if (filterName === "all" && !(group.capacity > 0)) return false;
@@ -4449,8 +4631,9 @@ const CampingDesk = (() => {
     const checked = dates.length ? `<small class="desk-observed-time">예약 조회 ${esc(formatTime(dates.at(-1)))}</small>` : "";
     const revenue = group.revenue != null ? won(group.revenue) : group.missingPrices > 0
       ? `예약 ${group.missingPrices}자리 단가 미확인` : group.reserved > 0 ? "예약 금액 미확인" : "미확인";
+    const registered = group.registered ?? (day() === data.today ? group.entries.reduce((n,e) => n + (e.rooms?.length || 0),0) : null);
     const cell = v => `<td${v.includes("미확인") ? ' class="desk-unmeasured"' : ""}>${esc(v)}</td>`;
-    return `<td><div class="desk-company-cell">${toggle}<div>${companyName}${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}${catalogStatus}</div></div></td><td>${group.capacity == null ? "—" : formatNumber(group.capacity)}</td>${cell(rate(group.reservationRate))}${cell(rate(group.occupancyRate))}${cell(revenue)}<td>${tone(...state)}${checked}</td><td class="desk-choice"><label><input type="checkbox" data-desk-select-company="${esc(group.id)}" aria-label="${esc(group.label)} 선택"></label></td>`;
+    return `<td><div class="desk-company-cell">${toggle}<div>${companyName}${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}${catalogStatus}</div></div></td><td>${group.capacity == null && registered == null ? "—" : formatNumber(group.capacity ?? registered)}</td>${cell(group.reserved == null ? "미확인" : formatNumber(group.reserved))}${cell(rate(group.reservationRate))}${cell(revenue)}<td>${tone(...state)}${checked}</td><td class="desk-choice"><label><input type="checkbox" data-desk-select-company="${esc(group.id)}" aria-label="${esc(group.label)} 선택"></label></td>`;
 
   }
   function editorFor(group) {
@@ -4529,7 +4712,7 @@ const CampingDesk = (() => {
     resumeSave();
     showTrend();
   }
-  const trendLabels = [["예약률","reservationRate","reservationCompanies"],["추정 가동률","occupancyRate","occupancyCompanies"],["예상 매출","revenue","revenueCompanies"]];
+  const trendLabels = [["가동률 (예약률)","reservationRate","reservationCompanies"],["예상 매출","revenue","revenueCompanies"]];
   function spark(points, field, label) {
     const values = points.map(row => row.totals[field]);
     const known = values.filter(Number.isFinite);
@@ -4560,11 +4743,11 @@ const CampingDesk = (() => {
     if (midnight == null) return;
     const points = Array.from({length:14}, (_,i) => {
       const date = new Date(midnight - (13-i)*86400000).toISOString().slice(0,10);
-      return {date, totals:deskMetrics(data.entries, date, {historyByKey:historyResponse.historyByKey, mode:businessMode,parserVersion:data.parser_version}).totals};
+      return {date, totals:deskMetrics(data.entries, date, {historyByKey:historyResponse.historyByKey, currentDay:data.today,mode:businessMode,parserVersion:data.parser_version}).totals};
     });
     const charts = trendLabels.map(([label, field]) => `<div><strong>${label}</strong>${spark(points,field,label)}<small>${points[0].date.slice(5)} — ${day().slice(5)}</small></div>`).join("");
     const table = points.slice().reverse().map(p => `<tr><th scope="row">${p.date}</th>${trendLabels.map(([,f,c]) => `<td>${f === "revenue" ? won(p.totals[f]) : rate(p.totals[f])} <small>(${p.totals[c]}곳)</small></td>`).join("")}</tr>`).join("");
-    slot.innerHTML = `<div class="desk-charts">${charts}</div><details><summary>날짜별 수치와 집계 업체 수</summary><div class="desk-history-scroll"><table><thead><tr><th>체크인</th><th>예약률</th><th>추정 가동률</th><th>예상 매출</th></tr></thead><tbody>${table}</tbody></table></div></details>`;
+    slot.innerHTML = `<div class="desk-charts">${charts}</div><details><summary>날짜별 수치와 집계 업체 수</summary><div class="desk-history-scroll"><table><thead><tr><th>체크인</th><th>가동률 (예약률)</th><th>예상 매출</th></tr></thead><tbody>${table}</tbody></table></div></details>`;
   }
   function showLastDate() {
     const dates = data.entries.filter(e => !e.archived).map(e => e.result?.date).filter(Boolean).sort();
@@ -4636,8 +4819,20 @@ const CampingDesk = (() => {
     if (!b) return;
     const a = b.dataset;
     if (a.deskCompany !== undefined) {
-      if (opened.has(a.deskCompany)) opened.delete(a.deskCompany); else opened.add(a.deskCompany);
+      if (opened.has(a.deskCompany)) opened.delete(a.deskCompany);
+      else {
+        opened.add(a.deskCompany);
+        if (query) {
+          const group = figures().groups.find(g => g.id === a.deskCompany);
+          const matched = group?.entries.find(e => e.rooms.some(room => room.toLocaleLowerCase().includes(query)));
+          if (matched) openedCategory.set(a.deskCompany,matched.key);
+        }
+      }
       drawRows();
+      if (query && opened.has(a.deskCompany)) {
+        const ledger = document.getElementById("desk-detail-" + a.deskCompany)?.querySelector(".desk-registered-editor");
+        if (ledger) ledger.open = true;
+      }
       const focus = [...$("#deskRows").querySelectorAll("[data-desk-company]")].find(el => el.dataset.deskCompany === a.deskCompany);
       focus?.focus({preventScroll:true});
     } else if (a.deskCatalog) {
@@ -4690,7 +4885,7 @@ const CampingDesk = (() => {
     if ($("#deskArchived")) $("#deskArchived").onclick = guarded(archived);
   }
   function volatile() { return !!drafts?.size && !!drafts.storageWarning; }
-  return {bind,render,stageApproval,filter,reportError,volatile,working,refreshActions:drawRows,approval:key => drafts?.approvalFor?.(key)};
+  return {bind,render,stageApproval,filter,revealCompany,reportError,volatile,working,refreshActions:drawRows,approval:key => drafts?.approvalFor?.(key)};
 })();
 </script><script>"use strict";
 const $ = (s) => document.querySelector(s);
@@ -5213,11 +5408,19 @@ async function refresh(force = false) {
         toast("저장 작업이 완료되지 않았습니다. 입력 내용은 유지됩니다. 활동 로그를 확인해 주세요.", true);
       }
     }
-    if (pendingAdd && data.job.id === pendingAdd.id && !data.busy) {
+    if (pendingAdd && (!data.busy || data.job.id !== pendingAdd.id)) {
       const pending = pendingAdd;
-      pendingAdd = null;
-      const found = data.discoveries.find(d => d.company_id === pending.values.company_id);
-      if ($("#dialog").open && $("#addLink")) openAddCamp({...pending.values, found, error: !found ? data.job.message : ""});
+      const currentJob = data.job.id === pending.id;
+      const job = currentJob ? data.job : data.cloud ? await api("/api/job", {id:pending.id})
+        : data.jobs?.find(item => item.id === pending.id);
+      if (!job || ["completed","issues","failed","stopped","interrupted"].includes(job.state)) {
+        pendingAdd = null;
+        const found = currentJob && ["completed","issues"].includes(job.state)
+          ? data.discoveries?.find(d => d.company_id === pending.values.company_id && d.verified) : null;
+        const error = found ? "" : ["failed","stopped","interrupted"].includes(job?.state) ? job.message :
+          "이 업체의 객실 목록을 확인하지 못했습니다. 객실을 비워 두고 먼저 등록할 수 있습니다.";
+        if ($("#dialog").open && $("#addLink")) openAddCamp({...pending.values, found, error});
+      }
     }
     let finishedReview = null;
     if (pendingReview && (!data.busy || data.job.id !== pendingReview.id)) {
@@ -5237,7 +5440,7 @@ async function refresh(force = false) {
     );
     $("#connection").dataset.status = data.preview ? "preview" : "ok";
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.22.1 · 수집기 " + data.version;
+    $("#version").textContent = "화면 2.23.0" + (data.version && !data.preview ? " · 수집기 " + data.version : "");
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -5343,7 +5546,6 @@ function render() {
   $("#metricIssueDetail").textContent = `객실 연결 후 예약·금액 확인 ${issues.length - roomReviews}개 분류`;
   $("#metricChanged").textContent =
     active.filter(pendingCollection).length + "개 분류 재집계 대기";
-  $("#addCamp").disabled = data.busy;
   $("#editOrder").disabled = $("#catalogOrder").disabled = active.length < 2;
   $("#collectIssues").disabled = data.busy || !active.some(needsAttention);
   const latest = data.entries
@@ -5358,7 +5560,7 @@ function render() {
     : "수집 기록 없음";
   $("#changeCount").textContent = roomReviews;
   $("#deskOrder").disabled = data.busy || active.length < 2;
-  $("#addCamp").disabled = data.busy;
+  $("#addCamp").disabled = data.busy || CampingDesk.working();
   $("#stop").classList.toggle("hidden", !data.busy);
   $("#jobLabel").textContent = data.busy
     ? jobTitle(data.job)
@@ -6312,6 +6514,24 @@ function parsePlaceId(value) {
     return url.pathname.match(/\/(?:accommodation|place|camping)\/(\d{5,15})(?:\/|$)/)?.[1] || "";
   } catch { return ""; }
 }
+function newCompanyEdit(input, entries) {
+  const company_id = parsePlaceId(input.company_id);
+  if (!company_id) throw new Error("네이버 플레이스 주소 또는 숫자 업체번호를 입력해 주세요.");
+  const existing = entries.find(e => String(e.company_id) === company_id);
+  if (existing) throw new Error(existing.archived ? "보관된 업체입니다. 보관한 항목에서 복원해 주세요." :
+    existing.held ? "이미 보류 중인 업체입니다. 보류 목록에서 확인해 주세요." : "이미 등록된 업체입니다. 원장 전체에서 확인해 주세요.");
+  if (!input.major) throw new Error("캠핑장 이름을 입력해 주세요.");
+  const sheet_title = input.sheet_title || input.major;
+  if ([...sheet_title].length > 31 || /[\\/*?:\[\]]/.test(sheet_title)) throw new Error("분류명은 엑셀 시트에 사용할 수 있는 31자 이내의 이름으로 입력해 주세요.");
+  if (entries.some(e => e.sheet_title.toLocaleLowerCase() === sheet_title.toLocaleLowerCase()))
+    throw new Error("사용 중인 분류명입니다. 다른 분류명을 입력해 주세요.");
+  const rooms = input.rooms.split(/\r?\n/).map(r => r.trim()).filter(Boolean);
+  if (new Set(rooms.map(r => r.replace(/[\s\u200b]/g,"").toLowerCase())).size !== rooms.length)
+    throw new Error("중복된 객실명을 확인해 주세요.");
+  const amount = reviewPriceInput(input.price);
+  return {company_id, major:input.major, sheet_title, rooms, price:amount !== null ? String(amount) + "원" : "",
+    room_authority:rooms.length ? "manual" : "auto"};
+}
 function openAddCamp(values = {}) {
   if (drawerDirty) throw new Error("입력한 수정 내용을 먼저 저장해 주세요.");
   const found = values.found;
@@ -6325,18 +6545,20 @@ function openAddCamp(values = {}) {
   }
   async function save(collect) {
     if (data.busy) throw new Error("객실 불러오기가 끝난 뒤 저장해 주세요.");
-    const edit = readForm();
-    if (!edit.major) throw new Error("야영장 이름을 입력해 주세요.");
-    edit.sheet_title ||= edit.major;
-    if (!edit.rooms.trim()) throw new Error("객실 불러오기를 누르거나 객실명을 입력해 주세요.");
-    const saved = await api("/api/apply", {revision: editRevision, edits: [{...edit, room_authority: "manual"}],
-      ...(collect && data.cloud ? {collect_after: true, wait_for_completion: true, date: $("#checkin").value} : {})});
-    $("#dialog").close(); activeKey = saved.keys[0]; selected = new Set(saved.keys);
-    await refresh(true); showView("catalog"); renderInspector();
-    toast("야영장을 추가했습니다." + (saved.collection_state === "issues" ? " 수집 확인이 필요합니다." : ""));
-    if (collect && !data.cloud) await start("collect", saved.keys);
+    const edit = newCompanyEdit(readForm(), data.entries);
+    if (collect && !edit.rooms.length) throw new Error("객실명 없이 등록하려면 캠핑장 등록을 선택한 뒤 AI 정보 수집을 실행해 주세요.");
+    const saved = await api("/api/apply", {revision:editRevision, create_company:true, edits:[edit],
+      ...(collect && data.cloud ? {collect_after:true, wait_for_completion:true, date:$("#checkin").value} : {})});
+    const key = saved.keys?.[0];
+    if (!key) throw new Error("저장 결과를 확인할 수 없습니다. 수집 기록에서 등록 상태를 확인해 주세요.");
+    $("#dialog").close(); activeKey = key;
+    await refresh(true); showView("desk");
+    const entry = data.entries.find(e => e.key === key);
+    if (entry) CampingDesk.revealCompany(entry);
+    toast(edit.rooms.length ? "캠핑장을 등록했습니다." : "캠핑장을 등록했습니다. AI 정보 수집에서 사이트명과 기준 단가를 가져올 수 있습니다.");
+    if (collect && !data.cloud) await start("collect", [key]);
   }
-  openDialog("야영장 추가", `<div class="add-camp-form"><label>네이버 플레이스 주소 / 업체번호<input id="addLink" value="${esc(values.company_id || "")}" placeholder="네이버 플레이스 주소 또는 숫자 업체번호"></label><button id="loadAddRooms">${icon("download")}객실 불러오기</button><div class="form-grid"><label>야영장 이름<input id="addName" value="${esc(name)}"></label><label>분류명 / 시트명<input id="addTitle" maxlength="31" value="${esc(values.sheet_title || "")}" placeholder="비워두면 야영장 이름"></label><label>객실당 기준 금액<input id="addPrice" value="${esc(values.price || "")}" placeholder="예: 50,000원"></label></div><label>객실명<textarea id="addRooms" rows="8" placeholder="A-1&#10;A-2">${esc(rooms)}</textarea></label><p id="addFeedback" role="status">${esc(values.error || (found ? (found.rooms.length ? `객실 후보 ${found.rooms.length}개 · 공지·쿠폰이 포함돼 있으면 지운 뒤 저장하세요.` : "불러온 객실이 없습니다. 직접 입력할 수 있습니다.") : ""))}</p></div>`, [["취소", () => { pendingAdd = null; $("#dialog").close(); }], ["저장", () => save(false)], ["저장 후 수집", () => save(true), true]]);
+  openDialog("캠핑장 추가", `<div class="add-camp-form"><label>네이버 플레이스 주소 / 업체번호<input id="addLink" value="${esc(values.company_id || "")}" placeholder="네이버 플레이스 주소 또는 숫자 업체번호"></label><button id="loadAddRooms">${icon("download")}객실 후보 불러오기</button><div class="form-grid"><label>캠핑장 이름<input id="addName" maxlength="120" value="${esc(name)}"></label><label>분류명 / 시트명<input id="addTitle" maxlength="31" value="${esc(values.sheet_title || "")}" placeholder="비워두면 캠핑장 이름"></label><label>객실당 기준 금액<input id="addPrice" value="${esc(values.price || "")}" placeholder="예: 50,000원"></label></div><label>객실명 (선택)<textarea id="addRooms" rows="6" placeholder="줄마다 객실명 입력">${esc(rooms)}</textarea><small>비워 두면 등록 후 AI 정보 수집으로 사이트명과 기준 단가를 채울 수 있습니다.</small></label><p id="addFeedback" role="status">${esc(values.error || (found ? (found.rooms.length ? `객실 후보 ${found.rooms.length}개 · 공지·쿠폰이 포함돼 있으면 지운 뒤 저장하세요.` : "불러온 객실이 없습니다. 직접 입력할 수 있습니다.") : ""))}</p></div>`, [["취소", () => { pendingAdd = null; $("#dialog").close(); }], ["등록 후 예약 수집", () => save(true)], ["캠핑장 등록", () => save(false), true]]);
   $("#loadAddRooms").onclick = guarded(async () => {
     if (data.busy) throw new Error("진행 중인 작업이 끝난 뒤 불러와 주세요.");
     const values = readForm();

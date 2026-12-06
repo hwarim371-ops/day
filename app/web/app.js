@@ -519,11 +519,19 @@ async function refresh(force = false) {
         toast("저장 작업이 완료되지 않았습니다. 입력 내용은 유지됩니다. 활동 로그를 확인해 주세요.", true);
       }
     }
-    if (pendingAdd && data.job.id === pendingAdd.id && !data.busy) {
+    if (pendingAdd && (!data.busy || data.job.id !== pendingAdd.id)) {
       const pending = pendingAdd;
-      pendingAdd = null;
-      const found = data.discoveries.find(d => d.company_id === pending.values.company_id);
-      if ($("#dialog").open && $("#addLink")) openAddCamp({...pending.values, found, error: !found ? data.job.message : ""});
+      const currentJob = data.job.id === pending.id;
+      const job = currentJob ? data.job : data.cloud ? await api("/api/job", {id:pending.id})
+        : data.jobs?.find(item => item.id === pending.id);
+      if (!job || ["completed","issues","failed","stopped","interrupted"].includes(job.state)) {
+        pendingAdd = null;
+        const found = currentJob && ["completed","issues"].includes(job.state)
+          ? data.discoveries?.find(d => d.company_id === pending.values.company_id && d.verified) : null;
+        const error = found ? "" : ["failed","stopped","interrupted"].includes(job?.state) ? job.message :
+          "이 업체의 객실 목록을 확인하지 못했습니다. 객실을 비워 두고 먼저 등록할 수 있습니다.";
+        if ($("#dialog").open && $("#addLink")) openAddCamp({...pending.values, found, error});
+      }
     }
     let finishedReview = null;
     if (pendingReview && (!data.busy || data.job.id !== pendingReview.id)) {
@@ -543,7 +551,7 @@ async function refresh(force = false) {
     );
     $("#connection").dataset.status = data.preview ? "preview" : "ok";
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.22.1 · 수집기 " + data.version;
+    $("#version").textContent = "화면 2.23.0" + (data.version && !data.preview ? " · 수집기 " + data.version : "");
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -649,7 +657,6 @@ function render() {
   $("#metricIssueDetail").textContent = `객실 연결 후 예약·금액 확인 ${issues.length - roomReviews}개 분류`;
   $("#metricChanged").textContent =
     active.filter(pendingCollection).length + "개 분류 재집계 대기";
-  $("#addCamp").disabled = data.busy;
   $("#editOrder").disabled = $("#catalogOrder").disabled = active.length < 2;
   $("#collectIssues").disabled = data.busy || !active.some(needsAttention);
   const latest = data.entries
@@ -664,7 +671,7 @@ function render() {
     : "수집 기록 없음";
   $("#changeCount").textContent = roomReviews;
   $("#deskOrder").disabled = data.busy || active.length < 2;
-  $("#addCamp").disabled = data.busy;
+  $("#addCamp").disabled = data.busy || CampingDesk.working();
   $("#stop").classList.toggle("hidden", !data.busy);
   $("#jobLabel").textContent = data.busy
     ? jobTitle(data.job)
@@ -1618,6 +1625,24 @@ function parsePlaceId(value) {
     return url.pathname.match(/\/(?:accommodation|place|camping)\/(\d{5,15})(?:\/|$)/)?.[1] || "";
   } catch { return ""; }
 }
+function newCompanyEdit(input, entries) {
+  const company_id = parsePlaceId(input.company_id);
+  if (!company_id) throw new Error("네이버 플레이스 주소 또는 숫자 업체번호를 입력해 주세요.");
+  const existing = entries.find(e => String(e.company_id) === company_id);
+  if (existing) throw new Error(existing.archived ? "보관된 업체입니다. 보관한 항목에서 복원해 주세요." :
+    existing.held ? "이미 보류 중인 업체입니다. 보류 목록에서 확인해 주세요." : "이미 등록된 업체입니다. 원장 전체에서 확인해 주세요.");
+  if (!input.major) throw new Error("캠핑장 이름을 입력해 주세요.");
+  const sheet_title = input.sheet_title || input.major;
+  if ([...sheet_title].length > 31 || /[\\/*?:\[\]]/.test(sheet_title)) throw new Error("분류명은 엑셀 시트에 사용할 수 있는 31자 이내의 이름으로 입력해 주세요.");
+  if (entries.some(e => e.sheet_title.toLocaleLowerCase() === sheet_title.toLocaleLowerCase()))
+    throw new Error("사용 중인 분류명입니다. 다른 분류명을 입력해 주세요.");
+  const rooms = input.rooms.split(/\r?\n/).map(r => r.trim()).filter(Boolean);
+  if (new Set(rooms.map(r => r.replace(/[\s\u200b]/g,"").toLowerCase())).size !== rooms.length)
+    throw new Error("중복된 객실명을 확인해 주세요.");
+  const amount = reviewPriceInput(input.price);
+  return {company_id, major:input.major, sheet_title, rooms, price:amount !== null ? String(amount) + "원" : "",
+    room_authority:rooms.length ? "manual" : "auto"};
+}
 function openAddCamp(values = {}) {
   if (drawerDirty) throw new Error("입력한 수정 내용을 먼저 저장해 주세요.");
   const found = values.found;
@@ -1631,18 +1656,20 @@ function openAddCamp(values = {}) {
   }
   async function save(collect) {
     if (data.busy) throw new Error("객실 불러오기가 끝난 뒤 저장해 주세요.");
-    const edit = readForm();
-    if (!edit.major) throw new Error("야영장 이름을 입력해 주세요.");
-    edit.sheet_title ||= edit.major;
-    if (!edit.rooms.trim()) throw new Error("객실 불러오기를 누르거나 객실명을 입력해 주세요.");
-    const saved = await api("/api/apply", {revision: editRevision, edits: [{...edit, room_authority: "manual"}],
-      ...(collect && data.cloud ? {collect_after: true, wait_for_completion: true, date: $("#checkin").value} : {})});
-    $("#dialog").close(); activeKey = saved.keys[0]; selected = new Set(saved.keys);
-    await refresh(true); showView("catalog"); renderInspector();
-    toast("야영장을 추가했습니다." + (saved.collection_state === "issues" ? " 수집 확인이 필요합니다." : ""));
-    if (collect && !data.cloud) await start("collect", saved.keys);
+    const edit = newCompanyEdit(readForm(), data.entries);
+    if (collect && !edit.rooms.length) throw new Error("객실명 없이 등록하려면 캠핑장 등록을 선택한 뒤 AI 정보 수집을 실행해 주세요.");
+    const saved = await api("/api/apply", {revision:editRevision, create_company:true, edits:[edit],
+      ...(collect && data.cloud ? {collect_after:true, wait_for_completion:true, date:$("#checkin").value} : {})});
+    const key = saved.keys?.[0];
+    if (!key) throw new Error("저장 결과를 확인할 수 없습니다. 수집 기록에서 등록 상태를 확인해 주세요.");
+    $("#dialog").close(); activeKey = key;
+    await refresh(true); showView("desk");
+    const entry = data.entries.find(e => e.key === key);
+    if (entry) CampingDesk.revealCompany(entry);
+    toast(edit.rooms.length ? "캠핑장을 등록했습니다." : "캠핑장을 등록했습니다. AI 정보 수집에서 사이트명과 기준 단가를 가져올 수 있습니다.");
+    if (collect && !data.cloud) await start("collect", [key]);
   }
-  openDialog("야영장 추가", `<div class="add-camp-form"><label>네이버 플레이스 주소 / 업체번호<input id="addLink" value="${esc(values.company_id || "")}" placeholder="네이버 플레이스 주소 또는 숫자 업체번호"></label><button id="loadAddRooms">${icon("download")}객실 불러오기</button><div class="form-grid"><label>야영장 이름<input id="addName" value="${esc(name)}"></label><label>분류명 / 시트명<input id="addTitle" maxlength="31" value="${esc(values.sheet_title || "")}" placeholder="비워두면 야영장 이름"></label><label>객실당 기준 금액<input id="addPrice" value="${esc(values.price || "")}" placeholder="예: 50,000원"></label></div><label>객실명<textarea id="addRooms" rows="8" placeholder="A-1&#10;A-2">${esc(rooms)}</textarea></label><p id="addFeedback" role="status">${esc(values.error || (found ? (found.rooms.length ? `객실 후보 ${found.rooms.length}개 · 공지·쿠폰이 포함돼 있으면 지운 뒤 저장하세요.` : "불러온 객실이 없습니다. 직접 입력할 수 있습니다.") : ""))}</p></div>`, [["취소", () => { pendingAdd = null; $("#dialog").close(); }], ["저장", () => save(false)], ["저장 후 수집", () => save(true), true]]);
+  openDialog("캠핑장 추가", `<div class="add-camp-form"><label>네이버 플레이스 주소 / 업체번호<input id="addLink" value="${esc(values.company_id || "")}" placeholder="네이버 플레이스 주소 또는 숫자 업체번호"></label><button id="loadAddRooms">${icon("download")}객실 후보 불러오기</button><div class="form-grid"><label>캠핑장 이름<input id="addName" maxlength="120" value="${esc(name)}"></label><label>분류명 / 시트명<input id="addTitle" maxlength="31" value="${esc(values.sheet_title || "")}" placeholder="비워두면 캠핑장 이름"></label><label>객실당 기준 금액<input id="addPrice" value="${esc(values.price || "")}" placeholder="예: 50,000원"></label></div><label>객실명 (선택)<textarea id="addRooms" rows="6" placeholder="줄마다 객실명 입력">${esc(rooms)}</textarea><small>비워 두면 등록 후 AI 정보 수집으로 사이트명과 기준 단가를 채울 수 있습니다.</small></label><p id="addFeedback" role="status">${esc(values.error || (found ? (found.rooms.length ? `객실 후보 ${found.rooms.length}개 · 공지·쿠폰이 포함돼 있으면 지운 뒤 저장하세요.` : "불러온 객실이 없습니다. 직접 입력할 수 있습니다.") : ""))}</p></div>`, [["취소", () => { pendingAdd = null; $("#dialog").close(); }], ["등록 후 예약 수집", () => save(true)], ["캠핑장 등록", () => save(false), true]]);
   $("#loadAddRooms").onclick = guarded(async () => {
     if (data.busy) throw new Error("진행 중인 작업이 끝난 뒤 불러와 주세요.");
     const values = readForm();

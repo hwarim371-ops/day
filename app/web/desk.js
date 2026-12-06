@@ -59,7 +59,7 @@ function deskVenueUrl(entries, checkin, catalog = false) {
 }
 
 const CampingDesk = (() => {
-  let drafts, scope, filterName = "all", query = "", message = "", errorMessage = false;
+  let drafts, scope, filterName = "ledger", query = "", message = "", errorMessage = false;
   let historyKey = "", historyResponse, historyError = "", generation = 0, renderFrame = 0;
   let model, modelStamp, lastEntries, isSaving = false, collecting = false;
   const opened = new Set(), openedCategory = new Map(), selectedCompanies = new Map();
@@ -77,8 +77,8 @@ const CampingDesk = (() => {
     const r = entry.result, p = entry.proposal;
     if (!r && !p?.changed && !p?.error) return "";
     if (r?.status?.startsWith("오류") || p?.error) return "수집 오류";
-    if (p?.added?.length || p?.review?.length || p?.manual_missing?.length || p?.manual_new_review) return "객실 구성 확인";
     if (deskReservationClearsReview(entry, category, day())) return "";
+    if (p?.added?.length || p?.review?.length || p?.manual_missing?.length || p?.manual_new_review) return "객실 구성 확인";
     if (r?.missing > 0 || r?.collection_review || p?.collection_review) return "예약 원본 확인";
     if (r?.status === "정상" && r.parser_stale_only && !p?.changed) return "";
     if (!needsAttention(entry) && !p?.changed) return "";
@@ -155,7 +155,7 @@ const CampingDesk = (() => {
     if (modelStamp !== key || !data.manifest && lastEntries !== data.entries) {
       model = deskMetrics(data.entries, day(), {
         historyByKey: historyKey === stamp() ? historyResponse?.historyByKey || {} : {},
-        mode: businessMode, parserVersion: data.parser_version
+        currentDay:data.today, mode: businessMode, parserVersion: data.parser_version
       });
       lastEntries = data.entries;
       modelStamp = key;
@@ -177,7 +177,7 @@ const CampingDesk = (() => {
       if (!(group.capacity > 0)) return ["review", "재수집 후 예약 미확인"];
     }
     const issues = reasons(group);
-    if (group.capacity > 0 && group.partial) return ["review", "확인된 자리만 집계"];
+    if (group.capacity > 0 && group.partial) return ["review", "일부 조회 · 확인된 예약 기준"];
     if (issues.length) {
       const label = issues[0] + (issues.length > 1 ? " 외 " + (issues.length - 1) + "건" : "");
       return [issues.includes("수집 오류") ? "conflict" : "review", label];
@@ -194,9 +194,14 @@ const CampingDesk = (() => {
   }
   function showKpis(totals) {
     const measured = (n, text) => `<em>${esc(text)}</em><span> · ${n}/${totals.companies}개 업체 확인</span>`;
+    const base = totals.currentRoster ? "등록 사이트" : "당시 원장 수가 확인된 사이트";
+    const registered = totals.capacity ?? totals.registered;
+    const coverage = `${totals.reservationCompanies}/${totals.companies}개 업체 조회`;
+    const count = registered == null ? "" : `${base} ${formatNumber(registered)}개 · `;
+    const booked = totals.reserved == null ? "예약 완료 수 미확인" : `예약 완료 ${formatNumber(totals.reserved)}개`;
+    const scope = totals.capacity > 0 && totals.partial ? " · 일부 조회 · 확인된 예약 기준" : "";
     const list = [
-      ["예약률", rate(totals.reservationRate), measured(totals.reservationCompanies, totals.capacity == null ? "예약 상태 미확인" : `예약 ${formatNumber(totals.reserved)} / 확인 ${formatNumber(totals.capacity)}자리`)],
-      ["추정 가동률", rate(totals.occupancyRate), measured(totals.occupancyCompanies, totals.occupancyCapacity == null ? "영업 객실 근거 미확인" : `가동 ${formatNumber(totals.occupancyReserved)} / 확인 ${formatNumber(totals.occupancyCapacity)}자리`)],
+      ["가동률 (예약률)", rate(totals.reservationRate), `<em>${count}${booked}</em><span> · ${coverage}${scope}</span>`],
       ["예상 매출", won(totals.revenue), measured(totals.revenueCompanies, totals.revenue == null ? "예약·단가 근거 미확인" : "원장 단가 확인 업체 합계")]
     ];
     $("#deskKpis").innerHTML = list.map(([label,value,detail]) => `<div class="desk-kpi"><span>${label}</span><strong${value === "미확인" ? ' class="desk-unknown"' : ""}>${value}</strong><small>${detail}</small></div>`).join("");
@@ -239,6 +244,18 @@ const CampingDesk = (() => {
   const held = group => group.entries.some(e => e.held === true);
   const memberKeys = group => JSON.stringify(group.entries.map(e => e.key).sort());
   function filter(value) { filterName = value; }
+  function revealCompany(entry) {
+    filter(entry.held ? "held" : "ledger");
+    query = ""; $("#deskSearch").value = "";
+    const id = String(entry.company_id || entry.key);
+    opened.add(id); openedCategory.set(id,entry.key);
+    render();
+    const detail = document.getElementById("desk-detail-" + id);
+    const ledger = detail?.querySelector(".desk-registered-editor");
+    if (ledger) ledger.open = true;
+    detail?.previousElementSibling?.querySelector("[data-desk-company]")?.focus({preventScroll:true});
+    detail?.previousElementSibling?.scrollIntoView({block:"nearest"});
+  }
   function matches(group) {
     if (held(group) !== (filterName === "held")) return false;
     if (filterName === "all" && !(group.capacity > 0)) return false;
@@ -354,8 +371,9 @@ const CampingDesk = (() => {
     const checked = dates.length ? `<small class="desk-observed-time">예약 조회 ${esc(formatTime(dates.at(-1)))}</small>` : "";
     const revenue = group.revenue != null ? won(group.revenue) : group.missingPrices > 0
       ? `예약 ${group.missingPrices}자리 단가 미확인` : group.reserved > 0 ? "예약 금액 미확인" : "미확인";
+    const registered = group.registered ?? (day() === data.today ? group.entries.reduce((n,e) => n + (e.rooms?.length || 0),0) : null);
     const cell = v => `<td${v.includes("미확인") ? ' class="desk-unmeasured"' : ""}>${esc(v)}</td>`;
-    return `<td><div class="desk-company-cell">${toggle}<div>${companyName}${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}${catalogStatus}</div></div></td><td>${group.capacity == null ? "—" : formatNumber(group.capacity)}</td>${cell(rate(group.reservationRate))}${cell(rate(group.occupancyRate))}${cell(revenue)}<td>${tone(...state)}${checked}</td><td class="desk-choice"><label><input type="checkbox" data-desk-select-company="${esc(group.id)}" aria-label="${esc(group.label)} 선택"></label></td>`;
+    return `<td><div class="desk-company-cell">${toggle}<div>${companyName}${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}${catalogStatus}</div></div></td><td>${group.capacity == null && registered == null ? "—" : formatNumber(group.capacity ?? registered)}</td>${cell(group.reserved == null ? "미확인" : formatNumber(group.reserved))}${cell(rate(group.reservationRate))}${cell(revenue)}<td>${tone(...state)}${checked}</td><td class="desk-choice"><label><input type="checkbox" data-desk-select-company="${esc(group.id)}" aria-label="${esc(group.label)} 선택"></label></td>`;
 
   }
   function editorFor(group) {
@@ -434,7 +452,7 @@ const CampingDesk = (() => {
     resumeSave();
     showTrend();
   }
-  const trendLabels = [["예약률","reservationRate","reservationCompanies"],["추정 가동률","occupancyRate","occupancyCompanies"],["예상 매출","revenue","revenueCompanies"]];
+  const trendLabels = [["가동률 (예약률)","reservationRate","reservationCompanies"],["예상 매출","revenue","revenueCompanies"]];
   function spark(points, field, label) {
     const values = points.map(row => row.totals[field]);
     const known = values.filter(Number.isFinite);
@@ -465,11 +483,11 @@ const CampingDesk = (() => {
     if (midnight == null) return;
     const points = Array.from({length:14}, (_,i) => {
       const date = new Date(midnight - (13-i)*86400000).toISOString().slice(0,10);
-      return {date, totals:deskMetrics(data.entries, date, {historyByKey:historyResponse.historyByKey, mode:businessMode,parserVersion:data.parser_version}).totals};
+      return {date, totals:deskMetrics(data.entries, date, {historyByKey:historyResponse.historyByKey, currentDay:data.today,mode:businessMode,parserVersion:data.parser_version}).totals};
     });
     const charts = trendLabels.map(([label, field]) => `<div><strong>${label}</strong>${spark(points,field,label)}<small>${points[0].date.slice(5)} — ${day().slice(5)}</small></div>`).join("");
     const table = points.slice().reverse().map(p => `<tr><th scope="row">${p.date}</th>${trendLabels.map(([,f,c]) => `<td>${f === "revenue" ? won(p.totals[f]) : rate(p.totals[f])} <small>(${p.totals[c]}곳)</small></td>`).join("")}</tr>`).join("");
-    slot.innerHTML = `<div class="desk-charts">${charts}</div><details><summary>날짜별 수치와 집계 업체 수</summary><div class="desk-history-scroll"><table><thead><tr><th>체크인</th><th>예약률</th><th>추정 가동률</th><th>예상 매출</th></tr></thead><tbody>${table}</tbody></table></div></details>`;
+    slot.innerHTML = `<div class="desk-charts">${charts}</div><details><summary>날짜별 수치와 집계 업체 수</summary><div class="desk-history-scroll"><table><thead><tr><th>체크인</th><th>가동률 (예약률)</th><th>예상 매출</th></tr></thead><tbody>${table}</tbody></table></div></details>`;
   }
   function showLastDate() {
     const dates = data.entries.filter(e => !e.archived).map(e => e.result?.date).filter(Boolean).sort();
@@ -541,8 +559,20 @@ const CampingDesk = (() => {
     if (!b) return;
     const a = b.dataset;
     if (a.deskCompany !== undefined) {
-      if (opened.has(a.deskCompany)) opened.delete(a.deskCompany); else opened.add(a.deskCompany);
+      if (opened.has(a.deskCompany)) opened.delete(a.deskCompany);
+      else {
+        opened.add(a.deskCompany);
+        if (query) {
+          const group = figures().groups.find(g => g.id === a.deskCompany);
+          const matched = group?.entries.find(e => e.rooms.some(room => room.toLocaleLowerCase().includes(query)));
+          if (matched) openedCategory.set(a.deskCompany,matched.key);
+        }
+      }
       drawRows();
+      if (query && opened.has(a.deskCompany)) {
+        const ledger = document.getElementById("desk-detail-" + a.deskCompany)?.querySelector(".desk-registered-editor");
+        if (ledger) ledger.open = true;
+      }
       const focus = [...$("#deskRows").querySelectorAll("[data-desk-company]")].find(el => el.dataset.deskCompany === a.deskCompany);
       focus?.focus({preventScroll:true});
     } else if (a.deskCatalog) {
@@ -595,5 +625,5 @@ const CampingDesk = (() => {
     if ($("#deskArchived")) $("#deskArchived").onclick = guarded(archived);
   }
   function volatile() { return !!drafts?.size && !!drafts.storageWarning; }
-  return {bind,render,stageApproval,filter,reportError,volatile,working,refreshActions:drawRows,approval:key => drafts?.approvalFor?.(key)};
+  return {bind,render,stageApproval,filter,revealCompany,reportError,volatile,working,refreshActions:drawRows,approval:key => drafts?.approvalFor?.(key)};
 })();

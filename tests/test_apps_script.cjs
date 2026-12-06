@@ -169,6 +169,23 @@ test('AI catalog reads validated historic full collections; daily booking jobs c
   file.setContent(JSON.stringify(altered));
   assert.equal(h.action(id, claim.lease, 'catalog_history', {week: 1, bundle_id: altered.bundle_id}).value.missing, true);
 });
+test('new campground registration is an insert and rejects existing, held and archived companies', () => {
+  const h=harness(), get=()=>h.context.current_();
+  const change={company_id:'874923611',major:'등록 테스트',sheet_title:'등록 테스트',price:'',rooms:[],room_authority:'auto'};
+  const body=edit=>({revision:h.state.revision,create_company:true,edits:[edit]});
+  for (const extra of [{},{held:true},{archived:true}]) {
+    h.files.get(get().files['state.json']).setContent(JSON.stringify({...h.state,entries:[{...change,...extra}]}));
+    assert.equal(h.context.uiRequest('/api/apply',body({...change,sheet_title:'다른 분류'}),requestId()).ok,false);
+  }
+  assert.equal(h.context.uiRequest('/api/apply',body({...change,company_id:'874923612'}),requestId()).ok,false);
+  h.files.get(get().files['state.json']).setContent(JSON.stringify(h.state));
+  for (const bad of [{...body(change),force_manual:true},body({...change,key:'a'.repeat(20)})]) {
+    assert.equal(h.context.uiRequest('/api/apply',bad,requestId()).ok,false);
+  }
+  const result=h.context.uiRequest('/api/apply',body(change),requestId());
+  assert.equal(result.ok,true);assert.equal(h.dispatchCount(),1);
+  assert.equal(h.claim(result.value.job_id).value.job.payload.create_company,true);
+});
 test('only owner can install a daily timer and repeated setup keeps one timer', () => {
   const h = harness(); h.setEmail('other@example.com');
   assert.throws(() => h.context.installDailyCollection(), /소유자/);
@@ -1056,6 +1073,47 @@ test('desk history returns a single read from the current snapshot for the selec
   h.setEmail('other@example.com');
   assert.equal(h.context.uiRequest(url).ok, false);
   assert.deepEqual(h.reads, []);
+});
+test('booking history keeps each dated roster and distinguishes unresolved from inferred vacancies', () => {
+  const h=harness(), key='b'.repeat(20), day='2026-12-06', next='2026-12-07';
+  const file=h.files.get(h.context.current_().files['history.json']);
+  const projection=(date,sales) => {
+    const stored=JSON.stringify({[key]:[{date,selected_day_sales:sales}]});
+    file.setContent(stored);
+    const result=h.context.uiRequest('/api/desk-history?date='+date).value.historyByKey[key][0];
+    assert.equal(file.getBlob().getDataAsString('UTF-8'),stored);
+    return result.selected_day_sales;
+  };
+  const historical={date:day,registered:5,total:2,reserved:2,available:0,priced_reserved:0,revenue:null,added:0,price_basis:'ledger'};
+  const prior=projection(day,historical);
+  assert.equal(prior.total,5); assert.equal(prior.reserved/prior.total,0.4);
+  assert.equal(prior.unknown,3); assert.equal(prior.available,0); assert.equal(prior.inferred_available,0);
+  assert.equal(prior.count_basis,'registered_partial');
+  const merchant='/booking/3/bizes/1187356';
+  const source={company_id:'1267763026',merchant_path:merchant,date:day,
+    url:'https://m.booking.naver.com'+merchant+'/items?endDate='+next+'&guests=2&startDate='+day};
+  const full={...historical,total:5,available:3,unknown:0,inferred_available:3,count_basis:'registered_closure',listing_source:source};
+  const after=projection(day,full);
+  assert.equal(after.available,3); assert.equal(after.inferred_available,3); assert.equal(after.revenue,null);
+  assert.equal(after.listing_source.url,source.url);
+  const place='https://m.place.naver.com/accommodation/1267763026/room?entry=pll&businessCategory=camping&level=top&guest=2&checkin=20261206&checkout=20261207';
+  assert.equal(projection(day,{...full,listing_source:{...source,url:place}}).inferred_available,3);
+  assert.equal(projection(day,{...full,listing_source:{...source,url:place.replace('1267763026','1267763027')}}),null);
+  assert.equal(projection(day,{...full,listing_source:{...source,url:place.replace('level=top','level=available')}}),null);
+  assert.equal(projection(day,{...full,listing_source:{...source,url:place+'&availableOnly=true'}}),null);
+  const partial={...full,count_basis:'registered_partial',inferred_available:0};
+  assert.equal(projection(day,partial).count_basis,'registered_partial');
+  assert.equal(projection(day,{...partial,listing_source:{...source,date:next}}),null);
+  const wrong='/booking/3/bizes/99999/items/1';
+  assert.equal(projection(day,{...partial,rooms:[{item_key:'product:'+wrong,room:'A',registered:true,
+    sale_confirmed:true,availability_state:'closed',source_url:'https://m.booking.naver.com'+wrong+'?startDate='+day+'&endDate='+next}]}),null);
+  assert.equal(projection(day,{...historical,revenue:160000,priced_reserved:2}).revenue,null);
+  assert.equal(projection(day,{...full,listing_source:{...source,date:next}}),null);
+  assert.equal(projection(day,{...full,listing_source:{...source,url:source.url+'&availableOnly=true'}}),null);
+  assert.equal(projection(day,{...historical,added:1}),null);
+  assert.equal(projection(day,{...historical,registered:1}),null);
+  assert.equal(projection(day,{...historical,date:next}),null);
+  assert.equal(projection(day,{...historical,total:0,reserved:0}),null);
 });
 test('owner-only order writes no job or workbook and survives snapshots and cached polling', () => {
   const h = harness(), keys = ['a','b','c'].map(x=>x.repeat(20));

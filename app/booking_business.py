@@ -8,9 +8,9 @@ from collections import Counter
 from datetime import date, timedelta
 
 from booking_pricing import ledger_rate
-from booking_selected_sales import summarize_selected_rooms
+from booking_selected_sales import eligible_registered_rooms, valid_roster_room, valid_roster_source
 from room_classifier import normalize
-from room_stays import dated_item_url
+from room_stays import BOOKING_ITEM, dated_item_url
 
 
 POLICY = {"version": "weekday-off-v2", "window_days": 28, "min_weekdays": 10,
@@ -160,41 +160,80 @@ def annotate_history(rows, changed_days=()):
             for index, row in enumerate(normalized)]
 
 
-SALES_SUMMARY_FIELDS = ("date", "reserved", "available", "total", "revenue", "priced_reserved", "registered", "added", "price_basis")
+SALES_SUMMARY_FIELDS = ("date", "reserved", "available", "total", "revenue", "priced_reserved", "registered",
+                        "added", "price_basis", "count_basis", "unknown", "inferred_available", "listing_source")
+
+
+def valid_sales_room(room, fact, day):
+    if not isinstance(room, dict) or room.get("registered") is not True or not isinstance(room.get("room"), str):
+        return False
+    if room.get("status_basis") == "no_closure":
+        return valid_roster_room(room, fact.get("listing_source"), day)
+    source = fact.get("listing_source")
+    if source:
+        product = BOOKING_ITEM.fullmatch(str(room.get("item_key") or ""))
+        if not product or not valid_roster_source(source, day) or product[1] != source["merchant_path"]:
+            return False
+    return (day and day < date.max and room.get("availability_state") in ("available", "closed")
+            and room.get("sale_confirmed") is (room["availability_state"] == "closed")
+            and dated_item_url(room.get("source_url"), room.get("item_key"), day))
 
 
 def selected_sales_summary(fact, day):
-    if not isinstance(fact, dict) or not valid_day(day) or fact.get("date") != day:
+    """Project a dated receipt onto the roster recorded for that date."""
+    checkin = valid_day(day)
+    if not isinstance(fact, dict) or not checkin or checkin == date.max or fact.get("date") != day:
         return None
     numbers = ("reserved", "available", "total", "priced_reserved", "registered", "added")
     if any(type(fact.get(k)) is not int or fact[k] < 0 for k in numbers):
         return None
-    if (fact["total"] == 0 or fact["reserved"] + fact["available"] != fact["total"]
-            or fact["priced_reserved"] > fact["reserved"] or fact["added"] > fact["total"]):
+    registered = fact["registered"]
+    if not registered or not fact["total"]:
         return None
     summary = {field: fact[field] for field in SALES_SUMMARY_FIELDS if field in fact}
     rooms = fact.get("rooms")
     if isinstance(rooms, list):
-        # Older detailed results still identify the saved rate used by each room.
-        # Recreate the display on a copy and never mutate the archived receipt.
-        booked = [r for r in rooms if isinstance(r, dict) and r.get("sale_confirmed") is True]
-        priced = [amount for room in booked if (amount := ledger_rate(room)) is not None]
-        checkin = valid_day(day)
-        if (len(rooms) == fact["total"] and len(booked) == fact["reserved"]
-                and checkin != date.max
-                and all(isinstance(room, dict) and room.get("availability_state") in ("available", "closed")
-                        and room.get("sale_confirmed") is (room["availability_state"] == "closed")
-                        and dated_item_url(room.get("source_url"), room.get("item_key"), checkin) for room in rooms)
-                and len({room["item_key"] for room in rooms}) == len(rooms)):
-            summary.update(price_basis="ledger", priced_reserved=len(priced),
-                           revenue=sum(priced) if len(priced) == len(booked) else None)
-            return summary
+        valid = [r for r in rooms if valid_sales_room(r, fact, checkin)]
+        ids = [r["item_key"] for r in valid if r.get("item_key")]
+        names = [normalize(r["room"]) for r in valid]
+        if (not valid or len(valid) > registered or len(set(ids)) != len(ids) or len(set(names)) != len(names)
+                or any(not name for name in names)):
+            return None
+        booked = [r for r in valid if r["sale_confirmed"]]
+        prices = [amount for room in booked if (amount := ledger_rate(room)) is not None]
+        summary.update(reserved=len(booked), available=len(valid)-len(booked), added=0, price_basis="ledger",
+                       inferred_available=sum(r.get("status_basis") == "no_closure" for r in valid),
+                       priced_reserved=len(prices), revenue=sum(prices) if len(prices) == len(booked) else None)
+    elif rooms is not None or fact["added"] or fact["priced_reserved"] > fact["reserved"]:
+        # A legacy compact receipt that includes unregistered rooms omits their individual sale states.
+        return None
+    known = summary["reserved"] + summary["available"]
+    if not 0 < known <= registered or summary.get("priced_reserved", 0) > summary["reserved"]:
+        return None
+    inferred = summary.get("inferred_available", 0)
+    if type(inferred) is not int or not 0 <= inferred <= summary["available"]:
+        return None
+    unknown = registered - known
+    if not isinstance(rooms, list):
+        compact = fact.get("count_basis") in ("registered_partial", "registered_closure")
+        if ((not compact and fact["total"] != known) or (compact and (fact["total"] != registered
+                or type(fact.get("unknown", 0)) is not int or fact.get("unknown", 0) != unknown))):
+            return None
+    if fact.get("listing_source"):
+        if not valid_roster_source(fact["listing_source"], checkin):
+            return None
+    elif inferred:
+        return None
+    summary.update(total=registered, unknown=unknown, inferred_available=inferred,
+                   count_basis="registered_partial" if unknown or fact.get("count_basis") == "registered_partial" else "registered_closure")
     if summary.get("price_basis") != "ledger":
         summary.update(priced_reserved=0, revenue=None)
     amount = summary.get("revenue")
-    if not fact["reserved"]:
+    if unknown:
+        summary["revenue"] = None
+    elif not summary["reserved"]:
         summary["revenue"] = 0
-    elif summary["priced_reserved"] != fact["reserved"] or type(amount) is not int or amount <= 0:
+    elif summary["priced_reserved"] != summary["reserved"] or type(amount) is not int or amount <= 0:
         summary["revenue"] = None
     return summary
 
@@ -208,7 +247,23 @@ def observed_day_sales(entry, day):
             or entry.get("review_recollection_pending")) and not (
                 entry.get("review_recollection_pending") and entry.get("review_recollection_attempted") is True):
         return None
-    return selected_sales_summary(result.get("selected_day_sales"), day)
+    fact = result.get("selected_day_sales") or {}
+    if fact.get("listing_source") and not valid_roster_source(fact["listing_source"], day, entry.get("company_id")):
+        return None
+    return selected_sales_summary(fact, day)
+
+
+def registered_section_size(entry, day):
+    """Use the dated denominator where present, or the current roster of an uncollected section."""
+    result = entry.get("result") or {}
+    if (result.get("date") == day and result.get("occupancy_evidence") == "closed" and not result.get("stale")
+            and not result.get("superseded") and not entry.get("changed") and not entry.get("review_recollection_pending")):
+        return 0
+    fact = observed_day_sales(entry, day)
+    if fact:
+        return fact["registered"]
+    excluded = (entry.get("result") or {}).get("duplicate_rate_plans") or {}
+    return len(eligible_registered_rooms(entry.get("rooms") or [], excluded_names=excluded))
 
 
 def unique_dated_entries(entries):
@@ -222,15 +277,16 @@ def unique_dated_entries(entries):
         checkin = valid_day(day)
         company = str(entry.get("company_id") or entry["key"])
         rooms = []
-        for room in result["selected_day_sales"].get("rooms") or []:
-            if (not isinstance(room, dict) or not isinstance(room.get("room"), str) or not room["room"].strip()
-                    or type(room.get("registered")) is not bool or checkin == date.max
-                    or room.get("availability_state") not in ("available", "closed")
-                    or room.get("sale_confirmed") is not (room["availability_state"] == "closed")
-                    or not dated_item_url(room.get("source_url"), room.get("item_key"), checkin)):
+        fact = result["selected_day_sales"]
+        if not isinstance(fact.get("rooms"), list):
+            continue
+        for room in fact["rooms"]:
+            if not valid_sales_room(room, fact, checkin) or not room["room"].strip():
                 continue
-            item, name = (day, room["item_key"]), (day, company, normalize(room["room"]))
-            by_item[item] += 1
+            item = (day, room["item_key"]) if room.get("item_key") else None
+            name = (day, company, normalize(room["room"]))
+            if item:
+                by_item[item] += 1
             by_name[name] += 1
             rooms.append((room, item, name))
         candidates[entry["key"]] = rooms
@@ -239,14 +295,21 @@ def unique_dated_entries(entries):
         result = entry.get("result") or {}
         if entry["key"] in candidates:
             fact = result["selected_day_sales"]
-            kept = [room for room, item, name in candidates[entry["key"]] if by_item[item] == by_name[name] == 1]
-            if (len(kept) != fact["total"] or len(kept) != len(fact.get("rooms") or [])
-                    or fact.get("price_basis") != "ledger"):
-                kept = [{**room, "price_amount": ledger_rate(room),
-                         "price_source": room.get("price_source") if ledger_rate(room) is not None else None}
-                        for room in kept]
-                updated = summarize_selected_rooms(kept, result["date"], fact["registered"])
-                entry = {**entry, "result": {**result, "selected_day_sales": updated}}
+            kept = [room for room, item, name in candidates[entry["key"]] if (not item or by_item[item] == 1) and by_name[name] == 1]
+            kept = [{**room, "price_amount": ledger_rate(room),
+                     "price_source": room.get("price_source") if ledger_rate(room) is not None else None}
+                    for room in kept]
+            summary = selected_sales_summary({**fact, "rooms": kept}, result["date"])
+            updated = {**summary, "rooms": kept} if summary else None
+            missing = fact.get("unknown_rooms")
+            if (updated and updated["unknown"] and isinstance(missing, list)
+                    and len(missing) == updated["unknown"] and all(isinstance(name, str) and name.strip() for name in missing)):
+                names = {normalize(name) for name in missing}
+                registered = {normalize(name) for name in entry.get("rooms") or []}
+                known = {normalize(room["room"]) for room in kept}
+                if len(names) == len(missing) and names <= registered and names.isdisjoint(known):
+                    updated["unknown_rooms"] = list(missing)
+            entry = {**entry, "result": {**result, "selected_day_sales": updated}}
         published.append(entry)
     return published
 

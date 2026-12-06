@@ -251,6 +251,8 @@ class Store:
                     raise ValueError("객실 목록의 확인 기준을 선택해 주세요.")
                 values = {**asdict(by_key[key]), "rooms": edit.get("rooms")} if key and edit.get("rooms_only") else edit
                 entry = validate_entry(values, row)
+                if payload.get("create_company") is True and any(e.company_id == entry.company_id for e in entries):
+                    raise ValueError("이미 등록된 업체번호입니다. 원장 전체, 보류 또는 보관한 항목에서 확인해 주세요.")
                 if "unit_prices" in edit:
                     prices = edit["unit_prices"]
                     if not isinstance(prices, dict) or any(
