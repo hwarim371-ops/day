@@ -96,6 +96,84 @@ class CodexReviewedRooms(unittest.TestCase):
         self.assertEqual(report["needs_review"], 1)
         self.assertTrue(report["rows"][0]["reason"])
 
+    def restored_unit(self, number):
+        return {"title": f"B-{number}", "itemKey": f"product:/booking/3/bizes/200/items/{number}",
+                "index": number - 1, "reason": "stable_listing_absence", "checkin_date": "2026-11-27"}
+
+    def configure_inactive(self, *units):
+        meta = self.manager.store.meta
+        meta["auto_inactive_rooms"] = {self.key: list(units)}
+        meta["room_rules"] = {self.entry.company_id: {
+            u["itemKey"]: {"mode": "include", "title": u["title"]} for u in units}}
+        return meta["room_rules"][self.entry.company_id]
+
+    def test_restores_only_confirmed_returning_products_and_preserves_existing_prices(self):
+        units = [self.restored_unit(i) for i in (3, 4, 5)]
+        self.configure_inactive(*units)
+        prices = {"B-1": 47000, "B-3": 52000}
+        self.manager.store.meta["unit_prices"] = {self.key: prices.copy()}
+        view = self.snapshot("B-1", "B-2", "B-3", "B-4")
+        before = self.manager.store.db.read_bytes()
+        job = self.run_review(view)
+        self.assertEqual(job["normal"], 1, job["message"])
+        row = job["ai_review"]["rows"][0]
+        self.assertEqual(row["outcome"], "fixed_verified")
+        self.assertEqual(row["restored"], [{"title": u["title"], "item_key": u["itemKey"]} for u in units[:2]])
+        self.assertEqual(row["added"], [])
+        self.assertEqual(self.manager.store.meta["auto_inactive_rooms"][self.key], [units[2]])
+        self.assertEqual(self.manager.store.meta["unit_prices"][self.key], prices)
+        self.assertEqual(self.manager.store.entries()[0][2].rooms, ["B-1", "B-2", "B-3", "B-4"])
+        self.assertEqual(self.manager.data["results"][self.key]["total"], 4)
+        self.assertEqual(next(self.manager.store.home.glob("수정전_*/" + self.manager.store.db.name)).read_bytes(), before)
+        with ZipFile(BytesIO(pack(self.manager))) as archive:
+            self.assertEqual(json.loads(archive.read("state.json"))["job"]["ai_review"]["rows"][0], row)
+            self.assertEqual(json.loads(archive.read("catalog.json"))["auto_inactive_rooms"][self.key], [units[2]])
+        self.assertEqual(self.run_review(view)["ai_review"]["changed_entries"], 0)
+
+    def test_unproven_restorations_preserve_ledger_and_archive(self):
+        before = self.manager.store.db.read_bytes()
+        for case in ("wrong_prior_id", "no_include", "wrong_rule_title", "duplicate_rule", "duplicate_archive",
+                     "renamed_return", "wrong_date", "changed_second_read", "also_added", "manual",
+                     "unknown_reason", "missing_reason", "existing_product_rebound"):
+            with self.subTest(case=case):
+                unit = self.restored_unit(3)
+                regular = self.snapshot("B-1", "B-2", "B-3")
+                second = None
+                self.manager.store.meta["manual_rooms"] = {}
+                if case == "wrong_prior_id":
+                    unit["itemKey"] = self.restored_unit(9)["itemKey"]
+                elif case == "unknown_reason":
+                    unit["reason"] = "owner_hold"
+                elif case == "missing_reason":
+                    del unit["reason"]
+                elif case == "existing_product_rebound":
+                    self.manager.data["catalogs"][self.entry.company_id] = {"snapshot": self.snapshot("B-1", "B-2")}
+                    existing = regular["roomCards"][0]
+                    existing["itemKey"] = existing["itemKey"].replace("/items/1", "/items/8")
+                    existing["itemUrl"] = existing["itemUrl"].replace("/items/1", "/items/8")
+                inactive = [unit, unit.copy()] if case == "duplicate_archive" else [unit]
+                rules = self.configure_inactive(*inactive)
+                if case == "no_include":
+                    rules.clear()
+                elif case == "wrong_rule_title":
+                    rules[unit["itemKey"]]["title"] = "다른 객실"
+                elif case == "duplicate_rule":
+                    rules[self.restored_unit(9)["itemKey"]] = rules[unit["itemKey"]].copy()
+                elif case == "renamed_return":
+                    regular = self.snapshot("B-1", "B-2", "새 객실 3")
+                elif case == "wrong_date":
+                    regular["roomCards"][2]["itemUrl"] = regular["roomCards"][2]["itemUrl"].replace("12-06", "12-05")
+                elif case == "changed_second_read":
+                    second = self.snapshot("B-1", "B-2")
+                elif case == "also_added":
+                    regular = self.snapshot("B-1", "B-2", "B-3", "B-4")
+                elif case == "manual":
+                    self.manager.store.meta["manual_rooms"] = {self.key: {"rooms": self.entry.rooms}}
+                job = self.run_review(regular, second)
+                self.assertEqual(job["ai_review"]["changed_entries"], 0)
+                self.assertEqual(self.manager.store.db.read_bytes(), before)
+                self.assertEqual(self.manager.store.meta["auto_inactive_rooms"][self.key], inactive)
+
     def test_ai_monitor_and_broad_scopes_cannot_write_rooms(self):
         before = self.manager.store.db.read_bytes()
         snap = self.snapshot("B-1", "B-2", "B-3")

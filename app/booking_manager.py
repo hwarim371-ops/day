@@ -697,6 +697,8 @@ class Manager:
         peers = [e for e in self.store.entries()[0] if e.company_id == entry.company_id
                  and entry_key(e) != key and entry_key(e) not in self.store.meta["archived"]]
 
+        inactive = self.store.meta.get("auto_inactive_rooms", {}).get(key, [])
+
         def inspect(current, withdrawn=None):
             scoped_rules = dict(rules)
             if self.manual_rooms(entry):
@@ -719,7 +721,7 @@ class Manager:
             plan = plan_changes(entry.rooms, current, scoped_rules, bindings,
                                 manual=self.manual_rooms(entry), split=bool(peers), other_item_keys=other_ids,
                                 captured=self.capture_aliases(entry), automatic=not incomplete_catalog(current),
-                                inactive=self.store.meta.get("auto_inactive_rooms", {}).get(key, []), withdrawn=withdrawn)
+                                inactive=inactive, withdrawn=withdrawn)
             if plan["changed"] or plan["identity_changed"]:
                 cards = partition(current, scoped_rules)["room"]
                 names = core.normalized_room_list(plan["rooms"])
@@ -748,7 +750,7 @@ class Manager:
                 before = catalog_signature(snapshot)
                 first_stable = snapshot.get("listingStable") is True
                 if ai_date and not peers and not self.manual_rooms(entry):
-                    first_patch = verified_room_patch(entry, snapshot, plan, rules, prior_bindings, ai_date)
+                    first_patch = verified_room_patch(entry, snapshot, plan, rules, prior_bindings, ai_date, inactive)
                 _, snapshot = refresh(entry.company_id)
                 verification = (first_stable and not incomplete_catalog(snapshot) and before == catalog_signature(snapshot)
                                 and snapshot.get("listingStable") is True)
@@ -777,13 +779,14 @@ class Manager:
             plan["changed"] = False
             verification = False
         applied = False
-        if first_patch and verification and first_patch == verified_room_patch(entry, snapshot, plan, rules, prior_bindings, ai_date):
+        if first_patch and verification and first_patch == verified_room_patch(entry, snapshot, plan, rules, prior_bindings, ai_date, inactive):
             room_names = {item["before"]: item["after"] for item in first_patch["renamed"]}
             old_prices = self.store.meta.get("unit_prices", {}).get(key, {})
             edit = {"key": key, "rooms_only": True, "rooms": plan["rooms"],
                     "unit_prices": {room_names.get(name, name): price for name, price in old_prices.items()}}
             self.store.apply({"revision": self.store.entries()[1], "edits": [edit]}, _collection_locked=True,
-                             _inventory={}, _history_on_change_only=True)
+                             _inventory={key: plan["inactive"]} if first_patch["restored"] else {},
+                             _history_on_change_only=True)
             self.data["room_bindings"][key] = plan["bindings"]
             entry = next(e for e in self.store.entries()[0] if entry_key(e) == key)
             self.job["ai_review"]["changes"][key] = first_patch

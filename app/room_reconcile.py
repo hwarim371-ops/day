@@ -226,11 +226,12 @@ def catalog_signature(snapshot):
                   for c in snapshot.get("roomCards", []))
 
 
-def verified_room_patch(entry, snapshot, plan, rules, old_bindings, checkin):
+def verified_room_patch(entry, snapshot, plan, rules, old_bindings, checkin, inactive=()):
     """Build a reproducible correction receipt from one selected-date listing."""
-    if (not plan["changed"] or not (plan["renamed"] or plan["added"])
-            or any(plan[field] for field in ("identity_changed", "missing", "review_count", "uncertain_new",
-                                             "excluded_db", "inactive_new", "restored"))
+    restoring = bool(plan["restored"])
+    if (not plan["changed"] or not (plan["renamed"] or plan["added"] or restoring)
+            or any(plan[field] for field in ("missing", "review_count", "uncertain_new", "excluded_db", "inactive_new"))
+            or (restoring and (plan["renamed"] or plan["added"])) or (plan["identity_changed"] and not restoring)
             or snapshot.get("occupancy_evidence") != "verified"):
         return None
     # Only an existing product identity authorizes a rename. Similar titles can
@@ -256,6 +257,33 @@ def verified_room_patch(entry, snapshot, plan, rules, old_bindings, checkin):
                 or not (card.get("availabilityState") == "available" and card.get("availabilityEvidence") is True
                         or card.get("availabilityState") == "closed" and confirmed_sale(card, checkin))):
             return None
+    restored = []
+    if restoring:
+        for name in entry.rooms:
+            key = normalize(name)
+            identity = item_key(by_name[key])
+            if plan["bindings"].get(key) != identity or (key in old_bindings and old_bindings[key] != identity):
+                return None
+        by_id = Counter(record.get("itemKey") for record in inactive)
+        include_titles = Counter(normalize(rule.get("title")) for rule in rules.values() if rule.get("mode") == "include")
+        for name in plan["restored"]:
+            original = [record for record in inactive if normalize(record["title"]) == normalize(name)]
+            card = by_name.get(normalize(name))
+            identity = item_key(card) if card else None
+            rule = rules.get(identity, {})
+            if (len(original) != 1 or not identity or by_id[identity] != 1 or original[0].get("itemKey") != identity
+                    or original[0].get("reason") not in {"stable_listing_absence", "verified_listing_absence"}
+                    or original[0]["title"] != name or card["title"] != name or rule.get("title") != name
+                    or rule.get("mode") != "include" or include_titles[normalize(name)] != 1
+                    or classify(card)[0] != "room"):
+                return None
+            restored.append({"title": name, "item_key": identity})
+        restored_ids = {r["item_key"] for r in restored}
+        if (len(restored_ids) != len(restored)
+                or [r for r in inactive if r.get("itemKey") not in restored_ids] != plan["inactive"]
+                or [name for name in plan["rooms"] if name not in plan["restored"]] != entry.rooms):
+            return None
     return {"source_url": snapshot["url"], "before_count": len(entry.rooms), "after_count": len(plan["rooms"]),
+            "restored": restored,
             "renamed": [{"before": r["before"], "after": r["after"], "item_key": r["itemKey"]} for r in plan["renamed"]],
             "added": [{"title": name, "item_key": item_key(by_name[normalize(name)])} for name in plan["added"]]}
