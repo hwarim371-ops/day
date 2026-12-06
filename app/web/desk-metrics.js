@@ -75,10 +75,15 @@ function deskCombine(rows, partial = false) {
 
 function deskReservationClearsReview(entry, category, day) {
   const r = entry.result, p = entry.proposal;
+  // The collector also flags a complete sale observation when only the rates are pending.
+  const fact = r?.reservation_fact;
+  const priceHold = entry.review_reason_type === "pricing" && r?.pricing_verified === false
+    && fact && fact.total === category?.capacity && fact.reserved === category?.reserved && p?.review_reason === r.status;
   return r?.date === day && category?.capacity > 0 && category.reservationRate != null
     && category.occupancyRate != null && ["availability", "pricing"].includes(entry.review_reason_type)
-    && !r.superseded && !r.missing && !r.collection_review && !r.status?.startsWith("오류")
-    && !p?.error && !p?.changed && !p?.review?.length && !p?.collection_review && !p?.manual_missing?.length
+    && !r.superseded && !r.missing && !r.status?.startsWith("오류")
+    && (!(r.collection_review || p?.collection_review) || priceHold === true)
+    && !p?.error && !p?.changed && !p?.added?.length && !p?.review?.length && !p?.manual_missing?.length
     && !p?.manual_new_review && !entry.room_inventory?.length && r.occupancy_scope !== "room_type"
     && entry.room_match?.status !== "quantity";
 }

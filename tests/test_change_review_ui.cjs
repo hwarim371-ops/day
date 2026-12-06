@@ -52,6 +52,10 @@ const completed = {state:'issues',kind:'collect',scheduled_date:'2026-12-02',ret
   change_review:{pending:7,auto_handled:3,needs_action:2,collection_failed:2,new:1}};
 assert.equal(ctx.jobTitle(completed),'22시 예약 수집 · 시작 재시도');
 assert.equal(ctx.jobTitle({kind:'collect'}),'예약현황 수집');
+const publishedAi = {...completed, ai_review: {total:3, processed:2, normal:1, needs_review:1,
+  unprocessed:1, changed_entries:2, verified_after_fix:1}};
+assert.match(ctx.changeReviewText(publishedAi), /원장 수정 2개 · 수정 후 검증 완료 1개 · 확인 필요 1개 · 미처리 1개/);
+assert.doesNotMatch(ctx.changeReviewText({...publishedAi,state:"failed"}), /원장 수정/);
 const summary = ctx.changeReviewText(completed);
 for (const text of ['시작 시 점검 대상 7개','자동 처리 3개','사용자 확인 2개','수집 실패·미완료 2개','새로 발견 1개']) assert.ok(summary.includes(text));
 assert.equal(ctx.changeReviewText({...completed,state:'running'}),'수집 중 · 변경 점검 결과 저장 전');

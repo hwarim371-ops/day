@@ -43,6 +43,12 @@ def entry_key(entry):
     return hashlib.sha256(f"{entry.company_id}|{entry.sheet_title}".encode()).hexdigest()[:20]
 
 
+def collectible_entries(entries, meta):
+    archived = set(meta.get("archived", ()))
+    held = set(meta.get("held_companies", ()))
+    return [entry for entry in entries if entry.company_id not in held and entry_key(entry) not in archived]
+
+
 def fingerprint(entry):
     value = [entry.company_id, entry.major, entry.sheet_title, entry.price, entry.rooms]
     return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()

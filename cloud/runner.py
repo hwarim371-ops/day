@@ -144,19 +144,23 @@ def execute(bridge, manager, job, published_state=None):
                    f" · 보정 자료 있음 {len(valid)}건, 없음 {missing}건 · 평일 미영업 추정 {closed}건")
         return response, {"state": "completed", "completed": total, "total": total, "normal": len(valid), "issues": 0,
                           "message": message, "logs": [{"time": now(), "text": message}]}
-    if kind in {"apply", "archive", "room-rules", "approve-review"}:
+    if kind in {"apply", "archive", "hold", "room-rules", "approve-review"}:
         collect_after = kind == "apply" and payload.get("collect_after") and payload.get("review_edit") is not True
         if collect_after:
             from naver_room_booking_upgraded import parse_date
             parse_date(payload.get("date", ""))
         if bridge.call("progress", progress={"message": "DB 수정 준비 중"})["stopRequested"]:
             raise RuntimeError("Job stopped before DB update")
-        method = {"apply": manager.apply, "archive": manager.archive, "room-rules": manager.set_rules,
-                  "approve-review": manager.approve_review}[kind]
-        response = method(payload)
+        method_name = {"room-rules": "set_rules", "approve-review": "approve_review"}.get(kind, kind)
+        response = getattr(manager, method_name)(payload)
         if "backup" in response:
             response["backup"] = "Google Drive / 이전 스냅샷"
         if not collect_after:
+            if kind in {"archive", "hold"} and payload.get("company_scope") is True:
+                count = response["count"]
+                action = "목록에서 삭제" if kind == "archive" else "수집 보류" if payload["held"] else "보류 해제"
+                message = f"{response['companies']}개 업체 {count}개 분류 {action} 완료"
+                return response, {"state": "completed", "message": message, "completed": count, "total": count}
             if kind == "apply" and payload.get("desk_batch") is True:
                 count = len(response["saved_keys"])
                 return response, {"state": "completed", "message": f"{count}개 분류 일괄 저장 완료",

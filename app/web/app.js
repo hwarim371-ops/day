@@ -22,7 +22,7 @@ let drawerRevision = "";
 const reviewSelected = new Set(), reviewDrafts = new Map();
 let reviewFilter = "all", pendingReview = null;
 let pendingAdd = null, pendingSave = null, initialControls = null;
-let activeTrend = null;
+let activeTrend = null, aiDispatching = false;
 let businessSignature = "";
 let businessMode = "adjusted";
 let tableSignature = "",
@@ -542,7 +542,7 @@ async function refresh(force = false) {
     );
     $("#connection").dataset.status = data.preview ? "preview" : "ok";
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.18.1 · 수집기 " + data.version;
+    $("#version").textContent = "화면 2.19.0 · 수집기 " + data.version;
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -585,6 +585,27 @@ function renderJobAlert() {
   $("#jobStartupRecovery").classList.toggle("hidden", !unstartedCollectionFailure(job));
   $("#reviewStartupRetry").disabled = !data || data.busy || !unstartedCollectionFailure(job);
 }
+function renderAiMonitor() {
+  if (!data) return;
+  const button = $("#deskAiCollect"), strip = $("#deskAiStatus"), monitor = data.ai_monitor;
+  const supported = data.cloud === true && Object.hasOwn(data, "ai_monitor");
+  const pending = ["collecting", "waiting", "working"].includes(monitor?.state);
+  const sending = aiDispatching || CampingDesk.working?.();
+  $("#collectAll").disabled = sending || data.busy || !data.entries.some(e => !e.archived && !e.held);
+  button.hidden = !supported || view !== "desk";
+  button.disabled = $("#collectAll").disabled || pending;
+  strip.hidden = !supported || !monitor?.message;
+  if (!strip.hidden) {
+    const cadence = monitor.state === "waiting" && !monitor.scheduled_date ? "요청 확인은 시간당 1회" : "";
+    $("#deskAiMessage").textContent = [monitor.date, monitor.message, cadence].filter(Boolean).join(" · ");
+    strip.dataset.state = monitor.state || "";
+    const id = monitor.result_manifest || monitor.base_manifest;
+    const receipt = $("#deskAiReceipt");
+    receipt.hidden = !/^[A-Za-z0-9_-]{12,160}$/.test(id || "");
+    if (receipt.hidden) receipt.removeAttribute("href");
+    else receipt.href = "https:\x2f\x2fdrive.google.com/open?id=" + encodeURIComponent(id);
+  }
+}
 function prepareReviewRetry() {
   if (!data || data.busy || !unstartedCollectionFailure(data.job)) return;
   if (drawerDirty) throw new Error("입력한 내용을 먼저 저장해 주세요.");
@@ -601,6 +622,7 @@ function prepareReviewRetry() {
 function render() {
   if (!data) return;
   renderJobAlert();
+  renderAiMonitor();
   const active = data.entries.filter((e) => !e.archived),
     counted = active.filter(normal);
   const complete = active.filter(catalogMatched);
@@ -633,7 +655,6 @@ function render() {
     ? latest.slice(11, 16) + " 확인"
     : "수집 기록 없음";
   $("#changeCount").textContent = roomReviews;
-  $("#collectAll").disabled = data.busy;
   $("#deskOrder").disabled = data.busy || active.length < 2;
   $("#addCamp").disabled = data.busy;
   $("#stop").classList.toggle("hidden", !data.busy);
@@ -1320,7 +1341,7 @@ async function start(kind, keys, all = false, extra = {}) {
     ...extra,
   });
   await refresh(true);
-  toast((kinds[kind] || "작업") + " 시작");
+  toast(extra.ai_monitor ? "AI 자동 수집이 접수됐습니다." : (kinds[kind] || "작업") + " 시작");
 }
 function openDialog(title, body, actions = []) {
   $("#dialogTitle").textContent = title;
@@ -2176,10 +2197,20 @@ async function addDiscoveries() {
   toast(saved.keys.length + "개 업체를 DB에 추가했습니다.");
 }
 function jobTitle(job) {
+  if (job.ai_review_requested) return "AI 검토 항목 재수집";
+  if (job.ai_monitor_requested && !job.scheduled_date) return "AI 자동 수집";
   if (job.scheduled_date) return "22시 예약 수집" + (job.retry_count ? " · 시작 재시도" : "");
   return kinds[job.kind] || job.kind || "활동 로그";
 }
 function changeReviewText(job) {
+  const audit = job.ai_review;
+  if (audit && ["completed", "issues", "stopped"].includes(job.state) &&
+      ["total","processed","normal","needs_review","unprocessed","changed_entries","verified_after_fix"]
+        .every(k => Number.isSafeInteger(audit[k]) && audit[k] >= 0) &&
+      audit.processed + audit.unprocessed === audit.total && audit.normal + audit.needs_review === audit.processed &&
+      audit.changed_entries <= audit.processed && audit.verified_after_fix <= Math.min(audit.changed_entries, audit.normal)) {
+    return `Codex 검토 ${audit.total}개 분류 · 원장 수정 ${audit.changed_entries}개 · 수정 후 검증 완료 ${audit.verified_after_fix}개 · 확인 필요 ${audit.needs_review}개 · 미처리 ${audit.unprocessed}개`;
+  }
   const r = job.change_review;
   if (r && ["completed", "issues", "stopped"].includes(job.state)) {
     const valid = ["pending", "auto_handled", "needs_action", "collection_failed", "new"]
@@ -2318,7 +2349,21 @@ $("#catalogRows").onclick = (e) => {
 $("#catalogRows").onkeydown = (e) => {
   if (e.key === "Enter" && e.target.matches("tr")) e.target.click();
 };
-$("#collectAll").onclick = guarded(() => start("collect", null, true));
+$("#collectAll").onclick = guarded(() => !$("#collectAll").disabled && start("collect", null, true));
+$("#deskAiHistory").onclick = () => showView("history");
+$("#deskAiCollect").onclick = guarded(async () => {
+  if ($("#deskAiCollect").disabled || !data) return;
+  aiDispatching = true;
+  CampingDesk.refreshActions?.();
+  renderAiMonitor();
+  try {
+    await start("collect", null, true, {ai_monitor:true, change_review:true});
+  } finally {
+    aiDispatching = false;
+    CampingDesk.refreshActions?.();
+    renderAiMonitor();
+  }
+});
 $("#collectSelected").onclick = guarded(() => start("collect", [...selected]));
 $("#scanSelected").onclick = guarded(() => start("scan", [...selected]));
 $("#stop").onclick = guarded(async () => {

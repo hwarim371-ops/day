@@ -1898,3 +1898,27 @@ dialog::backdrop {
 #jobStartupRecovery > p { flex:1 1 100%; margin:0; }
 #jobStartupRecovery small { color:inherit; }
 .review-guidance .review-diagnosis { padding:9px 12px; background:#f2f7f4; color:#28543c; border-radius:4px; line-height:1.6; }
+
+#deskAiCollect[hidden], #deskAiReceipt[hidden], #deskAiStatus[hidden] { display: none; }
+#deskAiCollect { white-space: nowrap; }
+.desk-ai-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 12px;
+  padding: 8px 12px;
+  border-left: 3px solid #26715a;
+  background: #f2f6f4;
+  color: #24463b;
+  font-size: 13px;
+}
+.desk-ai-status > svg { width: 16px; height: 16px; }
+.desk-ai-status button { margin-left: auto; }
+.desk-ai-status[data-state="failed"], .desk-ai-status[data-state="issues"], .desk-ai-status[data-state="stale"] { border-color: #b46a12; }
+@media (max-width: 680px) {
+  .app-shell .topbar:has(#deskAiCollect:not([hidden])) { flex-wrap: wrap; }
+  .app-shell .topbar:has(#deskAiCollect:not([hidden])) .top-actions { flex-wrap: wrap; }
+  #deskAiCollect { font-size: 12px; padding-inline: 9px; }
+  .desk-ai-status { font-size: 12px; }
+}

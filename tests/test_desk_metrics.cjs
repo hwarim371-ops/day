@@ -154,6 +154,11 @@ test("a complete category clears a price-only hold while partial inventory, a co
     assert.equal(ctx.deskReservationClearsReview(entry,c,day),false);
   }
   assert.equal(ctx.deskReservationClearsReview(e,{...c,capacity:null,reservationRate:null},day),false);
+  const result={...e.result, status:"객실 금액 미확인 1개 · DB 금액 확인 필요", collection_review:true,
+    reservation_fact:{reserved:1,total:2,revenue:null}};
+  const proposal={collection_review:true,review_reason:result.status};
+  assert.equal(ctx.deskReservationClearsReview({...e,result,proposal},c,day),true);
+  assert.equal(ctx.deskReservationClearsReview({...e,result,proposal:{...proposal,review_reason:"예약 원본 오류"}},c,day),false);
 });
 
 test("업체 예약 확인은 전 분류의 예약 근거가 있을 때만 완료하며 충돌·저장 대기는 우선한다", () => {

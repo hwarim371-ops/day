@@ -1907,6 +1907,30 @@ dialog::backdrop {
 #jobStartupRecovery small { color:inherit; }
 .review-guidance .review-diagnosis { padding:9px 12px; background:#f2f7f4; color:#28543c; border-radius:4px; line-height:1.6; }
 
+#deskAiCollect[hidden], #deskAiReceipt[hidden], #deskAiStatus[hidden] { display: none; }
+#deskAiCollect { white-space: nowrap; }
+.desk-ai-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 12px;
+  padding: 8px 12px;
+  border-left: 3px solid #26715a;
+  background: #f2f6f4;
+  color: #24463b;
+  font-size: 13px;
+}
+.desk-ai-status > svg { width: 16px; height: 16px; }
+.desk-ai-status button { margin-left: auto; }
+.desk-ai-status[data-state="failed"], .desk-ai-status[data-state="issues"], .desk-ai-status[data-state="stale"] { border-color: #b46a12; }
+@media (max-width: 680px) {
+  .app-shell .topbar:has(#deskAiCollect:not([hidden])) { flex-wrap: wrap; }
+  .app-shell .topbar:has(#deskAiCollect:not([hidden])) .top-actions { flex-wrap: wrap; }
+  #deskAiCollect { font-size: 12px; padding-inline: 9px; }
+  .desk-ai-status { font-size: 12px; }
+}
+
 .desk-editor {
   --edit-green: #12604c;
   --edit-line: #d6e0db;
@@ -2200,6 +2224,10 @@ body {
 #deskTrendContent:empty { padding: 0; }
 
 .desk-roster { margin-top: 17px; }
+.desk-roster-controls { display: grid; grid-template-columns: minmax(0, 1fr) minmax(180px, 290px); grid-template-areas: "filters search" "actions actions"; align-items: center; gap: 6px 18px; margin-bottom: 8px; }
+.desk-roster-controls .desk-toolbar { grid-area: filters; padding-bottom: 0; }
+.desk-roster-controls .desk-search { grid-area: search; width: 100%; }
+.desk-roster-controls .desk-selection { grid-area: actions; justify-content: flex-end; padding: 0; }
 .desk-toolbar { display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: center; padding: 2px 0 12px; }
 .desk-toolbar h2 { margin: 0; color: var(--desk-ink); font-size: clamp(17px, 1.45vw, 23px); letter-spacing: -.045em; }
 .desk-filters { display: flex; align-items: stretch; gap: 3px; }
@@ -2244,11 +2272,29 @@ body {
   font-weight: 650;
   line-height: 1.4;
 }
-.desk-table > thead th:first-child { width: 30%; border-start-start-radius: 4px; }
+.desk-table > thead th:first-child { width: 28%; border-start-start-radius: 4px; }
 .desk-table > thead th:nth-child(2) { width: 10%; }
 .desk-table > thead th:nth-child(3), .desk-table > thead th:nth-child(4) { width: 13%; }
 .desk-table > thead th:nth-child(5) { width: 18%; }
-.desk-table > thead th:last-child { width: 16%; border-start-end-radius: 4px; }
+.desk-table > thead th:nth-child(6) { width: 16%; }
+.desk-table > thead th:last-child { width: 48px; border-start-end-radius: 4px; }
+.desk-table .desk-choice { text-align: center; }
+.desk-choice label { display: inline-flex; justify-content: center; align-items: center; min-height: 32px; min-width: 26px; cursor: pointer; }
+.desk-choice input { width: 16px; height: 16px; margin: 0; accent-color: var(--desk-green); cursor: pointer; }
+.desk-choice input:disabled { cursor: default; }
+.desk-small-select-label { display: none; }
+.desk-selection { display: flex; align-items: center; justify-content: flex-start; flex-wrap: wrap; gap: 6px 12px; padding: 0 0 11px; }
+#deskSelectedCount { color: var(--desk-muted); font-size: 12px; }
+.desk-selection.has-selection #deskSelectedCount { color: var(--desk-green); font-weight: 650; }
+.desk-selection-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.desk-selection-actions button { min-height: 33px; padding: 5px 10px; font-size: 12px; color: var(--desk-ink); }
+.desk-selection-actions button:disabled { color: #6a7871; background: #f4f6f5; border-color: #dce3df; }
+.desk-selection-actions button[data-desk-action=delete]:enabled { color: #9b3c2c; }
+.desk-selection-actions button[data-desk-action=collect]:enabled { color: var(--desk-green); border-color: #75a58f; }
+.desk-selection-actions svg { width: 14px; height: 14px; }
+.desk-table .desk-company.is-selected > td { background: #eff7f2; }
+.desk-table .desk-status[data-state=held] { color: #63512d; }
+.desk-table .desk-status[data-state=held]::before { background: #a68b58; }
 .desk-table .desk-company > td {
   height: 47px;
   padding: 7px 15px;
@@ -2386,11 +2432,18 @@ body {
   .desk-roster { margin-top: 14px; }
 
   .desk-table, .desk-table > tbody { display: block; width: 100%; }
-  .desk-table > thead {
-    position: absolute;
-    width: 1px; height: 1px; overflow: hidden; white-space: nowrap;
-    clip-path: inset(50%);
+  .desk-table > thead, .desk-table > thead > tr { display: block; }
+  .desk-table > thead > tr > th:not(.desk-choice) {
+    position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%);
   }
+  .desk-table > thead > tr > .desk-choice { display: block; width: auto; height: auto; padding: 0 10px; text-align: right; }
+  .desk-table > thead .desk-choice label { flex-direction: row-reverse; gap: 6px; }
+  .desk-small-select-label { display: inline; font-size: 11px; }
+  .desk-selection-actions { gap: 4px; margin-inline-start: auto; }
+  .desk-roster-controls { grid-template-columns: 1fr; grid-template-areas: "filters" "actions" "search"; gap: 6px; margin-bottom: 11px; }
+  .desk-roster-controls .desk-selection { justify-content: space-between; }
+  .desk-selection-actions button { min-height: 34px; padding-inline: 7px; }
+  .desk-table .desk-company.is-selected { background: #eff7f2; }
   .desk-table .desk-company { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 9px; padding: 10px; border-bottom: 1px solid var(--desk-rule); }
   .desk-table .desk-company:last-child { border-bottom: 0; }
   .desk-table .desk-company.is-open { background: #e9f4ef; }
@@ -2403,13 +2456,15 @@ body {
   .desk-table .desk-company > td:nth-child(5)::before { content: "예상 매출"; }
   .desk-table .desk-company > td:nth-child(n+3):nth-child(-n+5) { grid-row: 3; }
   .desk-table .desk-company > td:nth-child(n+3):nth-child(-n+5)::before { display: block; margin: 0 0 1px; color: var(--desk-muted); font-weight: 500; font-size: 10px; }
-  .desk-table .desk-company > td:last-child { grid-column: 3; grid-row: 1 / 3; align-self: start; text-align: end; }
+  .desk-table .desk-company > td:nth-child(6) { grid-column: 3; grid-row: 2; align-self: start; text-align: end; }
+  .desk-table .desk-company > td.desk-choice { grid-column: 3; grid-row: 1; justify-self: end; align-self: start; }
+  .desk-table .desk-company > td.desk-choice label { min-height: 27px; }
   .desk-company .desk-status { font-size: 11px; gap: 4px; }
   .desk-company .desk-status::before { width: 6px; height: 6px; }
   .desk-expand { min-height: 24px; gap: 6px; }
   .desk-place-link { font-size: 13px; }
   .desk-company-cell small { font-size: 10px; }
-  .desk-table .desk-row-detail, .desk-row-detail > td, .desk-table tbody > tr:has(> td[colspan="6"]) { display: block; max-width: none; width: 100%; }
+  .desk-table .desk-row-detail, .desk-row-detail > td, .desk-table tbody > tr:has(> td[colspan="7"]) { display: block; max-width: none; width: 100%; }
   .desk-row-detail > td { padding: 10px 8px 14px; }
   .desk-empty { display: block; width: 100%; }
   .desk-bulk-inner { display: grid; grid-template-columns: 1fr; min-height: 79px; padding-top: 7px; gap: 5px; }
@@ -2513,7 +2568,8 @@ body {
           <label class="date-field"><i data-lucide="calendar-days"></i>
             <input id="checkin" type="date" aria-label="체크인 날짜" /></label>
           <button id="stop" class="danger hidden"><i data-lucide="square"></i>중지</button>
-          <button id="collectAll" class="primary"><i data-lucide="refresh-cw"></i>전체 수집</button>
+          <button id="collectAll"><i data-lucide="refresh-cw"></i>전체 수집</button>
+          <button id="deskAiCollect" class="primary" hidden title="원본을 수집한 뒤 Codex가 결과를 점검하고 확인된 변경을 반영합니다"><i data-lucide="scan-eye"></i>AI 자동 수집</button>
         </div>
       </header>
       <span id="changeCount" hidden></span>
@@ -2545,6 +2601,11 @@ body {
       <main id="deskMain" tabindex="-1">
         <div id="jobAlert" class="job-alert hidden" role="alert"><p id="jobAlertMessage"></p><div id="jobStartupRecovery" class="hidden"><p>객실 수집 전에 실행이 중단됐습니다. 마지막 저장 자료를 유지하고 있습니다.</p><button id="reviewStartupRetry">점검 대상 보기</button><small>대상과 날짜를 확인한 뒤 다시 수집하세요.</small></div></div>
         <section id="deskView" class="view" aria-label="예약 운영 현황">
+          <div id="deskAiStatus" class="desk-ai-status" role="status" hidden>
+            <i data-lucide="scan-eye"></i><strong>AI 자동 수집</strong><span id="deskAiMessage"></span>
+            <a id="deskAiReceipt" class="text-link" target="_blank" rel="noopener noreferrer" hidden>저장 기록 열기</a>
+            <button type="button" id="deskAiHistory" class="text-button">수집 기록</button>
+          </div>
           <div id="deskKpis" class="desk-kpis" aria-label="선택 날짜 운영 지표">
             <div class="desk-kpi"><span>예약률</span><strong>—</strong><small>예약 확인 범위 조회 중</small></div>
             <div class="desk-kpi"><span>추정 가동률</span><strong>—</strong><small>영업 객실 조회 중</small></div>
@@ -2559,19 +2620,31 @@ body {
             <div id="deskTrendContent"></div>
           </details>
           <section class="desk-roster" aria-labelledby="deskRosterTitle">
-            <div class="desk-toolbar">
-              <h2 id="deskRosterTitle">업체별 운영 현황</h2>
-              <div id="deskFilters" class="desk-filters" role="group" aria-label="업체 상태 필터">
-                <button data-desk-filter="all" aria-pressed="true">전체 <span data-desk-filter-count="all"></span></button>
-                <button data-desk-filter="issue" aria-pressed="false">점검 필요 <span data-desk-filter-count="issue"></span></button>
-                <button data-desk-filter="draft" aria-pressed="false">수정 중 <span data-desk-filter-count="draft"></span></button>
+            <div class="desk-roster-controls">
+              <div class="desk-toolbar">
+                <h2 id="deskRosterTitle">업체별 운영 현황</h2>
+                <div id="deskFilters" class="desk-filters" role="group" aria-label="업체 상태 필터">
+                  <button data-desk-filter="all" aria-pressed="true">전체 <span data-desk-filter-count="all"></span></button>
+                  <button data-desk-filter="issue" aria-pressed="false">점검 필요 <span data-desk-filter-count="issue"></span></button>
+                  <button data-desk-filter="draft" aria-pressed="false">수정 중 <span data-desk-filter-count="draft"></span></button>
+                  <button data-desk-filter="held" aria-pressed="false">보류 <span data-desk-filter-count="held"></span></button>
+                </div>
+              </div>
+              <div id="deskSelection" class="desk-selection" role="group" aria-label="선택한 업체 일괄 처리">
+                <span id="deskSelectedCount" aria-live="polite">선택한 업체 없음</span>
+                <div class="desk-selection-actions">
+                  <button type="button" data-desk-action="delete" disabled><i data-lucide="trash-2"></i>선택 삭제</button>
+                  <button type="button" data-desk-action="hold" disabled><i data-lucide="pause"></i>선택 보류</button>
+                  <button type="button" data-desk-action="resume" hidden disabled><i data-lucide="play"></i>보류 해제</button>
+                  <button type="button" data-desk-action="collect" disabled><i data-lucide="refresh-cw"></i>선택 재수집</button>
+                </div>
               </div>
               <label class="desk-search"><i data-lucide="search"></i><input id="deskSearch" type="search" placeholder="업체명 또는 객실명 검색" aria-label="업체명 또는 객실명 검색" /></label>
             </div>
             <div class="desk-table-wrap">
               <table class="desk-table" aria-labelledby="deskRosterTitle">
-                <thead><tr><th scope="col">업체명</th><th scope="col">등록 객실</th><th scope="col">예약률</th><th scope="col">추정 가동률</th><th scope="col">예상 매출</th><th scope="col">원장 상태</th></tr></thead>
-                <tbody id="deskRows"><tr><td colspan="6" class="desk-empty">등록 업체를 불러오는 중입니다.</td></tr></tbody>
+                <thead><tr><th scope="col">업체명</th><th scope="col">등록 객실</th><th scope="col">예약률</th><th scope="col">추정 가동률</th><th scope="col">예상 매출</th><th scope="col">원장 상태</th><th scope="col" class="desk-choice"><label title="현재 표시된 업체 전체 선택"><input id="deskSelectAll" type="checkbox" aria-label="현재 표시된 업체 전체 선택" disabled><span class="desk-small-select-label">전체 선택</span></label></th></tr></thead>
+                <tbody id="deskRows"><tr><td colspan="7" class="desk-empty">등록 업체를 불러오는 중입니다.</td></tr></tbody>
               </table>
             </div>
             <p id="deskCount" class="desk-roster-count" aria-live="polite"></p>
@@ -3268,10 +3341,15 @@ function deskCombine(rows, partial = false) {
 
 function deskReservationClearsReview(entry, category, day) {
   const r = entry.result, p = entry.proposal;
+  // The collector also flags a complete sale observation when only the rates are pending.
+  const fact = r?.reservation_fact;
+  const priceHold = entry.review_reason_type === "pricing" && r?.pricing_verified === false
+    && fact && fact.total === category?.capacity && fact.reserved === category?.reserved && p?.review_reason === r.status;
   return r?.date === day && category?.capacity > 0 && category.reservationRate != null
     && category.occupancyRate != null && ["availability", "pricing"].includes(entry.review_reason_type)
-    && !r.superseded && !r.missing && !r.collection_review && !r.status?.startsWith("오류")
-    && !p?.error && !p?.changed && !p?.review?.length && !p?.collection_review && !p?.manual_missing?.length
+    && !r.superseded && !r.missing && !r.status?.startsWith("오류")
+    && (!(r.collection_review || p?.collection_review) || priceHold === true)
+    && !p?.error && !p?.changed && !p?.added?.length && !p?.review?.length && !p?.manual_missing?.length
     && !p?.manual_new_review && !entry.room_inventory?.length && r.occupancy_scope !== "room_type"
     && entry.room_match?.status !== "quantity";
 }
@@ -3794,7 +3872,8 @@ const CampingDesk = (() => {
   let drafts, scope, filterName = "all", query = "", message = "", errorMessage = false;
   let historyKey = "", historyResponse, historyError = "", generation = 0, renderFrame = 0;
   let model, modelStamp, lastEntries, isSaving = false, collecting = false;
-  const opened = new Set(), openedCategory = new Map();
+  const opened = new Set(), openedCategory = new Map(), selectedCompanies = new Map();
+  let selectionDay = "", selectionAction = "";
   const day = () => $("#checkin").value;
   const formatNumber = number => number.toLocaleString("ko-KR");
   const rate = value => value == null ? "미확인" : formatOccupancy(value);
@@ -3808,10 +3887,10 @@ const CampingDesk = (() => {
     const r = entry.result, p = entry.proposal;
     if (!r && !p?.changed && !p?.error) return "";
     if (r?.status?.startsWith("오류") || p?.error) return "수집 오류";
-    if (r?.missing > 0 || r?.collection_review || p?.collection_review) return "예약 원본 확인";
-    if (p?.review?.length || p?.manual_missing?.length || p?.manual_new_review) return "객실 구성 확인";
-    if (r?.status === "정상" && r.parser_stale_only && !p?.changed) return "";
+    if (p?.added?.length || p?.review?.length || p?.manual_missing?.length || p?.manual_new_review) return "객실 구성 확인";
     if (deskReservationClearsReview(entry, category, day())) return "";
+    if (r?.missing > 0 || r?.collection_review || p?.collection_review) return "예약 원본 확인";
+    if (r?.status === "정상" && r.parser_stale_only && !p?.changed) return "";
     if (!needsAttention(entry) && !p?.changed) return "";
     if (savedMatch(entry)?.status === "quantity" || entry.room_inventory?.length || r?.occupancy_scope === "room_type") return "실물 수량 확인";
     const kind = entry.review_reason_type || reviewKind(entry);
@@ -3841,7 +3920,7 @@ const CampingDesk = (() => {
   function reportError(text, initial = false) {
     setMessage(text || "자료를 불러오지 못했습니다.", true);
     if (initial && $("#deskRows")) {
-      $("#deskRows").innerHTML = '<tr><td colspan="6" class="desk-empty">운영 자료를 불러오지 못했습니다. <button data-desk-reload>다시 불러오기</button></td></tr>';
+      $("#deskRows").innerHTML = '<tr><td colspan="7" class="desk-empty">운영 자료를 불러오지 못했습니다. <button data-desk-reload>다시 불러오기</button></td></tr>';
       $("#deskRows [data-desk-reload]").disabled = false;
     }
   }
@@ -3853,6 +3932,7 @@ const CampingDesk = (() => {
     drafts = BookingDeskDrafts.create(data);
     opened.clear();
     openedCategory.clear();
+    selectedCompanies.clear();
     generation++;
   }
   function stamp() {
@@ -3924,15 +4004,15 @@ const CampingDesk = (() => {
   }
   function showBar() {
     const keys = drafts.keys(), n = keys.length;
-    const saved = data.entries.filter(e => !e.archived && e.review_recollection_pending === true);
+    const saved = data.entries.filter(e => !e.archived && !e.held && e.review_recollection_pending === true);
     const waiting = isSaving || drafts.saving;
     $("#deskDraftCount").textContent = waiting ? "변경 사항 저장 중" : n ? `저장 전 수정 ${n}개 분류` : "저장 전 수정 없음";
     const save = $("#deskSave"), again = $("#deskRecollect");
     const label = save.querySelector("span") || save;
     label.textContent = waiting ? "일괄 저장 중…" : n ? `변경 일괄 저장 (${n})` : "변경 일괄 저장";
-    save.disabled = !n || data.busy || waiting || collecting;
+    save.disabled = !n || selectionLocked();
     (again.querySelector("span") || again).textContent = saved.length ? `저장 항목 재수집 (${saved.length})` : "저장 항목 재수집";
-    again.disabled = !saved.length || data.busy || waiting || collecting || saved.some(e => drafts.has(e.key));
+    again.disabled = !saved.length || selectionLocked() || saved.some(e => drafts.has(e.key));
     const lost = keys.filter(k => !entryByKey(k) || entryByKey(k).archived);
     let orphanButton = $("#deskOrphans");
     if (lost.length && !orphanButton) {
@@ -3957,29 +4037,113 @@ const CampingDesk = (() => {
       }]
     ]);
   }
+  const held = group => group.entries.some(e => e.held === true);
+  const memberKeys = group => JSON.stringify(group.entries.map(e => e.key).sort());
   function filter(value) { filterName = value; }
   function matches(group) {
+    if (held(group) !== (filterName === "held")) return false;
     if (filterName === "draft" && !dirty(group) || filterName === "issue" && !attention(group) || filterName === "saved" && !pending(group)) return false;
     if (!query) return true;
     return [group.label,...group.entries.flatMap(e => [e.company_id,e.major,e.sheet_title,e.region,...e.rooms,drafts.get(e.key)?.rooms])].some(v => String(v || "").toLocaleLowerCase().includes(query));
   }
   function showFilters(groups, visible) {
-    const counts = {all:groups.length, issue:groups.filter(attention).length, draft:groups.filter(dirty).length, saved:groups.filter(pending).length};
+    const active = groups.filter(g => !held(g));
+    const counts = {all:active.length, held:groups.length-active.length, issue:active.filter(attention).length, draft:active.filter(dirty).length, saved:active.filter(pending).length};
     $$("#deskFilters [data-desk-filter]").forEach(b => {
       b.setAttribute("aria-pressed", String(b.dataset.deskFilter === filterName));
       const count = b.querySelector("[data-desk-filter-count]");
       if (count) count.textContent = String(counts[b.dataset.deskFilter]);
     });
-    $("#deskCount").textContent = `업체 ${visible.length} / ${groups.length}곳`;
+    $("#deskCount").textContent = `업체 ${visible.length} / ${filterName === "held" ? counts.held : counts.all}곳`;
+  }
+  const working = () => !!(isSaving || collecting || drafts?.saving || drafts?.pending || selectionAction);
+  const selectionLocked = () => !data || data.busy || working() || typeof aiDispatching !== "undefined" && aiDispatching;
+  function showSelection(visible) {
+    if (selectionDay !== day()) {selectedCompanies.clear(); selectionDay = day();}
+    const kept = visible.filter(g => selectedCompanies.get(g.id) === memberKeys(g));
+    selectedCompanies.clear();
+    for (const group of kept) selectedCompanies.set(group.id, memberKeys(group));
+    const count = kept.length, locked = selectionLocked();
+    const head = $("#deskSelectAll");
+    head.disabled = !visible.length || locked;
+    head.checked = visible.length > 0 && count === visible.length;
+    head.indeterminate = count > 0 && count < visible.length;
+    for (const box of $$("#deskRows [data-desk-select-company]")) {
+      box.checked = selectedCompanies.has(box.dataset.deskSelectCompany);
+      box.disabled = locked;
+      box.closest("tr").classList.toggle("is-selected", box.checked);
+    }
+    const hasDraft = kept.some(dirty);
+    $("#deskSelectedCount").textContent = count ? `업체 ${count}곳 선택` + (hasDraft ? " · 선택한 업체의 수정을 먼저 저장해 주세요." : "") : "선택한 업체 없음";
+    $("#deskSelection").classList.toggle("has-selection", !!count);
+    for (const button of $$("#deskSelection [data-desk-action]")) {
+      const action = button.dataset.deskAction;
+      button.hidden = action === "hold" && filterName === "held" || action === "resume" && filterName !== "held";
+      button.disabled = locked || !count || hasDraft || action === "collect" && (filterName === "held" || historyStamp(day()) === null);
+    }
+    if (data && typeof renderAiMonitor === "function") renderAiMonitor();
+  }
+  function selectCompanies(box) {
+    if (selectionLocked()) return;
+    const visible = figures().groups.filter(matches);
+    const target = box === $("#deskSelectAll") ? visible : visible.filter(g => g.id === box.dataset.deskSelectCompany);
+    for (const group of target) {
+      if (box.checked) selectedCompanies.set(group.id, memberKeys(group));
+      else selectedCompanies.delete(group.id);
+    }
+    showSelection(visible);
+  }
+  function selectedAction(action) {
+    if (selectionLocked()) return;
+    if (!["hold","resume","delete","collect"].includes(action) || selectionDay !== day()) return;
+    const selected = figures().groups.filter(g => matches(g) && selectedCompanies.get(g.id) === memberKeys(g));
+    if (!selected.length || selected.some(dirty)) return;
+    const keys = selected.flatMap(g => g.entries.map(e => e.key));
+    const revision = data.revision, date = day();
+    const count = selected.length, label = `업체 ${count}곳 · ${keys.length}개 분류`;
+    if (action === "collect" && (selected.some(held) || historyStamp(date) === null)) return;
+    if (action === "resume" && selected.some(g => !held(g)) || action === "hold" && selected.some(held)) return;
+    async function apply() {
+      if (selectionLocked() || day() !== date || data.revision !== revision || selected.some(dirty)) {
+        setMessage("업체 상태가 변경됐습니다. 대상과 날짜를 다시 확인해 주세요.", true);
+        if (action === "delete") $("#dialog").close();
+        return;
+      }
+      selectionAction = action;
+      const status = {delete:"삭제",hold:"보류",resume:"보류 해제",collect:"재수집"};
+      setMessage(`${label} ${status[action]} 요청 중…`); drawRows();
+      try {
+        if (action === "collect") {
+          await api("/api/start",{kind:"collect",keys,revision,date,all:false,company_scope:true});
+        } else if (action === "delete") {
+          await api("/api/archive",{keys,revision,archived:true,company_scope:true});
+        } else {
+          await api("/api/hold",{keys,revision,held:action === "hold",company_scope:true});
+        }
+        selected.forEach(g => selectedCompanies.delete(g.id));
+        if (action === "delete") $("#dialog").close();
+        const current = await refresh(true);
+        const result = action === "collect" ? `${date} 재수집 요청을 접수했습니다.` : status[action] + " 완료";
+        setMessage(`${label} · ${result}` + (current ? "" : " · 원장 새로고침 필요"));
+      } catch (err) {
+        if (action === "delete") $("#dialog").close();
+        setMessage(status[action] + " 확인 필요 · " + err.message, true);
+        await refresh(true);
+      } finally {selectionAction = ""; drawRows();}
+    }
+    if (action !== "delete") return apply();
+    openDialog(`선택한 업체 ${count}곳 삭제`, `<p>총 ${keys.length}개 분류를 수집 대상에서 삭제합니다. 과거 기록은 보존되며 ‘보관한 항목’에서 복원할 수 있습니다.</p><ul class="removal-list">${selected.map(g => `<li><strong>${esc(g.label)}</strong><small>${g.entries.length}개 분류</small></li>`).join("")}</ul>`, [
+      ["취소", () => $("#dialog").close()], ["선택 삭제",apply,true]
+    ]);
   }
   function displayGroup(group) {
-    const state = stateOf(group), isOpen = opened.has(group.id), n = group.entries.reduce((sum,e) => sum + e.rooms.length, 0);
+    const state = held(group) ? ["held", "수집 보류"] : stateOf(group), isOpen = opened.has(group.id), n = group.entries.reduce((sum,e) => sum + e.rooms.length, 0);
     const categoryHint = group.entries.length > 1 ? `${group.entries.length}개 분류` : group.entries[0].region || "";
     const source = deskVenueUrl(group.entries, day());
     const companyName = source ? `<a class="desk-place-link" data-desk-company-link="${esc(group.id)}" href="${esc(source)}" target="_blank" rel="noopener noreferrer" aria-label="${esc(group.label)} 예약 사이트 열기 (새 탭)">${esc(group.label)}${icon("external-link")}</a>` : `<strong>${esc(group.label)}</strong>`;
     const toggle = `<button type="button" data-desk-company="${esc(group.id)}" class="desk-expand" aria-label="${esc(group.label)} 객실 편집 ${isOpen ? "접기" : "펼치기"}" title="객실 편집 ${isOpen ? "접기" : "펼치기"}" aria-expanded="${isOpen}" aria-controls="desk-detail-${esc(group.id)}">${icon(isOpen ? "chevron-down" : "chevron-right")}</button>`;
     const cell = v => `<td${v === "미확인" ? ' class="desk-unmeasured"' : ""}>${esc(v)}</td>`;
-    return `<td><div class="desk-company-cell">${toggle}<div>${companyName}${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}</div></div></td><td>${formatNumber(n)}</td>${cell(rate(group.reservationRate))}${cell(rate(group.occupancyRate))}${cell(won(group.revenue))}<td>${tone(...state)}</td>`;
+    return `<td><div class="desk-company-cell">${toggle}<div>${companyName}${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}</div></div></td><td>${formatNumber(n)}</td>${cell(rate(group.reservationRate))}${cell(rate(group.occupancyRate))}${cell(won(group.revenue))}<td>${tone(...state)}</td><td class="desk-choice"><label><input type="checkbox" data-desk-select-company="${esc(group.id)}" aria-label="${esc(group.label)} 선택"></label></td>`;
   }
   function editorFor(group) {
     const e = group.entries.find(item => item.key === openedCategory.get(group.id)) || group.entries[0];
@@ -4016,10 +4180,14 @@ const CampingDesk = (() => {
       if (detail._source !== signature) {
         const focused = detail.contains(document.activeElement);
         if (!focused || detail._generation !== generation || detail._key !== e.key || detail._day !== day()) {
-          detail.innerHTML = '<td colspan="6"><div class="desk-category">' + editorFor(group) + "</div></td>";
+          detail.innerHTML = '<td colspan="7"><div class="desk-category">' + editorFor(group) + "</div></td>";
           detail._source = signature; detail._generation = generation; detail._key = e.key; detail._day = day();
         }
       }
+      const fields = detail.querySelector(".desk-edit-fields");
+      if (fields) fields.disabled = !!selectionAction && selectedCompanies.has(group.id);
+      const archive = detail.querySelector("[data-desk-archive]");
+      if (archive) archive.disabled = selectionLocked();
       const reset = detail.querySelector("[data-desk-reset]");
       if (drafts.has(e.key) && !reset) {
         const button = document.createElement("button");
@@ -4028,12 +4196,12 @@ const CampingDesk = (() => {
       } else if (!drafts.has(e.key)) reset?.remove();
     }
     for (const old of prev.values()) old.remove();
-    if (!visible.length) tbody.innerHTML = '<tr><td colspan="6" class="desk-empty">' + (query ? "검색어와 일치하는 업체가 없습니다." : filterName === "draft" ? "수정 중인 업체가 없습니다." : "해당하는 업체가 없습니다.") + "</td></tr>";
+    if (!visible.length) tbody.innerHTML = '<tr><td colspan="7" class="desk-empty">' + (query ? "검색어와 일치하는 업체가 없습니다." : filterName === "draft" ? "수정 중인 업체가 없습니다." : "해당하는 업체가 없습니다.") + "</td></tr>";
   }
   function drawRows() {
     if (!data || view !== "desk") return;
     const groups = figures().groups, visible = groups.filter(matches);
-    showFilters(groups, visible); reconcile(visible); showBar(); icons();
+    showFilters(groups, visible); reconcile(visible); showSelection(visible); showBar(); icons();
   }
   function draftChanged(entry, raw) {
     const before = [drafts.has(entry.key), drafts.problem(entry)].join("/");
@@ -4126,10 +4294,10 @@ const CampingDesk = (() => {
     drafts.stageApproval(entry, approval, data);
     generation++; setMessage("상품 포함·제외 결정을 일괄 저장 목록에 담았습니다."); render();
   }
-  function dbKeys() { return data.entries.filter(e => !e.archived && e.review_recollection_pending === true).map(e => e.key); }
+  function dbKeys() { return data.entries.filter(e => !e.archived && !e.held && e.review_recollection_pending === true).map(e => e.key); }
   async function save() {
-    if (!drafts?.size || isSaving || drafts.saving || data.busy) return;
-    isSaving = true; setMessage("입력한 변경을 한 번에 저장하고 있습니다."); showBar();
+    if (!drafts?.size || selectionLocked()) return;
+    isSaving = true; setMessage("입력한 변경을 한 번에 저장하고 있습니다."); drawRows();
     let written = false;
     try {
       const result = await drafts.submit(data, api);
@@ -4143,9 +4311,9 @@ const CampingDesk = (() => {
   }
   async function collectSaved() {
     const keys = dbKeys();
-    if (!keys.length || data.busy || isSaving || collecting) return;
+    if (!keys.length || selectionLocked()) return;
     if (keys.some(k => drafts.has(k))) {setMessage("재수집할 항목에 저장 전 수정이 남아 있습니다.", true); return;}
-    collecting = true; showBar();
+    collecting = true; drawRows();
     try {await recollectReviews(keys,"saved"); setMessage(`저장한 ${keys.length}개 분류의 재수집을 요청했습니다.`);}
     catch(err) {setMessage(err.message,true);}
     finally {collecting = false; render();}
@@ -4181,6 +4349,7 @@ const CampingDesk = (() => {
           drafts.remove(key); generation++; $("#dialog").close(); render();
         },true]]);
     } else if (a.deskArchive) {
+      if (selectionLocked()) return;
       if (drafts.has(a.deskArchive)) {setMessage("이 분류의 임시 수정을 먼저 저장하거나 취소해 주세요.", true);return;}
       confirmListRemoval([a.deskArchive], true);
     } else if (a.deskReload !== undefined) return refresh(true);
@@ -4188,6 +4357,9 @@ const CampingDesk = (() => {
   function bind() {
     BookingDeskEditor.bind($("#deskRows"), {getEntry:entryByKey, getDraft:key => drafts?.get(key), onDraft:draftChanged, day, onAdvanced:guarded(entry => openItemRules(entry.key))});
     $("#deskRows").addEventListener("click",guarded(handleClick));
+    $("#deskRows").addEventListener("change", e => { if (e.target.matches("[data-desk-select-company]")) selectCompanies(e.target); });
+    $("#deskSelectAll").onchange = e => selectCompanies(e.target);
+    $("#deskSelection").onclick = guarded(e => {const b = e.target.closest("[data-desk-action]"); if (b && !b.disabled) return selectedAction(b.dataset.deskAction);});
     $("#deskSearch").oninput = e => {query = e.target.value.trim().toLocaleLowerCase(); drawRows();};
     $("#deskFilters").onclick = e => {const b=e.target.closest("[data-desk-filter]"); if (b) {filter(b.dataset.deskFilter);drawRows();}};
     $("#deskTrend").addEventListener("toggle", () => {if (data && $("#deskTrend").open) {loadHistory(); showTrend();}});
@@ -4199,7 +4371,7 @@ const CampingDesk = (() => {
     if ($("#deskArchived")) $("#deskArchived").onclick = guarded(archived);
   }
   function volatile() { return !!drafts?.size && !!drafts.storageWarning; }
-  return {bind,render,stageApproval,filter,reportError,volatile,approval:key => drafts?.approvalFor?.(key)};
+  return {bind,render,stageApproval,filter,reportError,volatile,working,refreshActions:drawRows,approval:key => drafts?.approvalFor?.(key)};
 })();
 </script><script>"use strict";
 const $ = (s) => document.querySelector(s);
@@ -4225,7 +4397,7 @@ let drawerRevision = "";
 const reviewSelected = new Set(), reviewDrafts = new Map();
 let reviewFilter = "all", pendingReview = null;
 let pendingAdd = null, pendingSave = null, initialControls = null;
-let activeTrend = null;
+let activeTrend = null, aiDispatching = false;
 let businessSignature = "";
 let businessMode = "adjusted";
 let tableSignature = "",
@@ -4745,7 +4917,7 @@ async function refresh(force = false) {
     );
     $("#connection").dataset.status = data.preview ? "preview" : "ok";
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.18.1 · 수집기 " + data.version;
+    $("#version").textContent = "화면 2.19.0 · 수집기 " + data.version;
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -4788,6 +4960,27 @@ function renderJobAlert() {
   $("#jobStartupRecovery").classList.toggle("hidden", !unstartedCollectionFailure(job));
   $("#reviewStartupRetry").disabled = !data || data.busy || !unstartedCollectionFailure(job);
 }
+function renderAiMonitor() {
+  if (!data) return;
+  const button = $("#deskAiCollect"), strip = $("#deskAiStatus"), monitor = data.ai_monitor;
+  const supported = data.cloud === true && Object.hasOwn(data, "ai_monitor");
+  const pending = ["collecting", "waiting", "working"].includes(monitor?.state);
+  const sending = aiDispatching || CampingDesk.working?.();
+  $("#collectAll").disabled = sending || data.busy || !data.entries.some(e => !e.archived && !e.held);
+  button.hidden = !supported || view !== "desk";
+  button.disabled = $("#collectAll").disabled || pending;
+  strip.hidden = !supported || !monitor?.message;
+  if (!strip.hidden) {
+    const cadence = monitor.state === "waiting" && !monitor.scheduled_date ? "요청 확인은 시간당 1회" : "";
+    $("#deskAiMessage").textContent = [monitor.date, monitor.message, cadence].filter(Boolean).join(" · ");
+    strip.dataset.state = monitor.state || "";
+    const id = monitor.result_manifest || monitor.base_manifest;
+    const receipt = $("#deskAiReceipt");
+    receipt.hidden = !/^[A-Za-z0-9_-]{12,160}$/.test(id || "");
+    if (receipt.hidden) receipt.removeAttribute("href");
+    else receipt.href = "https:\x2f\x2fdrive.google.com/open?id=" + encodeURIComponent(id);
+  }
+}
 function prepareReviewRetry() {
   if (!data || data.busy || !unstartedCollectionFailure(data.job)) return;
   if (drawerDirty) throw new Error("입력한 내용을 먼저 저장해 주세요.");
@@ -4804,6 +4997,7 @@ function prepareReviewRetry() {
 function render() {
   if (!data) return;
   renderJobAlert();
+  renderAiMonitor();
   const active = data.entries.filter((e) => !e.archived),
     counted = active.filter(normal);
   const complete = active.filter(catalogMatched);
@@ -4836,7 +5030,6 @@ function render() {
     ? latest.slice(11, 16) + " 확인"
     : "수집 기록 없음";
   $("#changeCount").textContent = roomReviews;
-  $("#collectAll").disabled = data.busy;
   $("#deskOrder").disabled = data.busy || active.length < 2;
   $("#addCamp").disabled = data.busy;
   $("#stop").classList.toggle("hidden", !data.busy);
@@ -5523,7 +5716,7 @@ async function start(kind, keys, all = false, extra = {}) {
     ...extra,
   });
   await refresh(true);
-  toast((kinds[kind] || "작업") + " 시작");
+  toast(extra.ai_monitor ? "AI 자동 수집이 접수됐습니다." : (kinds[kind] || "작업") + " 시작");
 }
 function openDialog(title, body, actions = []) {
   $("#dialogTitle").textContent = title;
@@ -6379,10 +6572,20 @@ async function addDiscoveries() {
   toast(saved.keys.length + "개 업체를 DB에 추가했습니다.");
 }
 function jobTitle(job) {
+  if (job.ai_review_requested) return "AI 검토 항목 재수집";
+  if (job.ai_monitor_requested && !job.scheduled_date) return "AI 자동 수집";
   if (job.scheduled_date) return "22시 예약 수집" + (job.retry_count ? " · 시작 재시도" : "");
   return kinds[job.kind] || job.kind || "활동 로그";
 }
 function changeReviewText(job) {
+  const audit = job.ai_review;
+  if (audit && ["completed", "issues", "stopped"].includes(job.state) &&
+      ["total","processed","normal","needs_review","unprocessed","changed_entries","verified_after_fix"]
+        .every(k => Number.isSafeInteger(audit[k]) && audit[k] >= 0) &&
+      audit.processed + audit.unprocessed === audit.total && audit.normal + audit.needs_review === audit.processed &&
+      audit.changed_entries <= audit.processed && audit.verified_after_fix <= Math.min(audit.changed_entries, audit.normal)) {
+    return `Codex 검토 ${audit.total}개 분류 · 원장 수정 ${audit.changed_entries}개 · 수정 후 검증 완료 ${audit.verified_after_fix}개 · 확인 필요 ${audit.needs_review}개 · 미처리 ${audit.unprocessed}개`;
+  }
   const r = job.change_review;
   if (r && ["completed", "issues", "stopped"].includes(job.state)) {
     const valid = ["pending", "auto_handled", "needs_action", "collection_failed", "new"]
@@ -6521,7 +6724,21 @@ $("#catalogRows").onclick = (e) => {
 $("#catalogRows").onkeydown = (e) => {
   if (e.key === "Enter" && e.target.matches("tr")) e.target.click();
 };
-$("#collectAll").onclick = guarded(() => start("collect", null, true));
+$("#collectAll").onclick = guarded(() => !$("#collectAll").disabled && start("collect", null, true));
+$("#deskAiHistory").onclick = () => showView("history");
+$("#deskAiCollect").onclick = guarded(async () => {
+  if ($("#deskAiCollect").disabled || !data) return;
+  aiDispatching = true;
+  CampingDesk.refreshActions?.();
+  renderAiMonitor();
+  try {
+    await start("collect", null, true, {ai_monitor:true, change_review:true});
+  } finally {
+    aiDispatching = false;
+    CampingDesk.refreshActions?.();
+    renderAiMonitor();
+  }
+});
 $("#collectSelected").onclick = guarded(() => start("collect", [...selected]));
 $("#scanSelected").onclick = guarded(() => start("scan", [...selected]));
 $("#stop").onclick = guarded(async () => {

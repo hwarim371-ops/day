@@ -2430,10 +2430,17 @@ def _run_collection_impl(
     db_path = folder / DB_FILENAME
     result_path = folder / RESULT_FILENAME
     all_entries = load_db(db_path)
+    catalog_path = folder / BACKUP_FOLDERNAME / "통합관리" / "catalog.json"
+    if catalog_path.exists():
+        from booking_store import collectible_entries, read_json
+        all_entries = collectible_entries(all_entries, read_json(catalog_path, {}))
     if target_excel_rows is not None:
         entries = [entry for entry in all_entries if entry.excel_row in target_excel_rows]
     else:
         entries = all_entries
+    if not entries:
+        progress(f"[{log_time()}] 수집할 활성 항목이 없습니다.")
+        return []
     company_counts = Counter(entry.company_id for entry in all_entries)
     entries_by_company: dict[str, list[DbEntry]] = {}
     for entry in all_entries:

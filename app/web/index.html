@@ -51,7 +51,8 @@
           <label class="date-field"><i data-lucide="calendar-days"></i>
             <input id="checkin" type="date" aria-label="체크인 날짜" /></label>
           <button id="stop" class="danger hidden"><i data-lucide="square"></i>중지</button>
-          <button id="collectAll" class="primary"><i data-lucide="refresh-cw"></i>전체 수집</button>
+          <button id="collectAll"><i data-lucide="refresh-cw"></i>전체 수집</button>
+          <button id="deskAiCollect" class="primary" hidden title="원본을 수집한 뒤 Codex가 결과를 점검하고 확인된 변경을 반영합니다"><i data-lucide="scan-eye"></i>AI 자동 수집</button>
         </div>
       </header>
       <span id="changeCount" hidden></span>
@@ -83,6 +84,11 @@
       <main id="deskMain" tabindex="-1">
         <div id="jobAlert" class="job-alert hidden" role="alert"><p id="jobAlertMessage"></p><div id="jobStartupRecovery" class="hidden"><p>객실 수집 전에 실행이 중단됐습니다. 마지막 저장 자료를 유지하고 있습니다.</p><button id="reviewStartupRetry">점검 대상 보기</button><small>대상과 날짜를 확인한 뒤 다시 수집하세요.</small></div></div>
         <section id="deskView" class="view" aria-label="예약 운영 현황">
+          <div id="deskAiStatus" class="desk-ai-status" role="status" hidden>
+            <i data-lucide="scan-eye"></i><strong>AI 자동 수집</strong><span id="deskAiMessage"></span>
+            <a id="deskAiReceipt" class="text-link" target="_blank" rel="noopener noreferrer" hidden>저장 기록 열기</a>
+            <button type="button" id="deskAiHistory" class="text-button">수집 기록</button>
+          </div>
           <div id="deskKpis" class="desk-kpis" aria-label="선택 날짜 운영 지표">
             <div class="desk-kpi"><span>예약률</span><strong>—</strong><small>예약 확인 범위 조회 중</small></div>
             <div class="desk-kpi"><span>추정 가동률</span><strong>—</strong><small>영업 객실 조회 중</small></div>
@@ -97,19 +103,31 @@
             <div id="deskTrendContent"></div>
           </details>
           <section class="desk-roster" aria-labelledby="deskRosterTitle">
-            <div class="desk-toolbar">
-              <h2 id="deskRosterTitle">업체별 운영 현황</h2>
-              <div id="deskFilters" class="desk-filters" role="group" aria-label="업체 상태 필터">
-                <button data-desk-filter="all" aria-pressed="true">전체 <span data-desk-filter-count="all"></span></button>
-                <button data-desk-filter="issue" aria-pressed="false">점검 필요 <span data-desk-filter-count="issue"></span></button>
-                <button data-desk-filter="draft" aria-pressed="false">수정 중 <span data-desk-filter-count="draft"></span></button>
+            <div class="desk-roster-controls">
+              <div class="desk-toolbar">
+                <h2 id="deskRosterTitle">업체별 운영 현황</h2>
+                <div id="deskFilters" class="desk-filters" role="group" aria-label="업체 상태 필터">
+                  <button data-desk-filter="all" aria-pressed="true">전체 <span data-desk-filter-count="all"></span></button>
+                  <button data-desk-filter="issue" aria-pressed="false">점검 필요 <span data-desk-filter-count="issue"></span></button>
+                  <button data-desk-filter="draft" aria-pressed="false">수정 중 <span data-desk-filter-count="draft"></span></button>
+                  <button data-desk-filter="held" aria-pressed="false">보류 <span data-desk-filter-count="held"></span></button>
+                </div>
+              </div>
+              <div id="deskSelection" class="desk-selection" role="group" aria-label="선택한 업체 일괄 처리">
+                <span id="deskSelectedCount" aria-live="polite">선택한 업체 없음</span>
+                <div class="desk-selection-actions">
+                  <button type="button" data-desk-action="delete" disabled><i data-lucide="trash-2"></i>선택 삭제</button>
+                  <button type="button" data-desk-action="hold" disabled><i data-lucide="pause"></i>선택 보류</button>
+                  <button type="button" data-desk-action="resume" hidden disabled><i data-lucide="play"></i>보류 해제</button>
+                  <button type="button" data-desk-action="collect" disabled><i data-lucide="refresh-cw"></i>선택 재수집</button>
+                </div>
               </div>
               <label class="desk-search"><i data-lucide="search"></i><input id="deskSearch" type="search" placeholder="업체명 또는 객실명 검색" aria-label="업체명 또는 객실명 검색" /></label>
             </div>
             <div class="desk-table-wrap">
               <table class="desk-table" aria-labelledby="deskRosterTitle">
-                <thead><tr><th scope="col">업체명</th><th scope="col">등록 객실</th><th scope="col">예약률</th><th scope="col">추정 가동률</th><th scope="col">예상 매출</th><th scope="col">원장 상태</th></tr></thead>
-                <tbody id="deskRows"><tr><td colspan="6" class="desk-empty">등록 업체를 불러오는 중입니다.</td></tr></tbody>
+                <thead><tr><th scope="col">업체명</th><th scope="col">등록 객실</th><th scope="col">예약률</th><th scope="col">추정 가동률</th><th scope="col">예상 매출</th><th scope="col">원장 상태</th><th scope="col" class="desk-choice"><label title="현재 표시된 업체 전체 선택"><input id="deskSelectAll" type="checkbox" aria-label="현재 표시된 업체 전체 선택" disabled><span class="desk-small-select-label">전체 선택</span></label></th></tr></thead>
+                <tbody id="deskRows"><tr><td colspan="7" class="desk-empty">등록 업체를 불러오는 중입니다.</td></tr></tbody>
               </table>
             </div>
             <p id="deskCount" class="desk-roster-count" aria-live="polite"></p>

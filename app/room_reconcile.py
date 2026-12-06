@@ -4,7 +4,8 @@ from collections import Counter
 from difflib import SequenceMatcher
 
 from room_classifier import classify, grouped_room_inventory, item_key, normalize, partition
-from naver_room_booking_upgraded import choose_best_room_card, normalize_name
+from naver_room_booking_upgraded import choose_best_room_card, normalize_name, dated_sale_listing
+from room_stays import BOOKING_ITEM, confirmed_sale, dated_item_url, stay_length
 
 
 def stable_id(card):
@@ -223,3 +224,38 @@ def catalog_signature(snapshot):
     return sorted((item_key(c), str(c.get("title", "")), bool(c.get("unitEvidence")),
                    bool(c.get("overnightEvidence")), str(c.get("priceAmount")), classify(c)[0])
                   for c in snapshot.get("roomCards", []))
+
+
+def verified_room_patch(entry, snapshot, plan, rules, old_bindings, checkin):
+    """Build a reproducible correction receipt from one selected-date listing."""
+    if (not plan["changed"] or not (plan["renamed"] or plan["added"])
+            or any(plan[field] for field in ("identity_changed", "missing", "review_count", "uncertain_new",
+                                             "excluded_db", "inactive_new", "restored"))
+            or snapshot.get("occupancy_evidence") != "verified"):
+        return None
+    # Only an existing product identity authorizes a rename. Similar titles can
+    # still help matching, but must never move a user's label or unit price.
+    if any(r.get("basis") or old_bindings.get(normalize(r["before"])) != r["itemKey"] for r in plan["renamed"]):
+        return None
+    known = set(old_bindings.values())
+    merchants = {match[1] for identity in known if (match := BOOKING_ITEM.fullmatch(identity))}
+    if not dated_sale_listing(snapshot, entry.company_id, merchants, checkin, 1, known, set()):
+        return None
+    cards = partition(snapshot, rules)["room"]
+    by_name = {normalize(c.get("title")): c for c in cards}
+    if (len(cards) != len(by_name) or len(cards) != len(plan["rooms"])
+            or len({item_key(c) for c in cards}) != len(cards)):
+        return None
+    for name in plan["rooms"]:
+        card = by_name.get(normalize(name))
+        if (not card or card.get("schemaVersion") != 3 or card.get("unitEvidence") is not True
+                or card.get("overnightEvidence") is not True or card.get("occupancyScope") == "room_type"
+                or card.get("stayEvidence") or card.get("ratePlanEvidence") or grouped_room_inventory(name)
+                or stay_length(card) != 1 or card.get("detailAvailability") in {"restricted", "conflict"}
+                or not dated_item_url(card.get("itemUrl"), item_key(card), checkin)
+                or not (card.get("availabilityState") == "available" and card.get("availabilityEvidence") is True
+                        or card.get("availabilityState") == "closed" and confirmed_sale(card, checkin))):
+            return None
+    return {"source_url": snapshot["url"], "before_count": len(entry.rooms), "after_count": len(plan["rooms"]),
+            "renamed": [{"before": r["before"], "after": r["after"], "item_key": r["itemKey"]} for r in plan["renamed"]],
+            "added": [{"title": name, "item_key": item_key(by_name[normalize(name)])} for name in plan["added"]]}

@@ -32,13 +32,13 @@ if (SUPPORT / "ms-playwright").exists():
     os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(SUPPORT / "ms-playwright"))
 
 import naver_room_booking_upgraded as core
-from booking_store import Store, atomic_json, read_json, clean_rooms, entry_key, fingerprint, exact_price, now, overlapping_rooms, validate_room_ownership
+from booking_store import Store, collectible_entries, atomic_json, read_json, clean_rooms, entry_key, fingerprint, exact_price, now, overlapping_rooms, validate_room_ownership
 from booking_discovery import search_places, verify_place, place_id
 from openpyxl import load_workbook, Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from room_classifier import (PARSER_VERSION, MANUAL_SCOPE_REASON, USER_EXCLUSION_REASON,
                              filtered_snapshot, partition, item_key, normalize, grouped_room_inventory)
-from room_reconcile import exact_bindings, plan_changes, catalog_signature
+from room_reconcile import exact_bindings, plan_changes, catalog_signature, verified_room_patch
 from booking_matches import (annotate_room_matches, record_room_identities, annotate_catalog_matches,
                              dated_bindings, exact_catalog_products, merge_catalog_proofs, confirmed_reservation_fact)
 from booking_detail import dated_item_url
@@ -48,7 +48,7 @@ from booking_pricing import nightly_price_check, PRICE_ISSUE_LABELS, only_price_
 from booking_schedule import zone_offers
 from booking_business import POLICY, assess, desk_history, expected_room_count, valid_counts, valid_day, history_review_marker, recover_history_reviews, reviewed_histories
 
-VERSION = "2.18.1"
+VERSION = "2.19.0"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -319,6 +319,7 @@ class Manager:
             if histories is None:
                 histories = self.histories()
             archived = set(self.store.meta["archived"])
+            held_companies = set(self.store.meta.get("held_companies", ()))
             overlapping = set().union(*overlapping_rooms(entries, archived).values())
             review_pending = self.store.meta.get("review_recollection_pending", {})
             capture_choices = self.capture_choices(e for e in entries if entry_key(e) not in archived)
@@ -382,7 +383,8 @@ class Manager:
                     for item in items:
                         item.update(capture_choices.get((e.company_id, item["itemKey"]), {}))
                 rows.append({**asdict(e), "key": key, "region": self.store.meta["regions"].get(key, ""),
-                    "archived": key in archived, "changed": pending, "pending_collection": pending,
+                    "archived": key in archived, "held": e.company_id in held_companies,
+                    "changed": pending, "pending_collection": pending,
                     "review_recollection_pending": bool(review_token and key not in archived),
                     "review_recollection_attempted": review_attempted, "review_identity_attempted": review_identity_attempted,
                     "result": result, "proposal": proposal, "price_amount": exact_price(e.price),
@@ -413,12 +415,30 @@ class Manager:
                 "revision": rev, "entries": rows, "job": self.job, "jobs": self.data["jobs"][:30],
                 "discoveries": self.data["discoveries"], "business_policy": POLICY, "busy": self.busy()})
 
+    def _selected_companies(self, entries, payload):
+        if any(payload.get(flag) for flag in ("all", "review_batch", "review_all")):
+            raise ValueError("선택 업체 작업은 다른 수집 범위와 함께 요청할 수 없습니다.")
+        keys = payload.get("keys")
+        if (not isinstance(keys, list) or not keys or len(keys) > 5000
+                or any(not isinstance(key, str) for key in keys) or len(keys) != len(set(keys))):
+            raise ValueError("처리할 업체를 선택해 주세요.")
+        selected = set(keys)
+        archived = set(self.store.meta["archived"])
+        active = [(entry_key(e), e.company_id) for e in entries if entry_key(e) not in archived]
+        companies = {company for key, company in active if key in selected}
+        if {key for key, company in active if company in companies} != selected:
+            raise ValueError("선택 업체의 분류가 바뀌었습니다. 목록을 새로고침하고 업체를 다시 선택해 주세요.")
+        return companies
+
     def select(self, payload):
         entries, rev = self.store.entries()
         if payload.get("revision") != rev:
             raise ValueError("DB가 바뀌었습니다. 새로고침 후 다시 선택해 주세요.")
-        active = [e for e in entries if entry_key(e) not in self.store.meta["archived"]]
         keys = payload.get("keys")
+        if payload.get("company_scope") is True:
+            if self._selected_companies(entries, payload).intersection(self.store.meta.get("held_companies", ())):
+                raise ValueError("보류한 업체는 보류를 해제한 후 수집해 주세요.")
+        active = collectible_entries(entries, self.store.meta)
         if payload.get("review_all") is True:
             if payload.get("all") is True or payload.get("review_batch") is True:
                 raise ValueError("확인 필요 전체 수집은 다른 수집 범위와 함께 요청할 수 없습니다.")
@@ -433,7 +453,7 @@ class Manager:
         elif isinstance(keys, list) and keys:
             selected = [e for e in active if entry_key(e) in keys]
             if len(selected) != len(set(keys)):
-                raise ValueError("선택 항목이 변경되었거나 보관되어 있습니다.")
+                raise ValueError("선택 항목이 변경되었거나 보류·보관되어 있습니다.")
         else:
             raise ValueError("작업할 항목을 선택해 주세요.")
         if not selected:
@@ -446,6 +466,8 @@ class Manager:
                 raise ValueError("작업 중입니다. 완료 또는 중지 후 다시 실행해 주세요.")
             checkin = core.parse_date(payload.get("date") or date.today().isoformat())
             review_all = payload.get("review_all") is True
+            if payload.get("company_scope") is True and kind != "collect":
+                raise ValueError("선택 업체 수집 범위를 확인해 주세요.")
             if review_all and kind != "collect":
                 raise ValueError("확인 필요 전체 범위는 수집에서만 사용할 수 있습니다.")
             if kind == "collect" and not review_all and payload.get("review_batch") is True:
@@ -454,7 +476,7 @@ class Manager:
                     raise ValueError("재수집할 저장 항목을 선택해 주세요.")
                 pending = self.store.meta.get("review_recollection_pending", {}).keys()
                 entries, _ = self.store.entries()
-                active_pending = ({entry_key(e) for e in entries} & pending) - set(self.store.meta["archived"])
+                active_pending = {entry_key(e) for e in collectible_entries(entries, self.store.meta)} & pending
                 keys = [key for key in keys if key in active_pending]
                 if not keys:
                     raise ValueError("재수집 대기 중인 저장 항목이 없습니다.")
@@ -494,6 +516,14 @@ class Manager:
     def _execute(self, kind, selected, checkin, payload, reviews):
         try:
             with core.collection_run_lock(self.store.folder):
+                if payload.get("ai_review") is True:
+                    keys = payload.get("keys")
+                    if (kind != "collect" or payload.get("all") or payload.get("review_all") or not isinstance(keys, list)
+                            or {entry_key(e) for e in selected} != set(keys)
+                            or not isinstance(payload.get("source_job_id"), str) or not payload["source_job_id"]
+                            or self.store.entries()[1] != payload.get("revision")):
+                        raise ValueError("Codex 점검의 원본 작업, 대상 또는 DB 버전을 확인할 수 없습니다.")
+                    self.job["ai_review"] = {"source_job_id": payload["source_job_id"], "changes": {}}
                 if kind in {"collect", "scan"}:
                     processed = self._inspect(kind, selected, checkin, reviews=reviews)
                 else:
@@ -654,12 +684,13 @@ class Manager:
                                 catalog_only=sum(not dated_ids[identity] for identity in proven.values()))
         return {**snapshot, "manualSourceAliases": {**snapshot.get("manualSourceAliases", {}), key: extra}}, coverage
 
-    def _reconcile_entry(self, entry, snapshot, previous, collector, confirmed, kind):
+    def _reconcile_entry(self, entry, snapshot, previous, collector, confirmed, kind, ai_date=None):
         key = entry_key(entry)
         rules = self.rules(entry.company_id)
         previous_rules = self.entry_snapshot(entry, previous)["roomRules"] if self.manual_rooms(entry) else rules
         bindings = exact_bindings(entry.rooms, previous.get("roomCards", []), previous_rules,
                                   self.data["room_bindings"].get(key))
+        prior_bindings = bindings
         if not incomplete_catalog(snapshot):
             bindings = exact_bindings(entry.rooms, snapshot.get("roomCards", []), rules, bindings)
             self.data["room_bindings"][key] = bindings
@@ -707,6 +738,7 @@ class Manager:
             return plan
 
         plan = inspect(snapshot)
+        first_patch = None
         verification = False
         if (not incomplete_catalog(snapshot) and (plan["changed"] or plan["missing"] or plan["identity_changed"])
                 and entry.company_id not in confirmed):
@@ -715,6 +747,8 @@ class Manager:
                 self.log(f"{entry.sheet_title}: 변경 원인 재확인 중")
                 before = catalog_signature(snapshot)
                 first_stable = snapshot.get("listingStable") is True
+                if ai_date and not peers and not self.manual_rooms(entry):
+                    first_patch = verified_room_patch(entry, snapshot, plan, rules, prior_bindings, ai_date)
                 _, snapshot = refresh(entry.company_id)
                 verification = (first_stable and not incomplete_catalog(snapshot) and before == catalog_signature(snapshot)
                                 and snapshot.get("listingStable") is True)
@@ -743,7 +777,19 @@ class Manager:
             plan["changed"] = False
             verification = False
         applied = False
-        if plan["changed"]:
+        if first_patch and verification and first_patch == verified_room_patch(entry, snapshot, plan, rules, prior_bindings, ai_date):
+            room_names = {item["before"]: item["after"] for item in first_patch["renamed"]}
+            old_prices = self.store.meta.get("unit_prices", {}).get(key, {})
+            edit = {"key": key, "rooms_only": True, "rooms": plan["rooms"],
+                    "unit_prices": {room_names.get(name, name): price for name, price in old_prices.items()}}
+            self.store.apply({"revision": self.store.entries()[1], "edits": [edit]}, _collection_locked=True,
+                             _inventory={}, _history_on_change_only=True)
+            self.data["room_bindings"][key] = plan["bindings"]
+            entry = next(e for e in self.store.entries()[0] if entry_key(e) == key)
+            self.job["ai_review"]["changes"][key] = first_patch
+            plan["summary"] += " / 원장 저장 후 객실별 재집계"
+            applied = True
+        if plan["changed"] and not applied:
             plan["summary"] += " / DB 수정 후보 · 점검에서 확인 후 저장 필요"
         if verification and plan["identity_changed"] and not plan["changed"]:
             self.data["room_bindings"][key] = plan["bindings"]
@@ -949,7 +995,8 @@ class Manager:
                         previous = previous_catalogs.get(e.company_id, {}).get("snapshot", {})
                         e, snapshot, changes = self._reconcile_entry(
                             e, snapshot, previous, collector, review_confirmed if reviewing else confirmed,
-                            "scan" if reviewing and key not in (reviews or set()) else kind)
+                            "scan" if reviewing and key not in (reviews or set()) else kind,
+                            ai_date=checkin if "ai_review" in self.job and not reviewing else None)
                         rev = self.store.entries()[1]
                         snapshot, manual_source = self._manual_source_recheck(e, snapshot, collector)
                         if e.company_id not in reported_companies:
@@ -1083,6 +1130,9 @@ class Manager:
                             proposal.update(collection_review=True, review_reason=result.status)
                             ok = False
                         counting_eligible = bool(ok and not catalog_failed and evidence == "verified" and pricing_verified)
+                        if ok and not counting_eligible and key in self.job.get("ai_review", {}).get("changes", {}):
+                            ok = False
+                            proposal.update(collection_review=True, review_reason="원장 수정 후 선택일 객실별 집계 재확인 필요")
                         revenue = sum(check["price_amount"] for check in room_checks if check["reserved"]) if counting_eligible else None
                         written = (wb is not None and (ok and not catalog_failed or closed and not conflict or evidence == "unknown")
                                    and core.write_result_row(wb, result, checkin, reservation_fact=reservation_fact))
@@ -1204,6 +1254,8 @@ class Manager:
                     finally:
                         self.persist()
         finally:
+            if "ai_review" in self.job:
+                self._finish_ai_review(entries, processed)
             if reviews is not None:
                 # Unvisited entries after a stop or access failure have no conclusive outcome.
                 summary = {"pending": len(reviews), "auto_handled": 0, "needs_action": 0, "collection_failed": 0,
@@ -1245,6 +1297,29 @@ class Manager:
                 if wb:
                     wb.close()
         return set(processed)
+
+    def _finish_ai_review(self, entries, processed):
+        report = self.job["ai_review"]
+        changes = report.pop("changes")
+        rows = []
+        normal = sum(processed.values())
+        for entry in entries:
+            key = entry_key(entry)
+            proposal = self.data["proposals"].get(key, {})
+            status = (self.data["results"].get(key) or {}).get("status", "")
+            if key not in processed:
+                outcome, reason = "unprocessed", "이 작업에서 수집을 마치지 못함"
+            elif processed[key]:
+                outcome, reason = ("fixed_verified" if key in changes else "verified"), status
+            else:
+                outcome = "fixed_needs_review" if key in changes else "needs_review"
+                reason = " · ".join(dict.fromkeys(v for v in (status, proposal.get("review_reason")) if v))
+            rows.append({"key": key, "company_id": entry.company_id, "section": entry.sheet_title,
+                         "outcome": outcome, "reason": reason, **changes.get(key, {})})
+        report.update(total=len(entries), processed=len(processed), normal=normal,
+                      needs_review=len(processed) - normal, unprocessed=len(entries) - len(processed),
+                      changed_entries=len(changes), verified_after_fix=sum(bool(processed.get(key)) for key in changes),
+                      rows=rows)
 
     def _room_match_counts(self, processed, checkin):
         counts = {"complete": 0, "partial": 0, "unverified": len(processed), "catalog_complete": 0,
@@ -1786,6 +1861,37 @@ class Manager:
             atomic_json(self.order_path, updated)
             return {"display_order": keys, "order_revision": updated["revision"]}
 
+    def hold(self, payload):
+        with self.lock:
+            if self.busy():
+                raise ValueError("작업 완료 후 수집 보류 상태를 변경해 주세요.")
+            with core.collection_run_lock(self.store.folder):
+                entries, revision = self.store.entries()
+                if payload.get("revision") != revision:
+                    raise ValueError("DB가 바뀌었습니다. 새로고침해 주세요.")
+                if type(payload.get("held")) is not bool or payload.get("company_scope") is not True:
+                    raise ValueError("업체의 보류 또는 해제 상태를 선택해 주세요.")
+                companies = self._selected_companies(entries, payload)
+                held = set(self.store.meta.get("held_companies", ()))
+                changed = held | companies if payload["held"] else held - companies
+                self._save_company_scope("held_companies", changed)
+                return {"keys": list(payload["keys"]), "count": len(payload["keys"]),
+                        "companies": len(companies), "held": payload["held"]}
+
+    def _save_company_scope(self, field, updated):
+        previous = self.store.meta.get(field)
+        if set(previous or ()) == updated:
+            return
+        self.store.meta[field] = sorted(updated)
+        try:
+            self.store.save_meta()
+        except Exception:
+            if previous is None:
+                self.store.meta.pop(field)
+            else:
+                self.store.meta[field] = previous
+            raise
+
     def archive(self, payload):
         with self.lock:
             if self.busy():
@@ -1794,6 +1900,11 @@ class Manager:
                 entries, rev = self.store.entries()
                 if payload.get("revision") != rev:
                     raise ValueError("DB가 바뀌었습니다. 새로고침해 주세요.")
+                company_scope = payload.get("company_scope") is True
+                if company_scope:
+                    if payload.get("archived") is not True:
+                        raise ValueError("업체 삭제 범위를 확인해 주세요.")
+                    companies = self._selected_companies(entries, payload)
                 keys = set(payload.get("keys", []))
                 if not keys or not keys <= {entry_key(e) for e in entries}:
                     raise ValueError("보관할 항목을 선택해 주세요.")
@@ -1801,8 +1912,9 @@ class Manager:
                 updated = archived | keys if payload.get("archived", True) else archived - keys
                 if archived - updated:
                     validate_room_ownership(entries, archived, entries, updated)
-                self.store.meta["archived"] = sorted(updated)
-                self.store.save_meta()
+                self._save_company_scope("archived", updated)
+                if company_scope:
+                    return {"keys": list(payload["keys"]), "count": len(keys), "companies": len(companies)}
                 return {"count": len(keys)}
 
 
@@ -1897,6 +2009,8 @@ def make_server(manager, port):
                         result = {"message": "저장 자료 영업 보정 재계산 완료"}
                 elif path == "/api/archive":
                     result = manager.archive(data)
+                elif path == "/api/hold":
+                    result = manager.hold(data)
                 elif path == "/api/list-order":
                     result = manager.reorder(data)
                 elif path == "/api/room-rules":

@@ -30,6 +30,10 @@ function harness() {
     }
     getId() { return this.id; }
     getName() { return this.name; }
+    getOwner() { return {getEmail: () => this.owner || 'owner@example.com'}; }
+    getEditors() { return (this.editors || []).map(email => ({getEmail: () => email})); }
+    getSharingPermission() { return this.sharingPermission || 'NONE'; }
+    getSharingAccess() { return this.sharingAccess || 'PRIVATE'; }
     getLastUpdated() { return new Date(this.modified); }
     getSize() { return this.bytes.length; }
     getBlob() { reads.push({name: this.name, locked: lockHeld}); return new Blob(this.bytes, '', this.name); }
@@ -75,9 +79,9 @@ function harness() {
     console: {error: value => errors.push(JSON.parse(value))},
     CacheService: {getScriptCache: () => ({get: key => cache.get(key), put: (key, value) => cache.set(key, value), remove: key => cache.delete(key)})},
     Session: {getActiveUser: () => ({getEmail: () => email}), getEffectiveUser: () => ({getEmail: () => email})},
-    ScriptApp: {getProjectTriggers: () => triggers, newTrigger: handler => ({timeBased() {return this;},
+    ScriptApp: {getProjectTriggers: () => triggers, deleteTrigger:t => triggers.splice(triggers.indexOf(t),1), newTrigger: handler => ({timeBased() {return this;},
       everyMinutes(value) {assert.equal(value, 1); return this;}, create() {triggers.push({getHandlerFunction: () => handler});}})},
-    DriveApp: {getFileById: id => {if (!files.has(id)) throw Error('missing file'); return files.get(id);}, getFolderById: id => files.get(id)},
+    DriveApp: {Permission:{EDIT:'EDIT'}, Access:{PRIVATE:'PRIVATE'}, getFileById: id => {if (!files.has(id)) throw Error('missing file'); return files.get(id);}, getFolderById: id => files.get(id)},
     Utilities: {
       DigestAlgorithm: {SHA_256: 'SHA_256'}, getUuid: requestId,
       computeDigest: (_, bytes) => [...crypto.createHash('sha256').update(Buffer.from(bytes)).digest()],
@@ -438,6 +442,45 @@ test('all outstanding reviews is distinct from a saved-only batch and from colle
   assert.equal(start({review_batch:true}).ok, false);
   assert.equal(h.dispatchCount(), 0);
   assert.equal(start().ok, true);
+  assert.equal(h.dispatchCount(), 1);
+});
+test('bulk company actions require complete current groups and use the matching worker', () => {
+  const a = 'a'.repeat(20), b = 'b'.repeat(20), c = 'c'.repeat(20);
+  for (const [route, mode, extra] of [['/api/hold', 'hold', {held:true}], ['/api/hold', 'hold', {held:false}],
+    ['/api/archive', 'archive', {archived:true}], ['/api/start', 'collect', {kind:'collect'}]]) {
+    const h = harness(), file = h.files.get(h.context.current_().files['state.json']);
+    file.setContent(JSON.stringify({...h.state, entries: [{key:a, company_id:'first'}, {key:b, company_id:'first'},
+      {key:'x'.repeat(20), company_id:'first', archived:true}, {key:c, company_id:'other'}]}));
+    const payload = {company_scope:true, revision:h.state.revision, keys:[a,b], ...extra};
+    const send = (changes, id = requestId()) => h.context.uiRequest(route, {...payload, ...changes}, id);
+    for (const changes of [{keys:[]}, {keys:[a]}, {keys:[a,c]}, {keys:[a,a,b]}, {keys:[a,b,'gone']},
+                           {all:true}, {review_batch:true}, {revision:'stale'}]) assert.equal(send(changes).ok, false);
+    if (mode === 'hold') assert.equal(send({held:'true'}).ok, false);
+    if (mode === 'archive') assert.equal(send({archived:false}).ok, false);
+    h.setEmail('reader@example.com'); assert.equal(send({}).ok, false); h.setEmail('owner@example.com');
+    assert.equal(h.dispatchCount(), 0);
+    const id = requestId();
+    assert.equal(send({},id).ok, true); assert.equal(send({},id).ok, true);
+    assert.equal(h.dispatchCount(), 1);
+    assert.equal(h.claim(id).value.job.kind, mode);
+    assert.equal(h.dispatchInputs[0].needs_browser, mode === 'collect' ? 'true' : 'false');
+  }
+});
+test('held companies are excluded from manual, saved-review and scheduled collections', () => {
+  const h = harness(), file = h.files.get(h.context.current_().files['state.json']);
+  const key = h.state.entries[0].key, entry = {key, company_id:'held', held:true, review_kind:'source',
+    review_recollection_pending:true};
+  const put = entries => file.setContent(JSON.stringify({...h.state, entries}));
+  put([entry]);
+  const send = payload => h.context.uiRequest('/api/start', {revision:h.state.revision, kind:'collect', ...payload}, requestId());
+  for (const payload of [{keys:[key]}, {keys:[key],company_scope:true}, {kind:'scan',keys:[key]}, {all:true},
+                         {review_all:true}, {keys:[key],review_batch:true}]) assert.equal(send(payload).ok, false);
+  h.setClock('2026-12-06T22:00:00+09:00');
+  h.context.scheduledDailyCollection_();
+  assert.equal(h.dispatchCount(), 0);
+  put([entry, {key:'c'.repeat(20), company_id:'active'}]);
+  const result = h.context.scheduledDailyCollection_();
+  assert.equal(h.claim(result.job_id).value.job.payload.all, true);
   assert.equal(h.dispatchCount(), 1);
 });
 test('business refresh is owner and revision protected, with one authenticated job', () => {
@@ -1030,5 +1073,146 @@ test('list order caches invalidate for other devices and do not overwrite an act
   assert.equal(h.context.uiRequest('/api/state').value.order_revision,second.order_revision);
   assert.equal(h.props.get('ACTIVE_JOB_ID'),id);
   assert.equal(h.dispatchCount(),1);
+});
+
+test('Codex repair counts appear only after publication and are tied to the reviewed source job', () => {
+  const h = harness();
+  const source = 'reviewed-job';
+  const job = {id: 'follow-up', kind: 'collect', payload: {ai_review: true, source_job_id: source}};
+  const audit = {source_job_id: source, total: 3, processed: 2, normal: 1, needs_review: 1, unprocessed: 1,
+    changed_entries: 2, verified_after_fix: 1, rows: [{key: 'detail belongs in the snapshot'}]};
+  h.context.progress_(job, {ai_review: audit}, false);
+  assert.equal(h.context.publicJob_(job).ai_review, null);
+  h.context.progress_(job, {ai_review: {...audit, source_job_id: 'different-job'}}, true);
+  h.context.progress_(job, {ai_review: {...audit, verified_after_fix: 2}}, true);
+  assert.equal(h.context.publicJob_(job).ai_review, null);
+  h.context.progress_(job, {ai_review: audit}, true);
+  const visible = h.context.publicJob_(job);
+  assert.equal(visible.ai_review.changed_entries, 2);
+  assert.equal(visible.ai_review.verified_after_fix, 1);
+  assert.equal(visible.ai_review_requested, true);
+  assert.equal(visible.source_job_id, source);
+  assert.equal(visible.ai_review.rows, undefined);
+});
+function publishedAiSource(options = {}) {
+  const h = harness(), date = '2026-12-06';
+  h.setClock(date + 'T14:00:00+09:00');
+  const id = requestId(), key = 'a'.repeat(20);
+  const start = h.context.uiRequest('/api/start',{kind:'collect',all:true,date,revision:h.state.revision,change_review:true,ai_monitor:true},id);
+  assert.equal(start.ok,true);
+  assert.equal(h.context.uiRequest('/api/state').value.ai_monitor.state,'collecting');
+  const bundle = options.bundle ? options.bundle(h) : h.bundle;
+  const outcome = {kind:'collect',date,state:'issues',completed:1,total:1,normal:0,issues:1,...options.outcome};
+  function commit(jobId, out, body = bundle) {
+    const lease = h.claim(jobId).value.lease;
+    assert.ok(lease);
+    const result = h.action(jobId,lease,'commit',{bundle:body.toString('base64'),sha256:sha(body),progress:out,response:{}});
+    assert.equal(result.ok,true);
+  }
+  commit(id,outcome);
+  const base = h.props.get('CURRENT_MANIFEST_ID');
+  const monitor = () => h.context.uiRequest('/api/state').value.ai_monitor;
+  function receipt(keys=[key], changes={}, filename='codex-review-' + id + '.json') {
+    return h.context.jobsFolder_().createFile(filename,JSON.stringify({version:1,source_job_id:id,base_manifest:base,date,keys,checked:true,...changes}),'application/json');
+  }
+  return {h,id,key,date,base,commit,monitor,receipt};
+}
+test('manual AI and 22h scheduled full collect await a bound review after verified publication; ordinary work opts out',() => {
+  const {h,id,date,base,monitor}=publishedAiSource();
+  assert.deepEqual([monitor().state, monitor().source_job_id, monitor().base_manifest],['waiting',id,base]);
+  assert.equal(h.context.uiRequest('/api/job',{id}).value.ai_monitor_requested,true);
+  assert.equal(h.context.ScriptApp.getProjectTriggers().map(t=>t.getHandlerFunction()).join(),'monitorAiReviewTimer_');
+  h.context.monitorAiReviewTimer_(); assert.equal(h.dispatchCount(),1);
+  const ordinary=harness();ordinary.start();assert.equal(ordinary.context.uiRequest('/api/state').value.ai_monitor,null);
+  const daily=harness();daily.setClock(date+'T22:00:01+09:00');daily.context.installDailyCollection();
+  const job=daily.context.scheduledDailyCollection_();assert.equal(daily.context.findJob_(job.job_id).payload.ai_monitor,true);
+  assert.equal(daily.context.ScriptApp.getProjectTriggers().map(t=>t.getHandlerFunction()).join(),'scheduledDailyCollection_');
+  assert.equal(daily.context.readAiMonitor_().scheduled_date,date);assert.equal(monitor().scheduled_date,null);
+  const unfinished=publishedAiSource({outcome:{completed:0}});
+  assert.equal(unfinished.monitor().state,'failed');
+});
+test('Codex receipt can verify zero changes without a write job or changing manifest; no extra daily trigger is installed',() => {
+  const {h,base,monitor,receipt}=publishedAiSource();
+  receipt([]); h.context.monitorAiReviewTimer_();
+  assert.equal(monitor().state,'completed'); assert.match(monitor().message,/원본 수집 당시 확인 필요 1개/);
+  assert.equal(h.props.get('CURRENT_MANIFEST_ID'),base);assert.equal(h.dispatchCount(),1);
+  h.context.monitorAiReviewTimer_(); assert.equal(h.context.ScriptApp.getProjectTriggers().length,0);
+  h.context.installDailyCollection();h.context.scheduledDailyCollection_();assert.equal(h.dispatchCount(),1);
+});
+test('AI correction only dispatches reviewed keys once and preserves published outstanding issues and fixes',() => {
+  const {h,id,date,key,base,monitor,receipt,commit}=publishedAiSource();
+  receipt();h.context.monitorAiReviewTimer_();
+  const job=h.context.findJob_(monitor().review_job_id);
+  assert.equal(monitor().state,'working');assert.equal(h.dispatchCount(),2);
+  assert.equal(job.id,h.context.aiReviewId_(id));assert.equal(job.base_manifest,base);
+  assert.equal(job.payload.source_job_id,id);assert.equal(job.payload.ai_review,true);assert.equal(job.payload.all,false);
+  assert.deepEqual([...job.payload.keys],[key]);assert.equal(job.payload.change_review,true);
+  h.context.monitorAiReviewTimer_();assert.equal(h.dispatchCount(),2);
+  const report={source_job_id:id,total:1,processed:1,normal:1,needs_review:0,unprocessed:0,changed_entries:1,verified_after_fix:1,
+    rows:[{key,outcome:'fixed_verified'}]};
+  commit(job.id,{kind:'collect',date,state:'completed',completed:1,total:1,normal:1,issues:0,ai_review:report});
+  const final=monitor();assert.equal(final.state,'completed');assert.equal(final.result.verified_after_fix,1);
+  assert.equal(final.result_manifest,h.props.get('CURRENT_MANIFEST_ID'));assert.notEqual(final.result_manifest,base);
+  h.context.monitorAiReviewTimer_();assert.equal(h.dispatchCount(),2);
+  for (const partial of [{}, {source_job_id:requestId()}, {needs_review:1}, {verified_after_fix:2}]) {
+    const x=publishedAiSource();x.receipt();x.h.context.monitorAiReviewTimer_();
+    const invalid=Object.keys(partial).length===0?null:{...report,source_job_id:x.id,...partial};
+    x.commit(x.monitor().review_job_id,{kind:'collect',date:x.date,state:'completed',completed:1,total:1,normal:1,issues:0,ai_review:invalid});
+    assert.equal(x.monitor().state,'issues');
+  }
+});
+test('AI inbox rejects wrong ownership, shared editing, malformed data, duplicate files, stale source, or held/unknown keys',() => {
+  const key='a'.repeat(20);
+  for (const invalid of [
+    x=>{x.receipt().owner='outside@example.com';},x=>{x.receipt().editors=['outside@example.com'];},
+    x=>{const f=x.receipt();f.sharingPermission='EDIT';f.sharingAccess='ANYONE';},
+    x=>{x.receipt();x.receipt();},x=>x.receipt([key,key]),x=>x.receipt(['b'.repeat(20)]),
+    x=>x.receipt([key],{edits:[]}),x=>x.receipt([key],{checked:false}),x=>x.receipt([key],{source_job_id:requestId()}),
+    x=>x.receipt([key],{date:'2026-12-05'}),x=>x.receipt([],{base_manifest:'previous'}),
+    x=>x.receipt().setContent('{'),x=>x.receipt().setContent('X'.repeat(100001))
+  ]) {
+    const x=publishedAiSource();invalid(x);x.h.context.monitorAiReviewTimer_();
+    assert.equal(x.monitor().state,'failed');assert.equal(x.h.dispatchCount(),1);
+    x.h.context.monitorAiReviewTimer_();assert.equal(x.h.dispatchCount(),1);
+  }
+  for (const attribute of ['held','archived']) {
+    const x=publishedAiSource({bundle(h) {
+      const data=JSON.parse(h.bundle),state=JSON.parse(Buffer.from(data['state.json']));
+      state.entries[0][attribute]=true;data['state.json']=[...Buffer.from(JSON.stringify(state))];return Buffer.from(JSON.stringify(data));
+    }});
+    x.receipt();x.h.context.monitorAiReviewTimer_();assert.equal(x.monitor().state,'failed');assert.equal(x.h.dispatchCount(),1);
+  }
+  const x=publishedAiSource();x.receipt();x.h.props.set('CURRENT_MANIFEST_ID',x.h.context.storeBundle_([...x.h.bundle],requestId(),{state:'completed'},{}).id);
+  x.h.context.monitorAiReviewTimer_();assert.equal(x.monitor().state,'stale');assert.equal(x.h.dispatchCount(),1);
+});
+test('AI queue waits for other work without dispatch, expires, and the public API cannot impersonate an inbox correction',() => {
+  const x=publishedAiSource();x.receipt();
+  const user=x.h.context.uiRequest('/api/start',{kind:'collect',date:x.date,keys:[x.key],all:false,ai_review:true,source_job_id:x.id,revision:x.h.state.revision},requestId());
+  assert.equal(user.ok,false);assert.equal(x.h.dispatchCount(),1);
+  const unrelated=x.h.start();x.h.context.monitorAiReviewTimer_();
+  assert.equal(x.monitor().state,'waiting');assert.equal(x.h.dispatchCount(),2);
+  x.h.context.uiRequest('/api/stop',{});x.h.context.monitorAiReviewTimer_();
+  assert.equal(x.monitor().state,'working');assert.equal(x.h.dispatchCount(),3);
+  const expired=publishedAiSource();expired.h.advance(25*3600000);
+  expired.h.context.monitorAiReviewTimer_();assert.equal(expired.monitor().state,'failed');assert.equal(expired.h.dispatchCount(),1);
+});
+
+test('pending Codex ticket fences another manual request and lets the existing nightly schedule supersede it',() => {
+  const x=publishedAiSource();
+  const request={kind:'collect',all:true,date:x.date,revision:x.h.state.revision,ai_monitor:true};
+  assert.equal(x.h.context.uiRequest('/api/start',request,requestId()).ok,false);
+  assert.equal(x.h.dispatchCount(),1);assert.equal(x.monitor().source_job_id,x.id);
+  x.h.setClock(x.date+'T22:00:00+09:00');x.h.context.installDailyCollection();
+  const daily=x.h.context.scheduledDailyCollection_();
+  assert.equal(x.h.dispatchCount(),2);assert.equal(x.monitor().source_job_id,daily.job_id);
+  assert.equal(x.monitor().superseded_review.source_job_id,x.id);
+});
+test('queued stopped manual AI source releases its pointer and reports failure without an open dashboard',() => {
+  const h=harness(),date='2026-12-06';h.setClock(date+'T15:01:00+09:00');
+  const r=h.context.uiRequest('/api/start',{kind:'collect',all:true,date,revision:h.state.revision,ai_monitor:true},requestId());
+  assert.equal(r.ok,true);h.context.uiRequest('/api/stop',{});
+  h.advance(61000);h.context.monitorAiReviewTimer_();
+  assert.equal(h.props.has('ACTIVE_JOB_ID'),false);
+  assert.equal(JSON.parse(h.props.get('AI_REVIEW_MONITOR')).state,'failed');
 });
 console.log(`${tests} Apps Script boundary tests passed (Google services mocked).`);
