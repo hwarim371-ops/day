@@ -42,6 +42,7 @@ from room_reconcile import exact_bindings, plan_changes, catalog_signature, veri
 from booking_matches import (annotate_room_matches, record_room_identities, annotate_catalog_matches,
                              dated_bindings, exact_catalog_products, merge_catalog_proofs, confirmed_reservation_fact)
 from booking_catalog_review import collect_catalog
+from booking_catalog_source import catalog_merchant
 from booking_detail import dated_item_url
 from room_stays import booking_closed_label
 from booking_group_matches import annotate_group_matches, ingest_group_catalogs
@@ -49,7 +50,7 @@ from booking_pricing import apply_catalog_rates, nightly_price_check, PRICE_ISSU
 from booking_schedule import zone_offers
 from booking_business import POLICY, assess, desk_history, expected_room_count, valid_counts, valid_day, history_review_marker, recover_history_reviews, reviewed_histories
 
-VERSION = "2.20.0"
+VERSION = "2.20.1"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -284,6 +285,21 @@ class Manager:
         self.data.setdefault("room_bindings", {})
         self.data.setdefault("catalog_evidence", {})
         self.data.setdefault("catalog_group_evidence", {})
+        if "catalog_unit_bindings" not in self.data:
+            # 2.20 kept the matched official IDs in the most recent undated receipt.
+            ledger = self.data["catalog_unit_bindings"] = {}
+            for key, receipt in self.data.get("catalog_reviews", {}).items():
+                if not receipt.get("verified") or not receipt.get("checked_at"):
+                    continue
+                merchant = catalog_merchant(receipt.get("source_url"))
+                units = {}
+                for row in receipt.get("rooms", []):
+                    name, iid = normalize(row.get("room_name")), row.get("item_key") or ""
+                    match = core.BOOKING_ITEM.fullmatch(iid)
+                    if name and match and match[1] == merchant:
+                        units[name] = {"item_key": iid, "checked_at": receipt["checked_at"]}
+                if units:
+                    ledger[key] = units
         if "history_reviews" not in self.data:
             legacy_entries = self.store.entries()[0] if self.data["jobs"] and self.store.db.exists() else []
             labels = {f"{e.major} / {e.sheet_title}": entry_key(e) for e in legacy_entries}
@@ -626,9 +642,14 @@ class Manager:
         return {normalize(name): {"itemKey": identity if core.BOOKING_ITEM.fullmatch(identity) else None}
                 for identity, name in self.capture_names(entry).items()}
 
-    def matching_aliases(self, entry, extra=None):
-        return {**self.data["room_bindings"].get(entry_key(entry), {}), **(extra or {}),
+    def pinned_aliases(self, entry):
+        names = set(map(normalize, entry.rooms))
+        confirmed = self.data["catalog_unit_bindings"].get(entry_key(entry), {})
+        return {**{name: {"itemKey": record["item_key"]} for name, record in confirmed.items() if name in names},
                 **self.capture_aliases(entry)}
+
+    def matching_aliases(self, entry, extra=None):
+        return {**self.data["room_bindings"].get(entry_key(entry), {}), **(extra or {}), **self.pinned_aliases(entry)}
 
     def entry_snapshot(self, entry, snapshot):
         rules = self.rules(entry.company_id)
@@ -660,9 +681,9 @@ class Manager:
         key = entry_key(entry)
         dated_products = manual_products(snapshot)
         from_dated = manual_product_bindings(entry.rooms, dated_products)
-        captures = {normalize(name): identity for identity, name in self.capture_names(entry).items()}
+        captures = {name: pin["itemKey"] for name, pin in self.pinned_aliases(entry).items()}
         aliases = {**self.data["room_bindings"].get(key, {}),
-                   **{name: identity for name, identity in captures.items() if core.BOOKING_ITEM.fullmatch(identity)}}
+                   **{name: identity for name, identity in captures.items() if identity}}
         cards = snapshot.get("roomCards", [])
         keys = core.normalized_room_list(entry.rooms)
         dated_ids = Counter(item_key(card) for card in cards)
@@ -722,9 +743,13 @@ class Manager:
         previous_rules = self.entry_snapshot(entry, previous)["roomRules"] if self.manual_rooms(entry) else rules
         bindings = exact_bindings(entry.rooms, previous.get("roomCards", []), previous_rules,
                                   self.data["room_bindings"].get(key))
+        pinned = self.pinned_aliases(entry)
+        ledger_ids = {name: pin["itemKey"] for name, pin in pinned.items() if pin["itemKey"]}
+        bindings.update(ledger_ids)
         prior_bindings = bindings
         if not incomplete_catalog(snapshot):
             bindings = exact_bindings(entry.rooms, snapshot.get("roomCards", []), rules, bindings)
+            bindings.update(ledger_ids)
             self.data["room_bindings"][key] = bindings
         peers = [e for e in self.store.entries()[0] if e.company_id == entry.company_id
                  and entry_key(e) != key and entry_key(e) not in self.store.meta["archived"]]
@@ -752,7 +777,7 @@ class Manager:
                         other_ids.add(item_key(card))
             plan = plan_changes(entry.rooms, current, scoped_rules, bindings,
                                 manual=self.manual_rooms(entry), split=bool(peers), other_item_keys=other_ids,
-                                captured=self.capture_aliases(entry), automatic=not incomplete_catalog(current),
+                                captured=pinned, automatic=not incomplete_catalog(current),
                                 inactive=inactive, withdrawn=withdrawn)
             if plan["changed"] or plan["identity_changed"]:
                 cards = partition(current, scoped_rules)["room"]
@@ -1377,7 +1402,7 @@ class Manager:
 
     def catalog_bindings(self, entry):
         links = dict(self.data["room_bindings"].get(entry_key(entry), {}))
-        for name, capture in self.capture_aliases(entry).items():
+        for name, capture in self.pinned_aliases(entry).items():
             links[name] = capture["itemKey"]
         return links
 
@@ -1646,11 +1671,18 @@ class Manager:
             after_entries = {entry_key(e): e for e in self.store.entries()[0]}
             queued = set(result.get("review_recollection_pending", []))
             catalog_reviews = self.data.get("catalog_reviews", {})
+            catalog_units = self.data["catalog_unit_bindings"]
             renamed_reviews = {}
+            retained_units = {}
             for edit, new_key in zip(edits, result["keys"]):
                 old_key = edit.get("key")
                 old = before_entries.get(old_key)
                 new = after_entries[new_key]
+                if old and old.company_id == new.company_id and old_key in catalog_units:
+                    names = set(map(normalize, new.rooms))
+                    captures = self.capture_aliases(new)
+                    retained_units[new_key] = {name: proof for name, proof in catalog_units[old_key].items()
+                        if name in names and (name not in captures or captures[name]["itemKey"] == proof["item_key"])}
                 if old_key != new_key and old and old.company_id == new.company_id and old.rooms == new.rooms and old_key in catalog_reviews:
                     renamed_reviews[new_key] = catalog_reviews[old_key]
             for edit, new_key in zip(edits, result["keys"]):
@@ -1659,6 +1691,8 @@ class Manager:
                     self.data["history_reviews"][new_key] = self.data["history_reviews"].pop(old_key)
                 old = before_entries.get(old_key)
                 new = after_entries[new_key]
+                catalog_units.pop(old_key, None)
+                catalog_units.pop(new_key, None)
                 if old_key != new_key or (old and old.rooms != new.rooms):
                     catalog_reviews.pop(old_key, None)
                     catalog_reviews.pop(new_key, None)
@@ -1703,6 +1737,7 @@ class Manager:
                     if old_key != new_key:
                         self.data["results"][new_key] = self.data["results"].pop(old_key)
             catalog_reviews.update(renamed_reviews)
+            catalog_units.update({key: units for key, units in retained_units.items() if units})
             for proposal in self.data["proposals"].values():
                 if proposal.get("revision") == payload["revision"]:
                     proposal["revision"] = result["revision"]

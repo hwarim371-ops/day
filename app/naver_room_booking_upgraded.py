@@ -1546,22 +1546,46 @@ class BrowserCollector:
         from booking_catalog_source import collect_base_catalog
         return collect_base_catalog(self, company_id)
 
+    def _catalog_scroll_state(self, deadline):
+        from booking_catalog_source import CATALOG_SCROLL_DOM
+        previous, same, observed = None, 0, set()
+        for _ in range(18):
+            if deadline is not None and time.monotonic() + 0.6 >= deadline:
+                break
+            sample = self._page.evaluate(CATALOG_SCROLL_DOM)
+            current = set(sample["ids"])
+            if observed - current:
+                return {"listingStable": False, "catalogScrollUnsafe": True,
+                        "catalogScrollReason": "목록을 스크롤하는 중 이전 상품이 사라져 전체 상품 번호 대조 불가"}
+            observed = current
+            same = same + 1 if sample["bottom"] and sample == previous else 0
+            if same >= 2:
+                return {"listingStable": True}
+            previous = sample
+            self._page.wait_for_timeout(600)
+        return {"listingStable": False, "catalogScrollReason": "스크롤 조회 한도 내에 상품 목록의 끝이 안정되지 않음"}
+
     def _read_base_catalog_page(self, url, deadline):
         from booking_catalog_source import CATALOG_DOM
         if url == "button":
             if not self._page.evaluate(CATALOG_DOM, True):
-                return {"catalogIncomplete": True}
+                return {"url": self._page.url, "catalogUndated": True, "catalogIncomplete": True,
+                        "catalogIncompleteReason": "다음 상품 페이지를 여는 버튼을 확인할 수 없음"}
             self._page.wait_for_timeout(900)
-            settled = self._scroll_to_bottom(deadline, base_catalog=True)
+            scroll = self._catalog_scroll_state(deadline)
             snap = self._page.evaluate(EXTRACT_SCRIPT, {"statusKeys": self.status_words})
             if any(word in snap.get("bodyText", "") for word in ("서비스 이용이 제한", "접근이 제한", "자동입력 방지", "비정상적인 접근")):
                 raise RuntimeError("네이버 접근 제한: 기본 목록 확인을 중단합니다.")
-            snap["listingStable"] = bool(settled and not snap.get("pendingListing"))
+            snap.update(scroll)
         else:
             snap = self._read_snapshot(url, deadline=deadline, base_catalog=True)
         extra = self._page.evaluate(CATALOG_DOM, False)
         if extra.get("url") != snap.get("url"):
-            return {**snap, "catalogIncomplete": True}
+            return {**snap, "catalogIncomplete": True, "catalogIncompleteReason": "상품 확인 도중 다른 화면으로 이동됨"}
+        # Dated collection treats a visible room 'more' link as pending. An
+        # undated reader follows the identified continuation before counting.
+        snap["pendingListing"] = bool(extra["catalogLoading"]) if "catalogLoading" in extra else bool(
+            snap.get("pendingListing") and not extra.get("catalogNext"))
         return {**snap, **extra}
 
     def get_snapshot(self, company_id: str) -> tuple[str, dict]:
@@ -1751,12 +1775,16 @@ class BrowserCollector:
         except self._timeout_error:
             pass
         self._page.wait_for_timeout(min(600 if base_catalog else 2000, remaining_ms()))
-        listing_stable = self._scroll_to_bottom(deadline, base_catalog=True) if base_catalog else self._scroll_to_bottom(deadline)
+        scroll = self._catalog_scroll_state(deadline) if base_catalog else None
+        listing_stable = scroll["listingStable"] if base_catalog else self._scroll_to_bottom(deadline)
         remaining_ms()
         snapshot = self._page.evaluate(EXTRACT_SCRIPT, {"statusKeys": self.status_words})
         if any(word in snapshot.get("bodyText", "") for word in ("서비스 이용이 제한", "접근이 제한", "자동입력 방지", "비정상적인 접근")):
             raise RuntimeError("네이버 접근 제한: DB를 변경하지 않고 중단합니다.")
-        snapshot["listingStable"] = bool(listing_stable and not snapshot.get("pendingListing"))
+        if base_catalog:
+            snapshot.update(scroll)
+        else:
+            snapshot["listingStable"] = bool(listing_stable and not snapshot.get("pendingListing"))
         return snapshot
 
     def refresh_snapshot(self, company_id: str) -> tuple[str, dict]:
@@ -1781,10 +1809,11 @@ class BrowserCollector:
     def _scroll_to_bottom(self, deadline=None, *, base_catalog=False) -> bool:
         if not self._page:
             return False
+        if base_catalog:
+            return self._catalog_scroll_state(deadline)["listingStable"]
         last_signature = None
         stable_count = 0
-        pause_ms = 600 if base_catalog else 1200
-        observed_items = set()
+        pause_ms = 1200
         origin = urlsplit(self._page.url)
         room_tab = (origin.scheme == "https" and origin.netloc in {"m.place.naver.com", "place.naver.com",
                     "m.booking.naver.com", "booking.naver.com"} and re.fullmatch(
@@ -1793,16 +1822,7 @@ class BrowserCollector:
             if deadline is not None and time.monotonic() + pause_ms / 1000 >= deadline:
                 return False
             try:
-                if base_catalog:
-                    signature = self._page.evaluate("""() => [document.body?.scrollHeight || 0,
-                      [...document.querySelectorAll('a[href*="/bizes/"][href*="/items/"]')].map(a=>a.href)]""")
-                    current_items = set(signature[1])
-                    if observed_items - current_items:
-                        # A virtual list dropped an earlier viewport. Its final DOM is not a complete catalog.
-                        return False
-                    observed_items = current_items
-                else:
-                    signature = self._page.evaluate("document.body ? document.body.scrollHeight : 0")
+                signature = self._page.evaluate("document.body ? document.body.scrollHeight : 0")
                 self._page.evaluate("window.scrollTo(0, document.body ? document.body.scrollHeight : 0)")
                 expanded = room_tab and urlsplit(self._page.url) == origin and self._page.evaluate(EXPAND_ROOMS_SCRIPT)
                 self._page.wait_for_timeout(pause_ms)

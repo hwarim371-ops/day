@@ -11,9 +11,13 @@ from room_stays import BOOKING_ITEM, NUMBERED_UNIT
 HOSTS = {"m.booking.naver.com", "booking.naver.com"}
 PLACE_HOSTS = {"m.place.naver.com", "place.naver.com"}
 MERCHANT = re.compile(r"/booking/\d+/bizes/\d+")
+LISTING = re.compile(r"(/booking/\d+/bizes/\d+)(?:/items)?/?")
 PLACE = re.compile(r"/(?:accommodation|place|camping)/(\d+)(?:/(?:home|booking|room))?")
 UNIT = re.compile(r"(?:^|[\s(\[-])(?:[A-Z]\d{0,3}|\d{1,3})\s*(?:번|호|동)?(?:$|[\s,):\]-])|(?:단독|독채)\s*(?:한\s*동|1\s*동)|(?:데크|강자갈|강돌|파쇄석|잔디|카라반|글램핑|사이트)\s*[-_ ]?\d{1,3}(?!\w)|[A-Za-z가-힣]+\s*\d{1,3}$")
 TYPE = re.compile(r"랜덤|임의\s*배정|현장\s*배정|객실\s*(?:타입|유형)|룸\s*타입|사이트\s*타입|(?:객실|사이트)\s*\d+\s*(?:개|실)\s*(?:중|보유)|최소\s*(?:[2-9]|\d{2,})\s*박")
+# Some merchant units retain their former numbered name in parentheses.
+NUMBERED_ALIAS = re.compile(r"[a-z가-힣]+\s*\d{1,3}(?:호|동|번)?\s*\(\s*[a-z가-힣]+\s*\d{1,3}(?:호|동|번)?\s*\)\s*$", re.I)
+RATE_PLAN_TITLE = re.compile(r"연박|특가|패키지|할인|프로모션|얼리버드|이벤트|평일\s*전용|주말\s*전용|\d+\s*박\s*(?:전용|상품)|\b(?:PKG|PACKAGE)\b", re.I)
 WON = r"(?:[1-9]\d{0,2}(?:,\d{3})+|[1-9]\d*)"
 PER_NIGHT = r"(?:기본\s*)?(?:1\s*박\s*(?:당|기준)?\s*(?:(?:기본|숙박|객실|사이트)\s*)?(?:요금|가격|금액|가)?|(?:기본|숙박|객실|사이트)\s*(?:요금|가격|금액|가)\s*\(?\s*1\s*박\s*(?:당|기준)?\s*\)?)"
 AMOUNT = re.compile(rf"(?P<min>{WON})\s*(?:(?:원\s*)?[~～〜–—-]\s*(?P<max>{WON})\s*)?원")
@@ -38,10 +42,14 @@ def _undated_query(parts):
                for key, value in params) and len(params) == len({k for k, _ in params})
 
 
+def _listing_merchant(parts):
+    match = LISTING.fullmatch(parts.path)
+    return match[1] if parts.scheme == "https" and parts.netloc in HOSTS and match else ""
+
+
 def catalog_merchant(url):
     parsed = _parts(url)
-    path = parsed.path.rstrip("/")
-    return path if parsed.scheme == "https" and parsed.netloc in HOSTS and MERCHANT.fullmatch(path) and _undated_query(parsed) else ""
+    return _listing_merchant(parsed) if _undated_query(parsed) else ""
 
 
 def _product_path(url):
@@ -81,22 +89,58 @@ def _failure(reason, merchant=""):
             "rooms": [], "reason": reason, "inventory_complete": False, "unresolved_count": 0, "source_count": 0}
 
 
-def parse_catalog(pages, merchant, company_id, published=False):
-    """Require a complete, unfiltered list whose rooms and merchant belong to this Place."""
+def _page_issue(snap, merchant):
+    parsed = _parts(snap.get("url"))
+    if not _listing_merchant(parsed):
+        return "공식 예약 업체의 상품 목록 주소에 도달하지 못함"
+    if _listing_merchant(parsed) != merchant:
+        return "다른 예약 업체의 상품 목록으로 이동됨"
+    if not _undated_query(parsed):
+        keys = {k.casefold() for k, _ in parse_qsl(parsed.query, keep_blank_values=True)}
+        if keys & {"startdate", "enddate", "checkin", "checkout", "date", "arrivaldate", "departuredate"}:
+            return "예약 사이트가 날짜가 지정된 주소로 이동함"
+        return "예약 목록 주소에 범위를 확인하지 못한 필터가 포함됨"
+    if snap.get("catalogUndated") is not True:
+        return snap.get("catalogDateReason") or "예약 상품 목록의 날짜·재고 필터 미확인"
+    if snap.get("selectedStayText") and "catalogDateReason" not in snap:
+        return "예약 화면에 체크인·체크아웃 기간이 선택됨"
+    if snap.get("availabilityNotice"):
+        return "선택 날짜의 운영·예약 접수 안내가 표시됨"
+    if snap.get("catalogIncomplete"):
+        return snap.get("catalogIncompleteReason") or "상품 카드 식별자 또는 다음 페이지 이동을 확인하지 못함"
+    if snap.get("catalogScrollUnsafe"):
+        return snap.get("catalogScrollReason") or "이전 상품이 숨겨져 페이지 전체의 상품 식별자를 대조할 수 없음"
+    return ""
+
+
+def _inventory_issue(snap):
+    if snap.get("catalogLoading") or snap.get("pendingListing"):
+        return "상품 목록의 로딩 또는 펼치기가 끝나지 않음"
+    if snap.get("listingStable") is not True:
+        return snap.get("catalogScrollReason") or "스크롤 후 상품 목록의 끝을 확인하지 못함"
+    if not snap.get("catalogCards"):
+        return "공식 예약 목록에서 상품 번호가 연결된 카드를 찾지 못함"
+    if not snap.get("catalogScope"):
+        return snap.get("catalogScopeReason") or "화면에 나온 상품이 업체의 전체 객실 목록인지 확인 필요"
+    return ""
+
+
+def parse_catalog(pages, merchant, company_id, published=False, *, allow_partial=False):
+    """Validate all observed merchandise; an incomplete list cannot establish inventory counts."""
     if not MERCHANT.fullmatch(merchant or "") or not pages:
         return _failure("날짜 미지정 공식 예약 목록 미확인")
     titles, observed, rooms, unresolved = {}, {}, {}, {}
     place_ids = set()
     visible_items = set()
     totals = set()
+    incomplete = ""
     for idx, snap in enumerate(pages):
-        if catalog_merchant(snap.get("url")) != merchant:
-            return _failure("날짜 미지정 공식 예약 목록 주소 또는 업체 불일치", merchant)
-        if (snap.get("catalogUndated") is not True or snap.get("selectedStayText") or snap.get("availabilityNotice")):
-            return _failure("기본 목록에 선택 날짜·예약 재고 또는 객실 필터가 적용됨", merchant)
-        if (snap.get("listingStable") is not True or not snap.get("catalogScope") or snap.get("catalogIncomplete")
-                or snap.get("pendingListing") or bool(snap.get("catalogNext")) != (idx < len(pages)-1)):
-            return _failure("전체 객실 목록 또는 다음 페이지 확인 필요", merchant)
+        error = _page_issue(snap, merchant)
+        if error:
+            return _failure(error, merchant)
+        incomplete = incomplete or _inventory_issue(snap)
+        if bool(snap.get("catalogNext")) != (idx < len(pages)-1):
+            incomplete = incomplete or "다음 상품 페이지를 끝까지 확인하지 못함"
         place_ids.update(m[1] for link in snap.get("placeLinks", []) if (p := _parts(link)).scheme == "https"
                          and p.netloc in PLACE_HOSTS and (m := PLACE.fullmatch(p.path.rstrip("/"))))
         if snap.get("catalogTotal") is not None:
@@ -115,11 +159,13 @@ def parse_catalog(pages, merchant, company_id, published=False):
                 return _failure("객실 제목 또는 예약 상품 식별자 미확인", merchant)
             low, high, evidence = _base_price(card.get("basePriceBlocks", []))
             decision, reason = classify(card)
-            if decision == "excluded" and reason in CLEAR_EXCLUSIONS:
+            if (decision == "excluded" and reason in CLEAR_EXCLUSIONS
+                    and not (reason == "독립 이벤트·쿠폰·혜택 안내" and card.get("overnightEvidence") and RATE_PLAN_TITLE.search(title))):
                 category = "non_room"
             elif (decision != "room" or not card.get("overnightEvidence") or grouped_room_inventory(title)
-                  or TYPE.search(card.get("text", "")) or not (NUMBERED_UNIT.search(title) or UNIT.search(title)
-                  or card.get("singleUnit") is True)):
+                  or TYPE.search(card.get("text", "")) or RATE_PLAN_TITLE.search(title)
+                  or not (NUMBERED_UNIT.search(title) or UNIT.search(title) or NUMBERED_ALIAS.search(title)
+                          or card.get("singleUnit") is True)):
                 category = "unresolved"
             else:
                 category = "room"
@@ -136,15 +182,21 @@ def parse_catalog(pages, merchant, company_id, published=False):
 
     if (place_ids and place_ids != {company_id}) or not (published or place_ids == {company_id}):
         return _failure("현재 플레이스와 예약 업체의 연결 미확인", merchant)
-    if (totals and totals != {len(visible_items)}) or not visible_items:
-        return _failure("표시된 상품 수와 전체 목록 수 확인 필요", merchant)
+    if len(totals) > 1 or totals and len(visible_items) > min(totals):
+        return _failure("표시된 전체 상품 수와 상품 번호가 서로 모순됨", merchant)
+    if totals and len(visible_items) < min(totals):
+        incomplete = incomplete or f"판매처 표시 상품 {min(totals)}개 중 {len(visible_items)}개만 확인"
+    if (incomplete and not allow_partial) or not visible_items:
+        return _failure(incomplete or "상품 번호가 연결된 객실 카드를 찾지 못함", merchant)
     if not rooms:
         return {**_failure("개별 숙박 객실 미확인 · " + ", ".join(list(unresolved.values())[:3]), merchant),
                 "unresolved_count": len(unresolved), "source_count": len(unresolved)}
     reason = "개별 객실·구역 구분 확인 필요 · " + ", ".join(list(unresolved.values())[:3]) if unresolved else ""
-    return {"verified": True, "merchant_path": merchant, "source_url": "https://m.booking.naver.com" + merchant,
-            "rooms": list(rooms.values()), "reason": reason, "inventory_complete": not unresolved,
-            "unresolved_count": len(unresolved), "source_count": len(rooms) + len(unresolved)}
+    listing_path = _parts(pages[0]["url"]).path.rstrip("/")
+    return {"verified": True, "merchant_path": merchant, "source_url": "https://m.booking.naver.com" + listing_path,
+            "rooms": list(rooms.values()), "reason": incomplete or reason, "inventory_complete": not incomplete and not unresolved,
+            "unresolved_count": None if incomplete else len(unresolved),
+            "source_count": None if incomplete else len(rooms) + len(unresolved)}
 
 
 def _source_merchants(collector, company):
@@ -169,8 +221,8 @@ def _place_merchants(snapshot, company):
     paths = set()
     for link in snapshot.get("bookingListingLinks", []):
         p = _parts(link)
-        if p.scheme == "https" and p.netloc in HOSTS and MERCHANT.fullmatch(p.path.rstrip("/")):
-            paths.add(p.path.rstrip("/"))
+        if merchant := _listing_merchant(p):
+            paths.add(merchant)
     for card in snapshot.get("roomCards", []):
         url = card.get("itemUrl", "")
         if card.get("itemKey") == "product:" + _parts(url).path and (path := _product_path(url)):
@@ -185,41 +237,88 @@ def collect_base_catalog(collector, company):
     shared = set().union(*(_source_merchants(collector, other) for other in
                           collector._bound_items.keys() | collector._known_catalogs.keys() if other != company))
     published = set()
+    listing_links = []
     # Revalidate the official Place -> merchant link independently of saved DB names and prices.
     deadline = min(time.monotonic() + 70, getattr(collector, "base_catalog_deadline", float("inf")))
-    for tab in ("room", "booking"):
+    for tab in ("room", "booking", "home"):
         place_url = "https://m.place.naver.com/accommodation/" + company + "/" + tab
         discovery = collector._read_snapshot(place_url, deadline=deadline, base_catalog=True)
         published = _place_merchants(discovery, company)
         if published:
+            listing_links = discovery.get("bookingListingLinks", [])
             break
-        redirected = catalog_merchant(discovery.get("url", ""))
+        redirected = _listing_merchant(_parts(discovery.get("url", "")))
         if redirected:
             published = {redirected}
+            listing_links = [discovery["url"]]
             break
     paths = published or known
-    if len(paths) != 1 or paths & shared or (known and published and known != published):
-        return _failure("플레이스와 하나의 공식 예약 업체를 연결할 수 없음")
+    if not paths:
+        return _failure("플레이스 객실·예약·홈에서 공식 예약 업체 번호를 찾지 못함")
+    if len(paths) != 1 or paths & shared:
+        return _failure("하나의 플레이스 전용 예약 업체 번호를 구분할 수 없음")
+    if known and published and known != published:
+        return _failure("등록된 상품의 업체 번호와 현재 플레이스의 예약 업체 번호가 다름")
     path = next(iter(paths))
-    url = "https://m.booking.naver.com" + path
+    root = "https://m.booking.naver.com" + path
+    # A Place may link directly to the merchant's product list, with a stay or
+    # referral attached. Open its actual list path afresh without that selection.
+    dedicated = root + "/items"
+    direct = any(_listing_merchant(p := _parts(link)) == path and p.path.rstrip("/").endswith("/items")
+                 for link in listing_links)
+    url = dedicated if direct else root
     pages, seen = [], set()
     for _ in range(24):
         page = collector._read_base_catalog_page(url, deadline)
-        if (catalog_merchant(page.get("url")) != path or page.get("catalogUndated") is not True
-                or page.get("catalogIncomplete") or page.get("listingStable") is not True or not page.get("catalogScope")):
-            return parse_catalog([page], path, company, path in published)
-        ids = tuple(sorted(c.get("itemUrl", "") for c in page.get("catalogCards", [])))
-        if not ids or ids in seen:
-            return _failure("객실 목록이 비었거나 페이지가 반복됨", path)
+        issue = _page_issue(page, path)
+        boundary = _inventory_issue(page)
+        if issue or boundary:
+            # A dated merchant home can advertise a distinct unfiltered list.
+            # The link is discovery only: independently validate the next page.
+            if (not pages and url == root and _listing_merchant(_parts(page.get("url"))) == path
+                    and any(_listing_merchant(p := _parts(link)) == path and p.path.rstrip("/").endswith("/items")
+                            for link in page.get("bookingListingLinks", []))):
+                url = dedicated
+                continue
+            if issue or not page.get("catalogCards"):
+                return _failure(issue or boundary, path)
+        ids = tuple(sorted(c.get("itemKey", "") for c in page["catalogCards"]))
+        if ids in seen:
+            return _failure("다음 페이지에서 같은 상품 목록이 반복됨", path)
         pages.append(page)
         seen.add(ids)
         next_page = page.get("catalogNext")
         if not next_page:
-            return parse_catalog(pages, path, company, path in published)
+            return parse_catalog(pages, path, company, path in published, allow_partial=True)
         if next_page != "button" and catalog_merchant(next_page) != path:
-            return _failure("전체 목록의 다음 페이지 또는 업체 불일치", path)
+            return _failure("다음 페이지 연결이 날짜 미지정 동일 업체의 상품 목록이 아님", path)
         url = next_page
     return _failure("전체 객실 페이지 끝을 확인할 수 없음", path)
+
+
+# Merchant pages can scroll the product list inside a fixed mobile layout.
+# Sample before scrolling, so a virtualized list cannot silently lose early items.
+CATALOG_SCROLL_DOM = r"""
+() => {
+  const links = [...document.querySelectorAll('a[href]')].filter(a => a.getClientRects().length &&
+    !a.closest('aside,footer,[role=complementary],[class*="recommend" i]') &&
+    /^\/booking\/\d+\/bizes\/\d+\/items\/\d+\/?$/.test(new URL(a.href).pathname));
+  const ids = [...new Set(links.map(a => new URL(a.href).pathname))].sort();
+  const roots = new Set([document.scrollingElement || document.documentElement]);
+  for (const link of links) {
+    for (let p = link.parentElement; p && p !== document.body; p = p.parentElement) {
+      if (p.clientHeight > 0 && p.scrollHeight > p.clientHeight + 2 &&
+          /^(?:auto|scroll|overlay)$/.test(getComputedStyle(p).overflowY)) roots.add(p);
+    }
+  }
+  const sizes = [...roots].map(r => r.scrollHeight);
+  const bottom = [...roots].every(r => r.scrollTop + r.clientHeight >= r.scrollHeight - 2);
+  for (const root of roots) {
+    if (root.scrollHeight > root.scrollTop + root.clientHeight + 2) root.scrollTop = root.scrollHeight;
+  }
+  return {ids, sizes, bottom};
+}
+"""
 
 
 # Inspect the rendered merchant page. Only a scoped, visible item with a canonical product
@@ -239,11 +338,24 @@ advance => {
   })();
   const controls = [...document.querySelectorAll('button,a,[role=button],[role=tab],input,select')]
     .filter(el => shown(el) && !excluded(el));
+  const productPath = /^\/booking\/\d+\/bizes\/\d+\/items\/\d+\/?$/;
+  const isProductLink = el => productPath.test(el.closest('a[href]')?.pathname || '');
+  const productLinks = [...document.querySelectorAll('a[href]')].filter(el => shown(el) && !excluded(el) && isProductLink(el));
+  const anchors = el => [...el.querySelectorAll('a[href]')].filter(a => shown(a) && isProductLink(a));
   const enabled = el => !el.disabled && el.getAttribute('aria-disabled') !== 'true';
   const pager = el => el.closest('nav,[role=navigation],[class*="pagin" i],[class*="paging" i]');
   const next = controls.filter(el => enabled(el) && !el.closest('form') && (/^(?:다음\s*페이지|Next page)$/i.test(label(el)) ||
     (pager(el) && /^(?:다음|Next|›|>)$/i.test(label(el)) || el.rel === 'next')));
-  const more = controls.filter(el => enabled(el) && !el.closest('form') && /^(?:객실|상품|사이트|숙소)?\s*(?:전체\s*보기|더\s*(?:보기|불러오기))$|^모든\s*(?:객실|상품)\s*보기$/.test(label(el)));
+  const cardSelector = 'li,article,[role=listitem],[data-item-id],[class*="item_card" i],[class*="ProductCard"]';
+  const more = controls.filter(el => {
+    if (!enabled(el) || el.closest('form') || isProductLink(el)) return false;
+    if (/^(?:객실|상품|사이트|숙소)\s*(?:전체\s*보기|더\s*(?:보기|불러오기))$|^모든\s*(?:객실|상품)\s*보기$/.test(label(el))) return true;
+    if (!/^(?:전체\s*보기|더\s*(?:보기|불러오기))$/.test(label(el))) return false;
+    const card = el.closest(cardSelector);
+    if (card && anchors(card).length) return false;
+    const group = el.closest('section,[role=region],main,[role=main]') || el.parentElement;
+    return !!group && productLinks.some(a => group.contains(a));
+  });
   const numbered = controls.filter(el=>!el.closest('form') && pager(el) && /^\d{1,4}$/.test(label(el)));
   const currentPages = [...new Set(numbered.filter(el=>el.getAttribute('aria-current') === 'page' ||
     el.matches('[aria-selected=true],.active,.selected')).map(el=>Number(label(el))))];
@@ -258,33 +370,35 @@ advance => {
     if (nav.length !== 1 || nav[0].tagName === 'A' && nav[0].getAttribute('href')?.match(/^(?!#).+/)) return false;
     nav[0].click(); return true;
   }
-  const datePattern = /\d{1,4}\s*[월.\/-]\s*\d{1,2}(?:일|\b)/;
+  const datePattern = /(?:^|[^\d])(?:\d{4}\s*[년.\/-]\s*)?(?:0?[1-9]|1[0-2])\s*[월.\/-]\s*(?:0?[1-9]|[12]\d|3[01])(?:일|[^\d]|$)/;
   const placeholder = /^(?:(?:체크인|체크아웃|이용|예약|숙박)\s*)?(?:날짜|일정|기간)\s*(?:를\s*)?(?:선택(?:하기|해\s*주세요)?|미지정|미선택)$|^날짜\s*없이\s*보기$/;
   const activeDate = controls.some(el => {
+    // A product link can contain a decimal review score, a price range and a minimum stay.
+    // Only navigation and date controls can indicate the selected stay.
+    if (isProductLink(el) || anchors(el).length) return false;
     const value = [el.value, el.getAttribute('aria-label'), text(el)].filter(Boolean).join(' ');
-    if (el.matches('input[type=date],input[name*=checkin i],input[name*=checkout i],input[name*=date i]')) return !!el.value;
+    if (el.matches('input[type=date],input[name*=checkin i],input[name*=checkout i],input[name*=date i]'))
+      return datePattern.test(el.value) || /^\d{8}$/.test(el.value);
     return (datePattern.test(value) && (/(?:체크인|체크아웃|\d+\s*박|기간|~|부터|–)/.test(value) ||
       /date|calendar|checkin|checkout/i.test(el.className || ''))) || /^(?:오늘|내일|이번\s*주말)(?:\s*체크인)?$/.test(label(el));
   }) || [...document.querySelectorAll('[aria-selected=true],[data-start-date],[data-checkin],[data-checkout],[data-selected-date]')]
-    .some(el => shown(el) && !excluded(el) && (datePattern.test(label(el)) ||
+    .some(el => shown(el) && !excluded(el) && !isProductLink(el) && (datePattern.test(label(el)) ||
       ['startDate','checkin','checkout','selectedDate'].some(k => datePattern.test(el.dataset[k] || ''))));
   const formDate = [...document.querySelectorAll('input[name],time[datetime], [class*="stay_date" i],[class*="selected_date" i]')].some(el => {
     if (excluded(el) || el.closest('article,li,[role=listitem]')) return false;
     if (el.tagName === 'INPUT') return /^(?:checkin|checkout|startdate|enddate|arrivaldate|departuredate)$/i.test(el.name) && /\d{4}[-.]?\d{2}[-.]?\d{2}/.test(el.value);
     return shown(el) && datePattern.test(label(el)) && /(?:체크인|체크아웃|부터|~|–|\d+\s*박)/.test(label(el));
   });
+  const allTab = /^(?:전체|모든\s*객실|객실|상품|예약)(?:\s*(?:목록|보기|상품|객실))?(?:\s*\(?\d+\s*개?\)?)?$/;
   const selectedFilter = controls.some(el => el.getAttribute('aria-selected') === 'true' &&
-    (el.getAttribute('role') === 'tab' && !/^(?:전체|모든\s*객실|객실|상품|예약)(?:\s*(?:목록|보기|상품|객실))?$/.test(label(el))));
+    el.getAttribute('role') === 'tab' && !allTab.test(label(el)));
   const listHeads = [...document.querySelectorAll('h1,h2,h3,[role=heading],[class*="list_title" i]')]
     .filter(el => shown(el) && !excluded(el) && !el.closest('li,article,[role=listitem]')).map(text);
   const overall = /^(?:전체\s*(?:객실|상품|사이트)|모든\s*(?:객실|상품)|(?:객실|상품|사이트)(?:\s*전체|\s*목록|\s*리스트))(?:\s*\(?\d+\s*개?\)?)?$/;
   const totals = listHeads.map(t => /^(?:전체\s*)?(?:객실|상품|사이트)(?:\s*(?:목록|전체))?\s*\(?(\d+)\s*개\)?$/.exec(t)).filter(Boolean).map(m=>Number(m[1]));
-  const section = /^\/(?:booking\/\d+\/bizes\/\d+)\/items\/\d+\/?$/;
-  const productLinks = [...document.querySelectorAll('a[href]')].filter(el => shown(el) && !excluded(el) && section.test(new URL(el.href).pathname));
-  const anchors = el => [...el.querySelectorAll('a[href]')].filter(a => shown(a) && section.test(new URL(a.href).pathname));
-  const cardSelector = 'li,article,[role=listitem],[data-item-id],[class*="item_card" i],[class*="ProductCard"]';
   const seen = new Set(), cards = [];
-  let incomplete = ambiguousPager || nav.length > 1 || new Set(totals).size > 1;
+  let incompleteReason = (ambiguousPager || nav.length > 1) ? '다음 상품 목록 이동 버튼을 하나로 식별할 수 없음'
+    : new Set(totals).size > 1 ? '목록의 전체 상품 수 표시가 서로 다름' : '';
   const skipPrices = /(?:추가|옵션|인원|인당|1인|반려견|장작|청소|보증금|침구|침대|할인|쿠폰|적립|최저|최고|부터|주중|주말|성수기|얼리버드|대실|시간요금)/;
   const priceSelector = '[data-nightly-price],[data-price-unit],[itemprop=price],[class*="price" i],[class*="rate" i]';
   for (const a of productLinks) {
@@ -299,20 +413,24 @@ advance => {
     }
     if (seen.has(node)) continue;
     seen.add(node);
-    const links = [...new Set((node === a ? [a] : anchors(node)).map(el=>el.href))];
-    if (links.length !== 1 || text(node).length > 4000) { incomplete=true; continue; }
-    const named = [...node.querySelectorAll('[data-product-title],span.fjSjb,h2,h3,[class*="item_title" i],[class*="productname" i],[class*="item_name" i],strong')]
-      .find(el=>shown(el) && !el.closest(priceSelector) && !/^[0-9,.~ 원-]+$/.test(text(el)));
+    const linked = node === a ? [a] : anchors(node);
+    const links = [...new Set(linked.map(el=>el.href))];
+    if (links.length !== 1 || text(node).length > 4000) { incompleteReason='한 카드에서 하나의 예약 상품을 식별할 수 없음'; continue; }
+    const titleSelector = '[data-product-title],span.fjSjb,h2,h3,[class*="item_title" i],[class*="producttitle" i],[class*="productname" i],[class*="item_name" i],strong[class*="title" i]';
+    const named = [...node.querySelectorAll(titleSelector)].find(el=>shown(el) && !el.closest(priceSelector));
     const img = a.querySelector('img[alt]');
-    const firstLine = (a.innerText || '').split('\n').map(norm).find(Boolean);
+    // The first link may wrap only a photograph; the name and price share its card.
+    const firstLine = (linked.find(el => text(el)) || node).innerText.split('\n').map(norm).find(Boolean);
     const title = named ? text(named) : (firstLine || (img && !/^(?:객실|상품)?\s*(?:이미지|사진)$/.test(norm(img.alt)) ? norm(img.alt) : ''));
     const visibleText = (node.innerText || '').trim();
     const capacity = /기준\s*\d+\s*인(?:\s*\(최대\s*\d+\s*인\))?/.test(visibleText);
     const siteSpec = /(?:사이트|데크|파쇄석|강돌|강자갈|잔디)[^\n]{0,60}\d+(?:\.\d+)?\s*m\s*[xX×*]\s*\d+(?:\.\d+)?\s*m/i.test(visibleText) ||
       /사이트\s*\([^)]*\d+(?:\.\d+)?\s*[m㎡][^)]*\)/.test(visibleText);
     const lodgingSpec = /(?:객실|독채|펜션|카라반|방갈로|글램핑)\s*\([^)]*(?:침실|욕실|면적|㎡)[^)]*\)/.test(visibleText) ||
-      /(?:일반객실|독채|펜션|카라반|방갈로|글램핑)[,， ]+기준\s*\d+\s*인/.test(visibleText) && /(?:침실|욕실)\s*\d+/.test(visibleText);
-    const physicalSite = capacity && (siteSpec || lodgingSpec) && /^\/booking\/3\/bizes\/\d+\/?$/.test(location.pathname);
+      /(?:^|\n)\s*(?:일반\s*객실|독채|펜션|카라반|방갈로|글램핑|캠핑\s*사이트)[,， ]+기준\s*\d+\s*인/.test(visibleText);
+    // These are accommodation product details; the Python classifier separately verifies
+    // whether the product identifies a single pitch, a room type, or a day-use offer.
+    const physicalSite = capacity && (siteSpec || lodgingSpec) && /^\/booking\/3\/bizes\/\d+(?:\/items)?\/?$/.test(location.pathname);
     const labels = visibleText.split(/\n+/).map(norm).filter(Boolean);
     const titleAt = labels.indexOf(title);
     const withoutPaymentLogo = t => norm(t).replace(/\s*(?:Npay|네이버페이)\s*\+?$/i,'').trim();
@@ -351,7 +469,9 @@ advance => {
       basePriceBlocks:prices});
   }
   const hasPlaceholder = controls.some(el=>placeholder.test(label(el)));
-  const dateFree = !activeDate && !formDate && !selectedFilter && !cards.some(c=>c.datedStock);
+  const dateReason = activeDate || formDate ? '달력 또는 예약 날짜 입력에 실제 선택 날짜가 표시됨'
+    : selectedFilter ? '전체 상품 이외의 분류 필터가 선택됨'
+    : cards.some(c=>c.datedStock) ? '상품 카드에 예약 가능·마감·잔여 수량이 표시됨' : '';
   const nodes = [...seen], parent = nodes[0]?.parentElement;
   const unitList = nodes.length > 0 && (nodes.every(n=>n.closest('ul,ol,[role=list],[class*="list" i]')) ||
       nodes.every(n=>n.parentElement === parent) && (nodes.length > 1 || nodes[0].closest('main,[role=main]')));
@@ -360,9 +480,13 @@ advance => {
   const unknownCard = [...document.querySelectorAll('li,article,[role=listitem],[data-item-id]')].some(n=>
     shown(n) && !excluded(n) && !anchors(n).length && !n.closest('nav') && /최소\s*\d+\s*박|(?:객실|숙박)\s*요금/.test(text(n)) &&
     !n.parentElement.closest('li,article,[role=listitem]'));
+  if (unknownCard) incompleteReason = '숙박 상품 카드에 공식 상품 링크가 없음';
+  if (cards.length >= 1000) incompleteReason = '한 페이지의 상품 수 확인 한도 초과';
+  const loading = [...document.querySelectorAll('[aria-busy=true]')].some(el => shown(el) && !excluded(el));
   const target = nav[0], href = target?.getAttribute('href');
-  return {url:location.href, catalogCards:cards, catalogUndated:dateFree, catalogScope:inventoryScope,
-    catalogIncomplete:incomplete || unknownCard || cards.length >= 1000, catalogTotal:totals[0] ?? null,
+  return {url:location.href, catalogCards:cards, catalogUndated:!dateReason, catalogDateReason:dateReason, catalogScope:inventoryScope,
+    catalogScopeReason:inventoryScope ? '' : cards.length ? '상품 카드가 전체 숙박 상품 목록인지 확인할 수 없음' : '표시된 공식 예약 상품 링크가 없음',
+    catalogIncomplete:!!incompleteReason, catalogIncompleteReason:incompleteReason, catalogLoading:loading, catalogTotal:totals[0] ?? null,
     catalogNext:target ? (href && !href.startsWith('#') ? target.href : 'button') : ''};
 }
 """

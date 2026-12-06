@@ -7,7 +7,6 @@ from booking_catalog_source import catalog_merchant
 import naver_room_booking_upgraded as core
 from booking_store import entry_key
 from room_classifier import normalize
-from room_reconcile import family
 
 
 CATALOG_JOB_SECONDS = 18 * 60 + 30
@@ -24,8 +23,11 @@ def read_catalog(collector, company):
     merchant = source.get("merchant_path")
     unresolved = source.get("unresolved_count", 0)
     complete = source.get("inventory_complete", True) is True
-    if (type(unresolved) is not int or unresolved < 0 or complete != (unresolved == 0)
-            or not merchant or catalog_merchant(source.get("source_url")) != merchant or not (rooms or unresolved)):
+    incomplete_list = (not complete and unresolved is None and source.get("source_count") is None
+                       and bool(rooms) and bool(source.get("reason")))
+    valid_counts = type(unresolved) is int and unresolved >= 0 and complete == (unresolved == 0)
+    if (not (incomplete_list or valid_counts) or not merchant or catalog_merchant(source.get("source_url")) != merchant
+            or not (rooms or unresolved)):
         raise ValueError("날짜 없는 예약 원본 주소 또는 객실 목록 미확인")
     names = set()
     products = {}
@@ -41,7 +43,8 @@ def read_catalog(collector, company):
         products[key] = {"item_key": key, "title": title, "min_price": low, "max_price": high, "price_evidence": evidence}
         names.add(normalize(title))
     return {"source_url": source["source_url"], "merchant_path": merchant, "products": products,
-            "inventory_complete": complete, "unresolved_count": unresolved, "source_count": len(rooms) + unresolved,
+            "inventory_complete": complete, "unresolved_count": unresolved,
+            "source_count": None if incomplete_list else len(rooms) + unresolved,
             "reason": source.get("reason") or ""}
 
 
@@ -76,7 +79,6 @@ def catalog_patch(entry, matches, extras, products, rules, inactive, bindings):
         return None
     names = [products[matches[r]]["title"] for r in entry.rooms]
     added, restored = [], []
-    similar = {family(p) for p in names}
     include_titles = Counter(normalize(r.get("title")) for r in rules.values() if r.get("mode") == "include")
     for iid in extras:
         room = products[iid]
@@ -92,9 +94,9 @@ def catalog_patch(entry, matches, extras, products, rules, inactive, bindings):
             restored.append({"title": title, "item_key": iid})
             names.insert(min(archived[0].get("index", len(names)), len(names)), title)
         else:
-            unit_family = family(title)
-            same_family = unit_family is not None and similar == {unit_family}
-            if entry.rooms and not (includes or same_family):
+            # An exclusive automatic category owns independently identified physical
+            # units even when their names and prices describe different pitch types.
+            if rule.get("mode") == "include" and not includes:
                 return None
             added.append({"title": title, "item_key": iid})
             names.append(title)
@@ -103,28 +105,39 @@ def catalog_patch(entry, matches, extras, products, rules, inactive, bindings):
     return names, {"added": added, "restored": restored, "renamed": renamed}
 
 
-def inspect_category(manager, entry, members, source, confirm, checked_at):
-    key = entry_key(entry)
-    rules = manager.rules(entry.company_id)
+def category_scope(manager, members, source, archived_units):
+    rules = manager.rules(members[0].company_id)
     products = {iid: card for iid, card in source["products"].items() if rules.get(iid, {}).get("mode") != "exclude"}
     complete = source["inventory_complete"]
     sections, claimed = match_company(manager, members, products, require_bound=not complete)
-    matches = sections[key]
+    # A retired sibling category can still own products on the merchant page.
+    products = {iid: card for iid, card in products.items()
+                if iid in claimed or (iid not in archived_units and normalize(card["title"]) not in archived_units)}
     extras = [iid for iid in products if iid not in claimed]
+    patch = None
+    if complete and len(members) == 1 and not manager.manual_rooms(members[0]):
+        entry = members[0]
+        key = entry_key(entry)
+        inactive = manager.store.meta.get("auto_inactive_rooms", {}).get(key, [])
+        patch = catalog_patch(entry, sections[key], extras, products, rules, inactive, manager.catalog_bindings(entry))
+    return products, sections, extras, patch
+
+
+def inspect_category(manager, entry, source, products, matches, extras, patch, checked_at):
+    key = entry_key(entry)
+    rules = manager.rules(entry.company_id)
+    complete = source["inventory_complete"]
     manual = manager.manual_rooms(entry)
     renamed = any(room != products[iid]["title"] for room, iid in matches.items())
     changed = {"added": [], "restored": [], "renamed": []}
-    patch = None
     rejected_patch = ""
-    if confirm and complete and len(members) == 1 and not manual and (extras or renamed):
-        inactive = manager.store.meta.get("auto_inactive_rooms", {}).get(key, [])
-        patch = catalog_patch(entry, matches, extras, products, rules, inactive, manager.catalog_bindings(entry))
     if patch:
         names, changed = patch
         rename = {r["before"]: r["after"] for r in changed["renamed"]}
         prices = manager.store.meta.get("unit_prices", {}).get(key, {})
         direct = {rename.get(room, room): amount for room, amount in prices.items()}
         restored_ids = {r["item_key"] for r in changed["restored"]}
+        inactive = manager.store.meta.get("auto_inactive_rooms", {}).get(key, [])
         remaining = [r for r in inactive if r.get("itemKey") not in restored_ids]
         try:
             manager.store.apply({"revision": manager.store.entries()[1], "edits": [
@@ -144,22 +157,26 @@ def inspect_category(manager, entry, members, source, confirm, checked_at):
     meta = manager.store.meta.setdefault("catalog_prices", {})
     previous = meta.get(key, {})
     current, saved, priced = {}, 0, 0
-    if not complete:
-        # A mixed room-type offer cannot withdraw a previously confirmed unit
-        # price. Keep it only on the same still-registered merchant/product.
-        registered = manager.catalog_bindings(entry)
-        titles = {normalize(p["title"]): iid for iid, p in products.items()}
-        for room in entry.rooms:
-            name = normalize(room)
-            iid = registered.get(name)
-            prior = previous.get(iid, {})
-            if (iid and iid not in products and iid not in claimed and titles.get(name, iid) == iid
-                    and rules.get(iid, {}).get("mode") != "exclude" and prior.get("basis") == "catalog_high"
-                    and catalog_merchant(prior.get("source_url")) == source["merchant_path"]):
-                current[iid] = prior
+    # A missing unit cannot withdraw its last confirmed rate. A different
+    # product under the same name must never inherit that rate.
+    registered = manager.catalog_bindings(entry)
+    titles = {normalize(p["title"]): iid for iid, p in source["products"].items()}
+    for room in entry.rooms:
+        name = normalize(room)
+        iid = registered.get(name)
+        prior = previous.get(iid, {})
+        if (iid and iid not in source["products"] and titles.get(name, iid) == iid
+                and rules.get(iid, {}).get("mode") != "exclude" and prior.get("basis") == "catalog_high"
+                and catalog_merchant(prior.get("source_url")) == source["merchant_path"]):
+            current[iid] = prior
+    ledger = manager.data.setdefault("catalog_unit_bindings", {})
+    registered_names = {normalize(room) for room in entry.rooms}
+    ledger[key] = {name: proof for name, proof in ledger.get(key, {}).items() if name in registered_names}
     identities = manager.data["room_bindings"].setdefault(key, {})
+    merchant_url = "https://m.booking.naver.com" + source["merchant_path"]
     for name, iid in matches.items():
         identities[normalize(name)] = iid
+        ledger[key][normalize(name)] = {"item_key": iid, "checked_at": checked_at}
         p = products[iid]
         prior = previous.get(iid, {})
         if p["max_price"] is None:
@@ -169,7 +186,9 @@ def inspect_category(manager, entry, members, source, confirm, checked_at):
         priced += 1
         record = {"title": p["title"], "amount": p["max_price"], "min_amount": p["min_price"], "max_amount": p["max_price"],
                   "basis": "catalog_high", "checked_at": checked_at, "merchant_path": source["merchant_path"],
-                  "source_url": source["source_url"], "price_evidence": p["price_evidence"]}
+                  "source_url": merchant_url, "price_evidence": p["price_evidence"]}
+        if source["source_url"] != merchant_url:
+            record["listing_url"] = source["source_url"]
         if any(prior.get(field) != record[field] for field in ("amount","min_amount","max_amount","basis","merchant_path")):
             saved += 1
         current[iid] = record
@@ -199,13 +218,18 @@ def inspect_category(manager, entry, members, source, confirm, checked_at):
 def collect_catalog(manager, selected, payload):
     entries = manager.store.entries()[0]
     by_company, targets = defaultdict(list), defaultdict(list)
+    archived_units = defaultdict(set)
     bound = defaultdict(dict)
     for entry in entries:
-        if entry_key(entry) not in manager.store.meta["archived"]:
-            by_company[entry.company_id].append(entry)
-            for name, iid in manager.catalog_bindings(entry).items():
-                if iid:
-                    bound[entry.company_id].setdefault(iid, []).append(name)
+        if entry_key(entry) in manager.store.meta["archived"]:
+            protected = archived_units[entry.company_id]
+            protected.update(normalize(room) for room in entry.rooms)
+            protected.update(manager.catalog_bindings(entry).values())
+            continue
+        by_company[entry.company_id].append(entry)
+        for name, iid in manager.catalog_bindings(entry).items():
+            if iid:
+                bound[entry.company_id].setdefault(iid, []).append(name)
     if payload.get("all") is not True:
         positions = {key: i for i, key in enumerate(payload["keys"])}
         selected = sorted(selected, key=lambda entry: positions[entry_key(entry)])
@@ -235,7 +259,9 @@ def collect_catalog(manager, selected, payload):
                 source, error = None, ""
                 try:
                     source = read_catalog(collector, company)
-                    if follow_up and not manager.stop.is_set():
+                    products, sections, extras, patch = category_scope(manager, by_company[company], source, archived_units[company])
+                    confirm = follow_up or (payload.get("all") is True and payload.get("ai_monitor") is True and patch is not None)
+                    if confirm and not manager.stop.is_set():
                         if monotonic() >= deadline:
                             deferred = "time_budget"
                             break
@@ -253,12 +279,14 @@ def collect_catalog(manager, selected, payload):
                     changed, saved = {"added": [], "restored": [], "renamed": []}, 0
                     if error:
                         receipt = {"verified": False, "inventory_verified": False, "needs_review": True, "reason": error,
-                                   "checked_at": checked_at, "source_url": None, "source_count": None, "source_inventory_complete": False,
+                                   "checked_at": checked_at, "source_url": f"https://m.place.naver.com/accommodation/{company}/booking",
+                                   "source_count": None, "source_inventory_complete": False,
                                    "unresolved_count": None, "registered_count": len(entry.rooms),
                                    "matched_count": 0, "priced_count": 0, "rooms": []}
                     else:
                         with manager.lock:
-                            receipt, changed, saved = inspect_category(manager, entry, by_company[company], source, follow_up, checked_at)
+                            receipt, changed, saved = inspect_category(manager, entry, source, products, sections[key], extras,
+                                                                      patch if confirm else None, checked_at)
                     fixed = any(changed.values()) or bool(saved)
                     outcome = ("fixed_needs_review" if fixed else "needs_review") if receipt["needs_review"] else ("fixed_verified" if fixed else "verified")
                     with manager.lock:
