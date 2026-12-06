@@ -238,6 +238,37 @@ def selected_sales_summary(fact, day):
     return summary
 
 
+def historical_zero_sales(row, day):
+    """Recover a completed zero from the original day's fully attributed reservation counts."""
+    fact = row.get("reservation_fact")
+    if ("selected_day_sales" in row or not isinstance(fact, dict) or not valid_day(day)
+            or row.get("date") != day or row.get("stale") or row.get("superseded") or row.get("review_recollection_pending")
+            or row.get("raw_observation") or row.get("group_offer_reviews") or row.get("occupancy_scope") == "room_type"):
+        return None
+    total = fact.get("total")
+    registered = row.get("db_count", total)
+    if (type(total) is not int or total <= 0 or type(registered) is not int or registered != total
+            or type(fact.get("reserved")) is not int or fact["reserved"] != 0
+            or not (fact.get("revenue") is None or type(fact["revenue"]) is int and fact["revenue"] == 0)):
+        return None
+    # A failed retry may still retain a previous verified reference. Only the
+    # row's own confirmed counts, or an inventory verified before a pricing-only
+    # failure, can establish that its original roster was fully checked.
+    reason = str(row.get("observation_reason") or row.get("status") or "")
+    verified = (row.get("occupancy_evidence") == "verified" and row.get("counting_eligible") is not False
+                and row.get("inventory_verified") is not False and row.get("reserved") == 0
+                and type(row.get("reserved")) is int and type(row.get("total")) is int and row["total"] == total
+                and row.get("missing") in (None, 0) and reason in ("", "정상"))
+    price_only = (row.get("occupancy_evidence") == "unknown" and row.get("inventory_verified") is True
+                  and type(row.get("db_count")) is int and row["db_count"] == total and row.get("missing") == 0
+                  and reason.startswith(("객실 금액 미확인", "객실별 금액 검증 필요")))
+    if not (verified or price_only):
+        return None
+    return {"date": day, "price_basis": "ledger", "count_basis": "registered_closure", "registered": total,
+            "total": total, "reserved": 0, "available": total, "unknown": 0, "inferred_available": 0,
+            "added": 0, "priced_reserved": 0, "revenue": 0}
+
+
 def observed_day_sales(entry, day):
     result = entry.get("result") or {}
     if (entry.get("archived") or entry.get("held") or result.get("superseded") or result.get("legacy")
@@ -250,7 +281,12 @@ def observed_day_sales(entry, day):
     fact = result.get("selected_day_sales") or {}
     if fact.get("listing_source") and not valid_roster_source(fact["listing_source"], day, entry.get("company_id")):
         return None
-    return selected_sales_summary(fact, day)
+    if fact:
+        return selected_sales_summary(fact, day)
+    zero = historical_zero_sales(result, day)
+    if zero and "rooms" in entry and len(eligible_registered_rooms(entry["rooms"])) != zero["registered"]:
+        return None
+    return zero
 
 
 def registered_section_size(entry, day):
@@ -269,10 +305,17 @@ def registered_section_size(entry, day):
 def unique_dated_entries(entries):
     """Remove product / unit collisions before publishing a dated summary without room IDs."""
     by_item, by_name, candidates = Counter(), Counter(), {}
-    for entry in entries:
+    projected_entries = []
+    for original in entries:
+        entry = original
         result = entry.get("result") or {}
         day = result.get("date")
-        if not observed_day_sales(entry, day):
+        summary = observed_day_sales(entry, day)
+        if summary and result.get("selected_day_sales") is None:
+            result = {**result, "selected_day_sales": summary, "registered_sales_replayed": True}
+            entry = {**entry, "result": result}
+        projected_entries.append(entry)
+        if not summary:
             continue
         checkin = valid_day(day)
         company = str(entry.get("company_id") or entry["key"])
@@ -291,7 +334,7 @@ def unique_dated_entries(entries):
             rooms.append((room, item, name))
         candidates[entry["key"]] = rooms
     published = []
-    for entry in entries:
+    for entry in projected_entries:
         result = entry.get("result") or {}
         if entry["key"] in candidates:
             fact = result["selected_day_sales"]
@@ -407,8 +450,9 @@ def desk_history(histories, day):
             if not isinstance(row_day, str) or not start <= row_day <= day:
                 continue
             row = {k: record[k] for k in fields if k in record}
+            recovered = historical_zero_sales(record, row_day)
             for name, names in nested.items():
-                value = record.get(name)
+                value = (record.get(name) or recovered) if name == "selected_day_sales" else record.get(name)
                 if name == "selected_day_sales" and isinstance(value, dict):
                     row[name] = selected_sales_summary(value, row_day)
                 elif isinstance(value, dict):

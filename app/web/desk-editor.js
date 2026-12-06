@@ -176,7 +176,7 @@ var BookingDeskEditor = (() => {
       const mapped = row.room_name ? "연결 " + row.room_name : "원장 연결 미확인";
       return `<li>${url ? `<a href="${escape(url)}" target="_blank" rel="noopener noreferrer">${escape(row.title)}</a>` : escape(row.title)} · ${escape(mapped)} · ${escape(price)}${typeof row.price_evidence === "string" && row.price_evidence ? `<small>원본 표시 · ${escape(row.price_evidence)}</small>` : ""}</li>`;
     }).join("")}</ul></details>` : "";
-    return `<div class="desk-catalog-summary" data-desk-catalog-summary><strong>AI 상품 원장</strong> ${escape(metrics.join(" · "))}${stamp ? " · 확인 " + escape(stamp) : ""}${link ? ` · <a href="${escape(link)}" target="_blank" rel="noopener noreferrer">판매상품 목록</a>` : ""}${review.needs_review && review.reason ? `<small>점검 사유 · ${escape(review.reason)}</small>` : ""}${list}</div>`;
+    return `<div class="desk-catalog-summary" data-desk-catalog-summary><strong>AI 객실·기준가 원장</strong> ${escape(metrics.join(" · "))}${stamp ? " · 확인 " + escape(stamp) : ""}${link ? ` · <a href="${escape(link)}" target="_blank" rel="noopener noreferrer">판매상품 목록</a>` : ""}${review.needs_review && review.reason ? `<small>원장 점검 사유 · ${escape(review.reason)}</small>` : ""}${list}</div>`;
   }
   function catalogRate(entry, name, check) {
     if (!name || !entry.rooms?.includes(name)) return "";

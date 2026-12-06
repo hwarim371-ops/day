@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from openpyxl import Workbook
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
-from booking_business import desk_history, history_review_marker, reviewed_histories, unique_dated_entries
+from booking_business import desk_history, historical_zero_sales, history_review_marker, reviewed_histories, unique_dated_entries
 from booking_daily_report import add_daily_report
 from booking_manager import Manager, PARSER_VERSION
 from company_report import add_company_views
@@ -34,6 +34,35 @@ def entry(company="42", booked_price=None):
 
 
 class SelectedDayReport(unittest.TestCase):
+    def test_complete_zero_without_prices_survives_legacy_history_and_workbook(self):
+        camp = entry()
+        camp["rooms"] = ["데크 1", "데크 2", "데크 3"]
+        receipt = {"date": DAY, "checked_at": DAY + "T12:30:00", "db_count": 3, "total": 3,
+                   "reserved": 0, "revenue": None, "occupancy_evidence": "verified", "status": "정상",
+                   "reservation_fact": {"reserved": 0, "total": 3, "revenue": None}}
+        camp["result"] = receipt.copy()
+        days = {camp["key"]: [receipt.copy()]}
+        state = {"today": DAY, "entries": [camp]}
+        summary = desk_history(days, DAY)["historyByKey"][camp["key"]][0]["selected_day_sales"]
+        self.assertEqual((summary["reserved"], summary["registered"], summary["unknown"], summary["revenue"]),
+                         (0, 3, 0, 0))
+        wb = Workbook()
+        add_daily_report(wb, state, days)
+        self.assertEqual(list(wb["당일 업체 집계"].values)[1][3:9], (3, 0, 3, 0.0, 0, 0))
+        add_company_views(wb, state, days)
+        self.assertEqual(list(wb["업체별 현황"].values)[1][18:23], (0, 3, 0, 0, 0))
+        self.assertNotIn("selected_day_sales", camp["result"])
+        self.assertNotIn("selected_day_sales", days[camp["key"]][0])
+        wb.close()
+        price_pending = {**receipt, "total": None, "reserved": None, "missing": 0, "inventory_verified": True,
+                         "occupancy_evidence": "unknown", "status": "객실 금액 미확인 3개 · DB 금액 확인 필요"}
+        self.assertEqual(historical_zero_sales(price_pending, DAY)["revenue"], 0)
+        for update in ({"date": "2026-12-05"}, {"selected_day_sales": None}, {"total": 2}, {"db_count": 4},
+                       {"counting_eligible": False}, {"review_recollection_pending": True}, {"stale": True},
+                       {"occupancy_evidence": "closed"}, {"status": "오류: 수집 실패"},
+                       {"occupancy_evidence": "unknown", "status": "예약 화면 조회 실패", "total": None}):
+            self.assertIsNone(historical_zero_sales({**receipt, **update}, DAY), update)
+
     def test_summary_survives_pending_attempt_and_only_same_day_replaced(self):
         e = dict(entry(), changed=True, review_recollection_pending=True, review_recollection_attempted=True)
         e["result"]["stale"] = True

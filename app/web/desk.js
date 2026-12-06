@@ -73,7 +73,7 @@ const CampingDesk = (() => {
   const pending = group => group.entries.some(pendingCollection);
   function issueKind(category) {
     const entry = category.entry;
-    if (pendingCollection(entry)) return "";
+    if (pendingCollection(entry) && !entry.review_recollection_attempted) return "";
     const r = entry.result, p = entry.proposal;
     if (!r && !p?.changed && !p?.error) return "";
     if (r?.status?.startsWith("오류") || p?.error) return "수집 오류";
@@ -96,8 +96,9 @@ const CampingDesk = (() => {
     return [...known];
   }
   function attention(group) {
-    return group.entries.some(e => drafts.conflict(e) || e.catalog_review?.needs_review === true) || reasons(group).length > 0;
+    return group.entries.some(e => drafts.conflict(e)) || group.partial && group.capacity > 0 || reasons(group).length > 0;
   }
+  const catalogAttention = group => group.entries.some(entry => entry.catalog_review?.needs_review === true);
   function setMessage(text, isError = false) {
     message = text;
     errorMessage = isError;
@@ -172,7 +173,9 @@ const CampingDesk = (() => {
     if (group.entries.some(e => drafts.has(e.key) && drafts.problem(e))) return ["conflict", "입력 확인"];
     if (dirty(group)) return ["draft", "수정 중"];
     if (pending(group)) {
-      const checkedAfterSave = group.categories.some(c => c.entry.review_recollection_attempted && c.entry.result?.date === day());
+      const waiting = group.entries.filter(e => e.review_recollection_pending || e.pending_collection || e.changed);
+      const checkedAfterSave = waiting.length && waiting.every(e => e.review_recollection_attempted &&
+        !e.result?.superseded && e.result?.date === day());
       if (!checkedAfterSave) return ["pending", "저장됨 · 재수집 대기"];
       if (!(group.capacity > 0)) return ["review", "재수집 후 예약 미확인"];
     }
@@ -187,7 +190,7 @@ const CampingDesk = (() => {
     if (group.reservationRate == null && group.occupancyRate == null && group.revenue == null)
       return ["missing", group.categories.every(c => c.reason === "선택일 수집 기록 없음") ? "선택일 미수집" : "근거 미확인"];
     if (group.reservationRate != null && group.categories.every(c => c.off || c.reservationRate != null && c.capacity > 0)) {
-      return ["ok", "예약 확인 완료"];
+      return ["ok", group.reserved === 0 && !group.categories.some(c => c.off) ? "전체 예약 가능" : "예약 확인 완료"];
     }
     if ([group.reservationRate,group.occupancyRate,group.revenue].some(v => v == null)) return ["missing", "일부 지표 확인"];
     return ["ok", "정상"];
@@ -208,7 +211,7 @@ const CampingDesk = (() => {
   }
   function showBar() {
     const keys = drafts.keys(), n = keys.length;
-    const saved = data.entries.filter(e => !e.archived && !e.held && e.review_recollection_pending === true);
+    const saved = data.entries.filter(e => !e.archived && !e.held && savedRecollectionDue(e,day()));
     const waiting = isSaving || drafts.saving;
     $("#deskDraftCount").textContent = waiting ? "변경 사항 저장 중" : n ? `저장 전 수정 ${n}개 분류` : "저장 전 수정 없음";
     const save = $("#deskSave"), again = $("#deskRecollect");
@@ -259,7 +262,7 @@ const CampingDesk = (() => {
   function matches(group) {
     if (held(group) !== (filterName === "held")) return false;
     if (filterName === "all" && !(group.capacity > 0)) return false;
-    if (filterName === "draft" && !dirty(group) || filterName === "issue" && !attention(group) || filterName === "saved" && !pending(group)) return false;
+    if (filterName === "draft" && !dirty(group) || filterName === "issue" && !attention(group) || filterName === "catalog" && !catalogAttention(group) || filterName === "saved" && !pending(group)) return false;
     if (!query) return true;
     const names = (group.categories || []).flatMap(c => (c.confirmedRooms || []).map(room => room.room));
     return [group.label, ...names, ...group.entries.flatMap(e => [e.company_id,e.major,e.sheet_title,e.region,...e.rooms,drafts.get(e.key)?.rooms])]
@@ -267,7 +270,7 @@ const CampingDesk = (() => {
   }
   function showFilters(groups, visible) {
     const active = groups.filter(g => !held(g));
-    const counts = {all:active.filter(g => g.capacity > 0).length, ledger:active.length, held:groups.length-active.length, issue:active.filter(attention).length, draft:active.filter(dirty).length, saved:active.filter(pending).length};
+    const counts = {all:active.filter(g => g.capacity > 0).length, ledger:active.length, held:groups.length-active.length, issue:active.filter(attention).length, catalog:active.filter(catalogAttention).length, draft:active.filter(dirty).length, saved:active.filter(pending).length};
     $$("#deskFilters [data-desk-filter]").forEach(b => {
       b.setAttribute("aria-pressed", String(b.dataset.deskFilter === filterName));
       const count = b.querySelector("[data-desk-filter-count]");
@@ -365,7 +368,7 @@ const CampingDesk = (() => {
     const first = catalog[0];
     const reviewTime = first?.catalog_review.checked_at;
     const catalogTitle = first ? [reviewTime ? "AI 원장 확인 " + formatTime(reviewTime) : "", first.catalog_review.reason].filter(Boolean).join(" · ") : "";
-    const catalogStatus = first ? `<button class="desk-catalog-alert" type="button" data-desk-catalog="${esc(first.key)}" aria-controls="desk-detail-${esc(group.id)}" title="${esc(catalogTitle || "날짜 없는 상품 목록과 원장 확인")}">AI 원장 점검${catalog.length > 1 ? " · " + catalog.length + "개 분류" : ""}</button>` : "";
+    const catalogStatus = first ? `<button class="desk-catalog-alert" type="button" data-desk-catalog="${esc(first.key)}" aria-controls="desk-detail-${esc(group.id)}" title="${esc(catalogTitle || "날짜 없는 상품 목록과 원장 확인")}">객실·기준가 원장 점검${catalog.length > 1 ? " · " + catalog.length + "개 분류" : ""}</button>` : "";
     const dates = group.categories.filter(c => c.entry.result?.date === day())
       .map(c => c.entry.result.checked_at).filter(Boolean).sort();
     const checked = dates.length ? `<small class="desk-observed-time">예약 조회 ${esc(formatTime(dates.at(-1)))}</small>` : "";
@@ -525,7 +528,7 @@ const CampingDesk = (() => {
     drafts.stageApproval(entry, approval, data);
     generation++; setMessage("상품 포함·제외 결정을 일괄 저장 목록에 담았습니다."); render();
   }
-  function dbKeys() { return data.entries.filter(e => !e.archived && !e.held && e.review_recollection_pending === true).map(e => e.key); }
+  function dbKeys() { return data.entries.filter(e => !e.archived && !e.held && savedRecollectionDue(e,day())).map(e => e.key); }
   async function save() {
     if (!drafts?.size || selectionLocked()) return;
     isSaving = true; setMessage("입력한 변경을 한 번에 저장하고 있습니다."); drawRows();

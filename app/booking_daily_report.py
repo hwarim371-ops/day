@@ -137,6 +137,7 @@ def add_confirmed_daily_report(wb, entries, day, protected=()):
     summary["I1"].comment = Comment("예약 완료 자리의 적용 단가 합계입니다. 단가가 없는 예약이 하나라도 있으면 공란입니다.", "Camping Insights")
     groups = defaultdict(list)
     totals = {}
+    labels = defaultdict(list)
     uncollected = Counter()
     for entry in unique_dated_entries(entries):
         if entry.get("held") or entry.get("archived"):
@@ -144,18 +145,17 @@ def add_confirmed_daily_report(wb, entries, day, protected=()):
         company = str(entry.get("company_id") or entry["key"])
         fact = observed_day_sales(entry, day)
         if fact:
+            label = " / ".join(dict.fromkeys([entry.get("major") or entry["sheet_title"], entry["sheet_title"]]))
+            if label not in labels[company]:
+                labels[company].append(label)
             groups[company].extend((entry, room) for room in entry["result"]["selected_day_sales"].get("rooms", []))
             totals.setdefault(company, []).append(fact)
         else:
             uncollected[company] += registered_section_size(entry, day)
     for company, facts in totals.items():
         included = groups[company]
-        company_labels = []
         for entry, room in included:
             branch = entry.get("major") or entry["sheet_title"]
-            label = " / ".join(dict.fromkeys([branch, entry["sheet_title"]]))
-            if label not in company_labels:
-                company_labels.append(label)
             booked = room["availability_state"] == "closed" and room["sale_confirmed"] is True
             price = ledger_rate(room)
             _append(detail, [day, company, branch, entry["sheet_title"], room["room"],
@@ -173,7 +173,7 @@ def add_confirmed_daily_report(wb, entries, day, protected=()):
         inferred = sum(f["inferred_available"] for f in facts)
         priced = sum(f["priced_reserved"] for f in facts)
         revenue = sum(f["revenue"] for f in facts) if not unknown and all(f["revenue"] is not None for f in facts) else None
-        _append(summary, [day, company, " · ".join(company_labels), total, sold, available,
+        _append(summary, [day, company, " · ".join(labels[company]), total, sold, available,
                           sold / total, priced, revenue, unknown, inferred], (7,), (9,))
     for ws in (summary, detail):
         ws.auto_filter.ref = ws.dimensions
@@ -184,7 +184,7 @@ def add_daily_report(wb, state, histories):
     day = report_day(state, entries, histories)
     dates = [day.isoformat(), (day + timedelta(days=1)).isoformat()] if day else [None, None]
     protected = {e["sheet_title"] for e in state["entries"]}
-    if any("selected_day_sales" in (entry.get("result") or {}) for entry in entries):
+    if any("selected_day_sales" in (entry.get("result") or {}) or observed_day_sales(entry, dates[0]) for entry in entries):
         add_confirmed_daily_report(wb, entries, dates[0], protected)
         return
     summary = _sheet(wb, "당일 업체 집계",

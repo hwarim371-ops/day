@@ -338,3 +338,23 @@ test("동일 예약 상품을 중복 등록한 두 업체는 확인된 예약 �
   assert.deepEqual(d.groups.map(g=>g.reserved).join(","),",,1");
   assert.equal(d.totals.reserved,1);assert.equal(d.totals.capacity,2);assert.equal(d.totals.reservationRate,.5);
 });
+
+test("저장한 원장과 같은 날짜·규칙으로 조회가 완료된 예약 0건만 재집계 대기를 해제한다", () => {
+  const e=make("740",["available","available"]), rooms=project(e), r=e.result, sales=r.selected_day_sales;
+  Object.assign(e,{rules_revision:"r3",review_recollection_pending:true,review_recollection_attempted:true,changed:true,pending_collection:true});
+  Object.assign(r,{stale:true,rules_revision:"r3",fingerprint:"saved-roster",review_recollection_token:"owner-save"});
+  Object.assign(sales,{count_basis:"registered_closure",unknown:0,inferred_available:2,
+    listing_source:{company_id:e.company_id,date:day,merchant_path:"/booking/3/bizes/740",
+      url:"https://m.booking.naver.com/booking/3/bizes/740/items?startDate=2026-12-05&endDate=2026-12-06&guests=2"}});
+  for (const room of rooms) room.status_basis="no_closure";
+  assert.equal(ctx.savedRecollectionDue(e,day),false);
+  const group=metrics([e]).groups[0];
+  assert.equal(group.reserved,0);assert.equal(group.capacity,2);assert.equal(group.reservationRate,0);assert.equal(group.revenue,0);
+  assert.equal(ctx.savedRecollectionDue(e,"2026-12-04"),true);
+  for (const changed of [{review_recollection_attempted:false},{rules_revision:"new"},
+    {result:{...r,review_recollection_token:""}},{result:{...r,superseded:true}},
+    {result:{...r,selected_day_sales:null}},{result:{...r,status:"오류: 연결 실패"}},
+    {result:{...r,selected_day_sales:{...sales,count_basis:"registered_partial"}}}]) {
+    assert.equal(ctx.savedRecollectionDue({...e,...changed},day),true);
+  }
+});

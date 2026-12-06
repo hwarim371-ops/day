@@ -318,6 +318,39 @@ class BookingSource(unittest.TestCase):
         (url, found), reads = self.check(current)
         self.assertEqual((url, reads, found["occupancy_evidence"]), (current["url"], 1, "verified"))
 
+    def test_direct_dated_listing_for_registered_product_without_a_booked_or_open_label(self):
+        from booking_selected_sales import selected_day_sales
+        current = listing(STORE, "storefront")
+        card, = current["roomCards"]
+        card.update(text=card["title"] + "\n네이버페이\n캠핑사이트, 기준 2인\n최소 1박",
+                    priceAmount=None, availabilityEvidence=False, reserved=False, statusLabels=[],
+                    availabilityState="unknown")
+        key = card["itemKey"]
+        collector = core.BrowserCollector(DAY, WORDS, False, 5, lambda _: None)
+        collector.status_only = True
+        collector.configure_stays({}, {}, {COMPANY: {key: [card["title"]]}}, {COMPANY: {key}})
+        with patch.object(collector, "_read_snapshot", return_value=current) as read:
+            _, snap = collector.get_snapshot(COMPANY)
+        read.assert_called_once()
+        self.assertFalse(snap.get("selectedSaleSource"))
+        source = snap["registeredRosterSource"]
+        self.assertEqual((source["url"], source["company_id"], source["date"]), (current["url"], COMPANY, DAY.isoformat()))
+        self.assertEqual(core.status_snapshot(snap)["registeredRosterSource"], source)
+        result = selected_day_sales([card["title"]], snap, [], DAY, company_id=COMPANY,
+                                    bindings={core.normalize_name(card["title"]): key}, registered_roster=True)
+        self.assertEqual((result["total"], result["reserved"], result["available"], result["revenue"]), (1, 0, 1, 0))
+        self.assertEqual(result["rooms"][0]["status_basis"], "no_closure")
+        self.assertIsNone(selected_day_sales([], snap, [], DAY, company_id=COMPANY, allow_new=True))
+        for change in ({"availabilityNotice": "closed"}, {"availabilityNotice": "cutoff"},
+                       {"listingStable": False}, {"placeLinks": [PLACE + "9/home"]}, {"roomCards": []},
+                       {"selectedStayText": "11.18.(수) ~ 11.19.(목), 1박"}):
+            collector._snapshots.clear()
+            with self.subTest(change=change), patch.object(collector, "_read_snapshot", return_value={**current, **change}):
+                _, rejected = collector.get_snapshot(COMPANY)
+                self.assertNotIn("registeredRosterSource", rejected)
+                self.assertIsNone(selected_day_sales([card["title"]], rejected, [], DAY, company_id=COMPANY,
+                                                     registered_roster=True))
+
     def test_historical_storefront_needs_current_place_backlink_and_bound_item(self):
         home = view([], url=PLACE + "/home", roomEvidenceFiltered=True)
         current = listing(STORE, "storefront", placeLinks=[PLACE + "/home"])

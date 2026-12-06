@@ -201,6 +201,26 @@ class CloudTests(unittest.TestCase):
             self.manager.apply({'revision': state['revision'], 'edits': edits})
         self.assertEqual(before, self.manager.store.db.read_bytes())
 
+    def test_replayed_zero_is_visible_without_replacing_original_observations(self):
+        state = self.manager.state()
+        entry = state["entries"][0]
+        key, day = entry["key"], "2026-08-01"
+        stored = {"date": day, "selected_day_sales": None, "occupancy_evidence": "unknown"}
+        self.manager.data["history_reviews"][key] = {day: stored.copy()}
+        projected = {"date": day, "registered": 2, "total": 2, "reserved": 0, "available": 2, "unknown": 0,
+                     "inferred_available": 0, "added": 0, "priced_reserved": 0, "revenue": 0,
+                     "price_basis": "ledger", "count_basis": "registered_closure"}
+        entry["result"] = {"date": day, "checked_at": day + "T22:00:00", "registered_sales_replayed": True,
+                           "selected_day_sales": projected, "status": "정상", "occupancy_evidence": "verified"}
+        with patch.object(self.manager, "state", return_value=state), ZipFile(io.BytesIO(pack(self.manager))) as bundle:
+            saved = json.loads(bundle.read("workspace.json"))
+            history = json.loads(bundle.read("history.json"))
+            published = json.loads(bundle.read("state.json"))
+        self.assertEqual(saved["history_reviews"][key][day], stored)
+        point = next(row for row in history[key] if row["date"] == day)
+        self.assertIsNone(point["selected_day_sales"])
+        self.assertEqual(published["entries"][0]["result"]["selected_day_sales"]["revenue"], 0)
+
     def test_parser_upgrade_excludes_unverified_current_totals_but_keeps_originals(self):
         from booking_business import workbook_bytes
         row = self.manager.state()['entries'][2]

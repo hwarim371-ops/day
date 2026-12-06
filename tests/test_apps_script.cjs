@@ -980,6 +980,44 @@ function legacyClosedSource() {
     checkin_date:day,roomCards:cards}};
   return {entry,catalog,cards,checks};
 }
+test('a saved stable dated list can restore unmarked registered rooms without changing the source', () => {
+  const h=harness(), day='2026-12-06', next='2026-12-07', owner='37755291';
+  const key='b'.repeat(20), checked=day+'T21:01:03', merchant='/booking/3/bizes/870502';
+  const job={id:'saved',kind:'collect',state:'issues',date:day,total:1,completed:1,result_saved:true,
+    started_at:day+'T21:00:00',finished_at:day+'T21:10:00'};
+  function project(change) {
+    const item=merchant+'/items/4951886', id='product:'+item;
+    const url='https://m.booking.naver.com'+item+'?startDate='+day+'&endDate='+next;
+    const card={schemaVersion:3,unitEvidence:true,overnightEvidence:true,itemKey:id,itemUrl:url,title:'오페라 1',
+      text:'오페라 1\n글램핑, 기준 2인\n최소 1박',availabilityState:'unknown',statusLabels:[]};
+    const check={room:card.title,matched:false,identity_item_key:id,source_url:url,availability_state:'unknown'};
+    const snap={checkin_date:day,occupancy_evidence:'verified',strictRoomCards:true,listingStable:true,roomCards:[card],
+      selectedSaleSource:{company_id:owner,merchant_path:merchant,date:day,url:'https://m.place.naver.com/accommodation/'+owner+
+        '/room?level=top&guest=2&checkin=20261206&checkout=20261207'}};
+    const result={status:'객실명 매칭 실패',date:day,checked_at:checked,selected_day_sales:null,stale:true,
+      fingerprint:'fp',rules_revision:'rules',review_recollection_token:'token',room_checks:[check]};
+    const entry={key,company_id:owner,rules_revision:'rules',review_recollection_pending:true,review_recollection_attempted:true,
+      review_identity_attempted:true,rooms:[card.title],result,item_groups:{room:[{itemKey:id,mode:'include'}]}};
+    const state={entries:[entry],job,jobs:[job]}, work={jobs:[job],results:{[key]:{...result}},room_bindings:{[key]:{'오페라1':id}},
+      dated_sources:{[owner]:{checked_at:checked,snapshot:snap}}};
+    if (change) change({card,check,snap,entry,work,owner,key});
+    const text=JSON.stringify(work), file=h.files.get(h.context.current_().files['workspace.json']);
+    file.setContent(text);
+    h.context.restoreLegacyBookingLabels_(state,file.id,job);
+    assert.equal(file.getBlob().getDataAsString('UTF-8'),text);
+    return entry.result.selected_day_sales;
+  }
+  const ok=project(); assert.equal(ok.reserved,0);assert.equal(ok.total,1);assert.equal(ok.inferred_available,1);assert.equal(ok.revenue,0);
+  for (const mutate of [
+    f=>f.snap.roomCards=[], f=>f.snap.listingStable=false, f=>f.snap.availabilityNotice='cutoff',
+    f=>f.snap.occupancy_evidence='unknown', f=>f.snap.selectedSaleSource.date=next, f=>f.snap.selectedSaleSource.company_id='37755292',
+    f=>f.snap.roomCards.push({...f.card,itemKey:'product:/booking/3/bizes/99999/items/1'}), f=>f.card.bookingDisabled=true,
+    f=>f.card.statusLabels=['휴무'], f=>f.card.text+='\n최소 2박', f=>f.work.results[key].fingerprint='different',
+    f=>f.work.results[key].review_recollection_token='older', f=>f.entry.review_recollection_attempted=false,
+    f=>f.entry.result.status='오류: 접속 차단', f=>f.work.dated_sources[owner].checked_at=day+'T20:00:00',
+    f=>f.work.room_bindings[key]={}, f=>f.check.source_url=f.check.source_url.replace(day,'2026-12-05')
+  ]) assert.equal(project(mutate),null,String(mutate));
+});
 test('selected-day legacy close proofs hydrate from the same manifest once and leave saved prices and source files unchanged', () => {
   const h=harness(), manifest=h.context.current_(), id=h.props.get('CURRENT_MANIFEST_ID');
   const f=legacyClosedSource();

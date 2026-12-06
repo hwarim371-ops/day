@@ -360,6 +360,9 @@ function rawAvailabilityOnly(e) {
 function status(e) {
   if (e.archived) return ["삭제됨", ""];
   if (pendingCollection(e)) return ["저장 완료 · 재수집 대기", "warn"];
+  if (completedRosterRead(e) && e.result.date === $("#checkin").value) {
+    return [e.result.selected_day_sales.reserved === 0 ? "전체 예약 가능" : "예약 확인 완료","ok"];
+  }
   if (e.result?.status.startsWith("오류")) return ["수집 접속 오류", "error"];
   if (e.result?.missing > 0 && !e.result.superseded && !confirmedClosure(e)) return [`객실 ${e.result.missing}개 미확인`, "warn"];
   if (e.proposal?.changed && needsAttention(e))
@@ -381,14 +384,34 @@ function status(e) {
   if (e.result.date !== $("#checkin").value) return ["이전 날짜", ""];
   return ["정상", "ok"];
 }
+function completedRosterRead(e) {
+  const r = e.result, sales = r?.selected_day_sales;
+  if (sales?.count_basis !== "registered_closure" || sales.unknown !== 0 || !sales.registered ||
+      sales.registered !== sales.total || typeof deskSelectedRooms !== "function") return false;
+  const rows = deskSelectedRooms(e,r.date);
+  return rows?.length === sales.registered && rows.every(row => row.availability_state !== "unknown");
+}
+function savedRecollectionDue(e, selection) {
+  if (e.review_recollection_pending !== true) return false;
+  const r = e.result;
+  // The backend sets attempted only for the currently saved fingerprint, parser, rules and edit token.
+  const day = selection || (typeof $ === "function" && $("#checkin")?.value) || r?.date;
+  const confirmedAttempt = e.review_recollection_attempted === true && r?.date === day && !r?.superseded &&
+    !!r?.review_recollection_token && !!r.fingerprint && !!e.rules_revision && r.rules_revision === e.rules_revision;
+  return !(confirmedAttempt && completedRosterRead(e));
+}
 function pendingCollection(e) {
-  return e.review_recollection_pending === true || (e.pending_collection ?? (!!e.changed && (!e.result || !!e.result.superseded)));
+  if (e.review_recollection_pending === true) return savedRecollectionDue(e);
+  return e.pending_collection ?? (!!e.changed && (!e.result || !!e.result.superseded));
 }
 function roomTypeObservation(r) {
   return r?.occupancy_scope === "room_type" && r.inventory_verified === true && r.occupancy_evidence === "unknown" && r.missing === 0;
 }
 function reviewKind(e) {
   if (e.archived) return null;
+  if (e.result?.selected_day_sales?.reserved === 0 && completedRosterRead(e) && !e.proposal?.changed && !e.proposal?.error &&
+      !e.proposal?.added?.length && !e.proposal?.review?.length && !e.proposal?.manual_new_review &&
+      !Object.keys(e.result.group_offer_reviews || {}).length) return null;
   if (e.result && !confirmedClosure(e) && (e.result.counting_eligible === undefined || e.result.pricing_verified === undefined)) return "source";
   if (e.review_kind !== undefined) {
     return ["inventory", "source"].includes(e.review_kind) ? e.review_kind : e.result && !confirmedClosure(e) && (e.result.counting_eligible === false || (e.result.price_basis !== "ledger" && e.result.pricing_verified === false)) ? "source" : null;
@@ -418,7 +441,7 @@ function visibleEntries() {
     .filter((e) => (filter === "archived" ? e.archived : !e.archived))
     .filter((e) =>
       filter === "rooms"
-        ? (needsAttention(e) || e.review_recollection_pending === true) && needsRoomReview(e)
+        ? (needsAttention(e) || savedRecollectionDue(e)) && needsRoomReview(e)
         : filter === "issue"
         ? needsAttention(e)
         : filter === "changed"
@@ -551,7 +574,7 @@ async function refresh(force = false) {
     );
     $("#connection").dataset.status = data.preview ? "preview" : "ok";
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.23.0" + (data.version && !data.preview ? " · 수집기 " + data.version : "");
+    $("#version").textContent = "화면 2.23.1" + (data.version && !data.preview ? " · 수집기 " + data.version : "");
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -1977,7 +2000,7 @@ function openReviewApproval(entry, decisions, revision, rulesRevision) {
   renderPreview();
 }
 function reviewStage(e) {
-  if (e.review_recollection_pending === true) return "saved";
+  if (savedRecollectionDue(e)) return "saved";
   return ["inventory", "pricing", "availability", "source"].includes(e.review_reason_type)
     ? e.review_reason_type : reviewKind(e) || "inventory";
 }
@@ -2027,7 +2050,7 @@ function reviewDiagnosis(e) {
 }
 function reviewAction(e) {
   const r = e.result || {}, p = e.proposal || {};
-  if (e.review_recollection_pending === true) return {title: e.review_recollection_attempted ? "재집계 확인 실패 · 통계 제외 유지" : "DB 저장 완료 · 재집계 전까지 통계 제외", action: `${e.review_recollection_attempted ? `남은 문제: ${r.status || p.review_reason || p.error || "수집 결과 확인 필요"}. ` : ""}객실과 금액을 더 수정할 수 있습니다. 점검을 마치면 ‘수정 저장한 캠핑장’으로 일괄 재집계하세요.`};
+  if (savedRecollectionDue(e)) return {title: e.review_recollection_attempted ? "재집계 확인 실패 · 통계 제외 유지" : "DB 저장 완료 · 재집계 전까지 통계 제외", action: `${e.review_recollection_attempted ? `남은 문제: ${r.status || p.review_reason || p.error || "수집 결과 확인 필요"}. ` : ""}객실과 금액을 더 수정할 수 있습니다. 점검을 마치면 ‘수정 저장한 캠핑장’으로 일괄 재집계하세요.`};
   if (reviewKind(e) !== "source") return {title: "객실 정보 확인 필요 · 통계 제외", action: "예약 사이트의 개별 객실 수와 금액을 확인한 뒤 DB를 수정·저장하세요."};
   if (r.counting_eligible === undefined || r.pricing_verified === undefined) return {title: "객실·금액 재검증 필요 · 통계 제외", action: "이전 수집 기록에는 개별 객실·금액 검증 결과가 없습니다. 전체 수집 후 남는 오류를 점검하세요."};
   const reason = r.status && r.status !== "정상" ? r.status : p.review_reason || p.error || "예약 상태를 확인하지 못했습니다.";
@@ -2111,7 +2134,7 @@ function renderChanges() {
   updateReviewControls();
 }
 function reviewEntries() {
-  return (data?.entries || []).filter(e => !e.archived && (needsAttention(e) || e.review_recollection_pending === true || reviewDrafts.has(e.key)));
+  return (data?.entries || []).filter(e => !e.archived && (needsAttention(e) || savedRecollectionDue(e) || reviewDrafts.has(e.key)));
 }
 function proposalReady(e) {
   const p = e.proposal;
@@ -2134,7 +2157,7 @@ let reviewCollectionStarting = false, reviewSaving = false;
 function reviewBatchKeys(scope = $("#batchCollectScope").value) {
   if (scope === "selected") return visibleReviews().filter(e => reviewSelected.has(e.key)).map(e => e.key);
   const targets = data.entries.filter(e => !e.archived &&
-    (e.review_recollection_pending === true || (scope === "all" && needsAttention(e))));
+    (savedRecollectionDue(e) || (scope === "all" && needsAttention(e))));
   return [...new Set(targets.map(e => e.key))];
 }
 async function recollectReviews(keys, batchScope) {

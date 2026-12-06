@@ -65,7 +65,11 @@ def pack(manager):
     # Carry published exclusions across workers, including saved edits with no
     # new observation yet. Verified retries clear their own dates on collection.
     catalog_only = manager.job.get("kind") == "catalog"
-    for entry in (() if catalog_only else state["entries"]):
+    # Source replay belongs to the view. Do not write it back as a fresh dated
+    # observation or replace the original history marker on a later worker.
+    observed_entries = [] if catalog_only else [
+        entry for entry in state["entries"] if not (entry.get("result") or {}).get("registered_sales_replayed")]
+    for entry in observed_entries:
         marker = history_review_marker(entry)
         if marker:
             manager.data["history_reviews"].setdefault(entry["key"], {})[marker["date"]] = marker
@@ -86,7 +90,7 @@ def pack(manager):
     if catalog_only and original_history.is_file():
         history_bytes = original_history.read_bytes()
     else:
-        history = reviewed_histories(manager.histories(), [] if catalog_only else state["entries"])
+        history = reviewed_histories(manager.histories(), observed_entries)
         history_bytes = json.dumps(history, ensure_ascii=False).encode("utf-8")
     viewer_state = {**state, "entries": [legacy_viewer_entry(row, state["parser_version"]) for row in state["entries"]]}
     values = {

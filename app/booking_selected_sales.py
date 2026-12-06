@@ -142,7 +142,7 @@ def _list_source(snapshot, checks, day, owner):
                 and classify(card)[0] == "room"]
     if not products or not all(dated_item_url(card.get("itemUrl"), item_key(card), day) for card in products):
         return None
-    source = snapshot.get("selectedSaleSource")
+    source = snapshot.get("registeredRosterSource") or snapshot.get("selectedSaleSource")
     if valid_roster_source(source, day, owner) and source["merchant_path"] == merchant and (
             not snapshot.get("url") or snapshot["url"] == source["url"]):
         return source
@@ -330,6 +330,52 @@ def selected_day_sales(rooms, snapshot, checks, day, *, rules=None, allow_new=Tr
     if fact and registered_roster and fact["unknown"]:
         known = {normalize(row["room"]) for row in rows}
         fact["unknown_rooms"] = [name for name in rooms if normalize(name) not in known]
+    return fact
+
+
+def replay_registered_sales(rooms, observation, source_record, *, company_id, rules, bindings):
+    """Interpret only the complete dated listing saved with this very observation."""
+    previous = observation.get("selected_day_sales")
+    if (not isinstance(source_record, dict) or previous is not None and (not isinstance(previous, dict) or previous.get("count_basis"))
+            or not observation.get("checked_at") or source_record.get("checked_at") != observation["checked_at"]
+            or observation.get("superseded") or observation.get("legacy") or observation.get("parser_stale_only")
+            or observation.get("occupancy_evidence") == "closed" or observation.get("occupancy_scope") == "room_type"
+            or not observation.get("identity_inventory_verified") or observation.get("group_offer_reviews")
+            or observation.get("db_count") != len(rooms)):
+        return None
+    try:
+        day = date.fromisoformat(observation["date"])
+    except (KeyError, ValueError, TypeError):
+        return None
+    snapshot = source_record.get("snapshot")
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("roomCards"), list):
+        return None
+    if not all(isinstance(card, dict) for card in snapshot["roomCards"]):
+        return None
+    checks = observation.get("room_checks") or []
+    omitted = set(observation.get("excluded_group_offers") or {}) | set(observation.get("duplicate_rate_plans") or {})
+    registered = [name for name in rooms if name not in omitted]
+    source = snapshot.get("registeredRosterSource") or snapshot.get("selectedSaleSource")
+    if (day == date.max or snapshot.get("checkin_date") != day.isoformat() or not valid_roster_source(source, day, company_id)
+            or not isinstance(checks, list) or not checks or not all(isinstance(check, dict) and isinstance(check.get("room"), str) for check in checks)
+            or {check.get("room") for check in checks} != set(registered)):
+        return None
+    # Never reinterpret a genuinely missing site, split assignment, permission
+    # failure or newer roster as a historical zero. An archived daily receipt is
+    # sufficient when each registered identity is present on the original page.
+    card_ids = Counter(item_key(card) for card in snapshot.get("roomCards") or [])
+    identities = [check.get("identity_item_key") for check in checks]
+    if (len(identities) != len(registered) or not all(isinstance(identity, str) for identity in identities)
+            or len(set(identities)) != len(registered)
+            or any(card_ids[identity] != 1 or not dated_item_url(check.get("source_url"), identity, day)
+                   or BOOKING_ITEM.fullmatch(identity)[1] != source["merchant_path"]
+                   for identity, check in zip(identities, checks))):
+        return None
+    fact = selected_day_sales(registered, snapshot, checks, day, registered_roster=True,
+                              company_id=company_id, rules=rules, bindings=bindings)
+    if (not fact or fact.get("count_basis") != "registered_closure" or fact["unknown"]
+            or fact["registered"] != len(registered) or any(not row.get("item_key") for row in fact["rooms"])):
+        return None
     return fact
 
 

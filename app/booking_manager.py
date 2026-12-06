@@ -48,10 +48,10 @@ from room_stays import booking_closed_label
 from booking_group_matches import annotate_group_matches, ingest_group_catalogs
 from booking_pricing import apply_catalog_rates, PRICE_ISSUE_LABELS, only_price_changed, pending_detail_reads
 from booking_schedule import dated_zone_offers
-from booking_selected_sales import selected_day_sales
+from booking_selected_sales import replay_registered_sales, selected_day_sales
 from booking_business import POLICY, assess, desk_history, expected_room_count, valid_counts, valid_day, history_review_marker, observed_day_sales, recover_history_reviews, reviewed_histories, unique_dated_entries
 
-VERSION = "2.23.0"
+VERSION = "2.23.1"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -394,6 +394,16 @@ class Manager:
                 if (result and not pending and not db_stale and key not in archived and e.excel_row not in overlapping
                         and not (proposal or {}).get("changed") and not any(grouped_room_inventory(r) for r in e.rooms)):
                     restore_booking_labels(result, self.data["dated_sources"].get(e.company_id, catalog), expected_room_count(e.rooms, result))
+                if (result and attempted and key not in archived and e.company_id not in held_companies
+                        and e.excel_row not in overlapping and (not pending or review_attempted)
+                        and not (proposal or {}).get("changed") and not (proposal or {}).get("error")):
+                    replayed = replay_registered_sales(e.rooms, result, self.data["dated_sources"].get(e.company_id),
+                        company_id=e.company_id, rules=self.rules(e.company_id), bindings=self.catalog_bindings(e))
+                    if replayed:
+                        result.update(selected_day_sales=replayed, registered_sales_replayed=True,
+                                      source_status=result.get("source_status") or result["status"], status="정상")
+                        if proposal and proposal.get("collection_review"):
+                            proposal = {**proposal, "collection_review": False}
                 groups = partition(catalog["snapshot"], self.rules(e.company_id)) if catalog else {}
                 manual = self.manual_rooms(e)
                 proposal = review_proposal(proposal, e.rooms, manual=manual, excluded=groups.get("excluded", []))
@@ -1236,6 +1246,7 @@ class Manager:
                                 sources[e.company_id] = {"snapshot": {
                                     "roomCards": snapshot["roomCards"], "strictRoomCards": True,
                                     "selectedSaleSource": snapshot.get("selectedSaleSource"),
+                                    **({"registeredRosterSource": snapshot["registeredRosterSource"]} if snapshot.get("registeredRosterSource") else {}),
                                     "listingStable": snapshot.get("listingStable"), "occupancy_evidence": snapshot.get("occupancy_evidence"),
                                     "checkin_date": checkin.isoformat() if snapshot.get("occupancy_evidence") == "verified" else None
                                 }, "checked_at": checked_at}

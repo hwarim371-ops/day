@@ -1447,7 +1447,7 @@ def status_snapshot(snapshot):
             kept["stayMembers"] = [status_card(member) for member in card["stayMembers"]]
         return kept
 
-    return {**{key: snapshot[key] for key in ("url", "selectedSaleSource", "listingStable",
+    return {**{key: snapshot[key] for key in ("url", "selectedSaleSource", "registeredRosterSource", "listingStable",
                 "strictRoomCards", "occupancy_evidence", "checkin_date") if key in snapshot},
             "roomCards": [status_card(card) for card in snapshot.get("roomCards", [])]}
 
@@ -1727,6 +1727,11 @@ class BrowserCollector:
                     return direct_page["url"], direct_page
                 if (dated_sale_listing(direct_page, company_id, known_merchants, self.checkin, nights, trusted_ids, known_merchants, self._shared_businesses)
                         and any(item_key(card) in trusted_ids for card in direct_page["roomCards"])):
+                    if self.status_only and nights == 1:
+                        # This exact dated merchant and an independently saved product ID
+                        # prove the current registered roster's source without a Place backlink.
+                        direct_page = {**direct_page, "registeredRosterSource": {"company_id": company_id,
+                            "merchant_path": merchant, "date": self.checkin.isoformat(), "url": direct_page["url"]}}
                     return direct_page["url"], direct_page
 
         tried_merchant = bool(attempted)
@@ -2483,7 +2488,11 @@ def analyze_entry_snapshot(entry: DbEntry, snapshot: dict, status_words: list[st
         status = "DB 객실 없음"
     elif matched_count == 0:
         status_occurrences = snapshot.get("statusOccurrences") or 0
-        status = f"객실명 매칭 실패, DB후보 {len(detected_rooms)}개, 상태문구 {status_occurrences}회 발견"
+        missing_state = sum(match.evidence == "예약 상태 미확인" for match in matches)
+        if missing_state == db_count:
+            status = f"등록 객실 {db_count}개 목록에 표시 · 개별 예약 상태 표시 미확인"
+        else:
+            status = f"객실명 매칭 실패, DB후보 {len(detected_rooms)}개, 상태문구 {status_occurrences}회 발견"
     elif len(matched_ids) != len(set(matched_ids)):
         status = "같은 화면 상품에 여러 객실명이 매칭됨 · 중복 집계 확인 필요"
     elif missing:

@@ -1,10 +1,11 @@
+from copy import deepcopy
 import sys
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
-from booking_selected_sales import selected_day_sales, valid_roster_room, valid_roster_source
+from booking_selected_sales import replay_registered_sales, selected_day_sales, valid_roster_room, valid_roster_source
 from booking_pricing import pending_detail_reads
 from test_booking_schedule import OFFER, card, listing
 
@@ -32,6 +33,46 @@ def sales(cards, checks, rooms=None, **options):
 
 
 class SelectedDaySalesTests(unittest.TestCase):
+    def test_same_observation_replays_sold_and_unlabelled_registered_products(self):
+        camps = [("2006952871", ["A동(가야산뷰)", "B동(논/산/하천 뷰)"], set()),
+                 ("37755291", [f"{section} {i}" for section in ("오페라", "숲속 카바나") for i in (1, 2, 3)], set()),
+                 ("1267763026", ["햇빛동", "불빛동", "물빛동", "별빛동", "달빛동"], {1, 3})]
+        for owner, rooms, booked in camps:
+            proof = {"company_id": owner, "date": DAY.isoformat(), "merchant_path": "/booking/3/bizes/123",
+                     "url": f"https://m.place.naver.com/accommodation/{owner}/room?checkin=20261206&checkout=20261207&level=top"}
+            cards = [source(room, i, booked=i in booked) for i, room in enumerate(rooms)]
+            for i, card in enumerate(cards):
+                if i not in booked:
+                    card.update(text=card["title"] + "\n네이버페이\n일반객실 · 기준 2인",
+                                availabilityEvidence=False, availabilityState="unknown", statusLabels=[])
+            checks = [{**receipt(card), "matched": i in booked} for i, card in enumerate(cards)]
+            checked = "2026-12-06T21:08:15"
+            obs = {"date": DAY.isoformat(), "checked_at": checked, "db_count": len(rooms), "selected_day_sales": None,
+                   "identity_inventory_verified": True, "room_checks": checks}
+            snap = {**listing(cards), "checkin_date": DAY.isoformat(), "selectedSaleSource": proof, "url": proof["url"]}
+            record = {"checked_at": checked, "snapshot": snap}
+            def tally(stored=obs, evidence=record):
+                return replay_registered_sales(rooms, stored, evidence, company_id=owner, rules={}, bindings={})
+            before = deepcopy((obs, record))
+            with self.subTest(owner=owner):
+                fact = tally()
+                self.assertEqual((fact["total"], fact["reserved"], fact["available"], fact["unknown"]),
+                                 (len(rooms), len(booked), len(rooms) - len(booked), 0))
+                self.assertEqual(fact["revenue"], None if booked else 0)
+                self.assertEqual(fact["inferred_available"], len(rooms) - len(booked))
+                self.assertEqual(fact["listing_source"], proof)
+                self.assertTrue(all(row["item_key"] for row in fact["rooms"]))
+                self.assertEqual((obs, record), before)
+            for change in ({"listingStable": False}, {"availabilityNotice": "cutoff"}, {"availabilityNotice": "closed"},
+                           {"roomCards": cards[1:]}, {"roomCards": cards + cards[:1]}, {"roomCards": []},
+                           {"selectedSaleSource": {**proof, "company_id": "9"}}, {"checkin_date": "2026-12-05"}):
+                with self.subTest(change=change):
+                    self.assertIsNone(tally(evidence={**record, "snapshot": {**snap, **change}}))
+            self.assertIsNone(tally(evidence={**record, "checked_at": "2026-12-06T21:08:16"}))
+            for flags in ({"superseded": True}, {"group_offer_reviews": {"대관": True}},
+                          {"identity_inventory_verified": False}, {"db_count": len(rooms) + 1}):
+                self.assertIsNone(tally(stored={**obs, **flags}))
+
     def test_dated_partial_units_exclude_buyout_and_use_only_the_saved_rate(self):
         names = ["너른. B5", "너른. B6", "길쭉. [STAY & CAMP]", "널찍. [STAY & CAMP]",
                  "품은. C [프라이빗 단독 구역]", "우뚝. D [프라이빗 단독 구역]", OFFER]

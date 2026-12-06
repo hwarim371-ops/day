@@ -7,7 +7,7 @@ from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Font, PatternFill
 from booking_pricing import PRICE_SOURCE_LABELS, ledger_rate, pending_detail_reads
 from booking_business import (entry_counting_blocked, normalize_history, observed_day_sales, percent_number_format,
-                              registered_section_size, reviewed_histories, selected_sales_summary, unique_dated_entries, valid_counts, valid_day)
+                              historical_zero_sales, registered_section_size, reviewed_histories, selected_sales_summary, unique_dated_entries, valid_counts, valid_day)
 
 MARK = "camping-insights:company-report:"
 
@@ -195,8 +195,9 @@ def add_company_views(wb, state, histories):
     for e in unique_dated_entries(state["entries"]):
         if not e.get("archived"):
             groups[e.get("company_id") or e["key"]].append(e)
-    confirmed_columns = (any("selected_day_sales" in (e.get("result") or {}) for e in state["entries"])
-                         or any("selected_day_sales" in row for rows in histories.values() for row in rows))
+    confirmed_columns = (any("selected_day_sales" in (e.get("result") or {}) for entries in groups.values() for e in entries)
+                         or any("selected_day_sales" in row or historical_zero_sales(row, row.get("date"))
+                                for rows in histories.values() for row in rows))
     header = ["체크인", "업체번호", "업체 / 대표 분류", "구분", "객실 분류", "확인 분류", "등록 분류",
               "원본 마감", "원본 객실", "원본 가동률", "원본 예상매출", "원본 금액확인",
               "보정 마감", "영업 객실", "보정 가동률", "보정 예상매출", "보정 금액확인", "관측 범위",
@@ -251,7 +252,7 @@ def add_company_views(wb, state, histories):
                 raw[3] = adjusted[3] = None
             facts = [r["reservation_fact"] for r in rows if r.get("reservation_fact")
                      and r.get("occupancy_evidence") != "closed" and not r.get("review_recollection_pending")]
-            chosen = [fact for row in rows if (fact := selected_sales_summary(row.get("selected_day_sales"), d))]
+            chosen = [fact for row in rows if (fact := selected_sales_summary(row.get("selected_day_sales"), d) or historical_zero_sales(row, d))]
             confirmed = [None, None, None]
             amount, priced = None, None
             can_project = len(chosen) + closed == count or current_roster is not None
@@ -304,7 +305,7 @@ def add_company_views(wb, state, histories):
                     and not r.get("superseded") and (not r.get("stale") or r.get("booking_labels_revalidated"))):
                 observation = {"occupancy_evidence": "unknown", "reservation_fact": r["reservation_fact"]}
             selected_sales = observed_day_sales(e, day)
-            if "selected_day_sales" in r:
+            if selected_sales or "selected_day_sales" in r:
                 observation = {**(observation or {"occupancy_evidence": "unknown"}), "selected_day_sales": selected_sales}
             sections.append((e["sheet_title"], [observation] if observation and r.get("date") == day else []))
             booked = set(r.get("reserved_rooms") or [])
