@@ -5,7 +5,9 @@ from datetime import date, timedelta
 
 from openpyxl.comments import Comment
 
-from booking_business import observed_day_sales, registered_section_size, unique_dated_entries, valid_day
+from booking_business import (confirmed_booking_subtotal, observed_day_sales, registered_section_size,
+                              selected_sales_summary, uncounted_dated_offers, unique_dated_entries, valid_day)
+from booking_selected_sales import valid_roster_source
 from booking_detail import dated_item_url
 from booking_pricing import PRICE_SOURCE_LABELS, ledger_rate
 from company_report import _append, _sheet
@@ -123,34 +125,58 @@ def observed_product(entry, name, result, checks, day, parser_version, has_histo
     return product
 
 
-def add_confirmed_daily_report(wb, entries, day, protected=()):
+def add_confirmed_daily_report(wb, entries, day, protected=(), *, histories=None, today=None):
     """One row per verified physical site, with company rates using the same rows."""
     summary = _sheet(wb, "당일 업체 집계",
                      ["체크인", "업체 ID", "캠핑장", "등록 사이트", "예약 완료", "예약 가능", "예약률·가동률",
-                      "단가 확인 예약 자리", "예상매출(원)", "일부 조회 미확인", "마감 표시 없음"],
-                     [16, 18, 54, 16, 15, 15, 23, 23, 26, 21, 20], protected)
+                      "단가 확인 예약 자리", "예상매출(원)", "일부 조회 미확인", "마감 표시 없음", "확인 예약분 소계(원)", "집계 범위"],
+                     [16, 18, 54, 16, 15, 15, 23, 23, 26, 21, 20, 24, 36], protected)
     detail = _sheet(wb, "당일 객실 근거",
                     ["체크인", "업체 ID", "캠핑장", "분류", "확인한 사이트·객실", "예약 상태", "적용 단가(원)",
                      "단가 근거", "예약 예상매출(원)", "확인 시각", "해당 날짜 예약 원본", "원장 등록"],
                     [16, 18, 32, 30, 52, 16, 21, 26, 24, 25, 27, 16], protected)
     summary["G1"].comment = Comment("예약 완료 확인 수 ÷ 해당 날짜의 등록 사이트 수. 일부 조회는 확인된 예약만 포함합니다.", "Camping Insights")
-    summary["I1"].comment = Comment("예약 완료 자리의 적용 단가 합계입니다. 단가가 없는 예약이 하나라도 있으면 공란입니다.", "Camping Insights")
+    summary["I1"].comment = Comment("등록 사이트의 예약 상태와 예약 완료 자리의 원장 단가를 모두 확인한 경우의 예상매출입니다.", "Camping Insights")
+    summary["L1"].comment = Comment("확인된 예약의 원장 단가 합계입니다. 확인된 예약 중 단가가 하나라도 누락되면 공란입니다.", "Camping Insights")
     groups = defaultdict(list)
     totals = {}
     labels = defaultdict(list)
     uncollected = Counter()
+    missing_denominators = set()
     for entry in unique_dated_entries(entries):
         if entry.get("held") or entry.get("archived"):
             continue
         company = str(entry.get("company_id") or entry["key"])
         fact = observed_day_sales(entry, day)
+        result = entry.get("result") or {}
+        detail_extras = uncounted_dated_offers(entry, day)
+        if fact:
+            for room in (result.get("selected_day_sales") or {}).get("unknown_rooms") or []:
+                detail_extras.setdefault(room, {"reason": "당일 상태 미확인", "label": "등록"})
+        for room, product in detail_extras.items():
+            url = product.get("source_url")
+            _append(detail, [day, company, entry.get("major") or entry["sheet_title"], entry["sheet_title"], room,
+                             product["reason"], product.get("price_amount"), PRICE_SOURCE_LABELS.get(product.get("price_source")),
+                             None, result["checked_at"], "원본 열기" if url else None, product["label"]], (), (7, 9))
+            if url:
+                cell = detail.cell(detail.max_row, 11)
+                cell.hyperlink, cell.style = url, "Hyperlink"
+        original_eligible = fact is not None
+        if not fact and today and today != day and result.get("date") != day:
+            stored = next((row for row in reversed((histories or {}).get(entry["key"], [])) if row.get("date") == day), {})
+            candidate = stored.get("selected_day_sales") or {}
+            if candidate and (not candidate.get("listing_source") or valid_roster_source(candidate["listing_source"], day, company)):
+                fact = selected_sales_summary(candidate, day)
+            if not fact and stored.get("occupancy_evidence") != "closed":
+                missing_denominators.add(company)
         if fact:
             label = " / ".join(dict.fromkeys([entry.get("major") or entry["sheet_title"], entry["sheet_title"]]))
             if label not in labels[company]:
                 labels[company].append(label)
-            groups[company].extend((entry, room) for room in entry["result"]["selected_day_sales"].get("rooms", []))
+            if original_eligible:
+                groups[company].extend((entry, room) for room in result["selected_day_sales"].get("rooms", []))
             totals.setdefault(company, []).append(fact)
-        else:
+        elif not today or today == day or result.get("date") == day:
             uncollected[company] += registered_section_size(entry, day)
     for company, facts in totals.items():
         included = groups[company]
@@ -162,6 +188,7 @@ def add_confirmed_daily_report(wb, entries, day, protected=()):
                              "예약 완료" if booked else "예약 가능 · 마감 표시 없음" if room.get("status_basis") == "no_closure" else "예약 가능", price,
                              PRICE_SOURCE_LABELS[room["price_source"]] if price is not None else None,
                              price if booked else 0, entry["result"]["checked_at"], "원본 열기",
+                             "통대관 · 한 팀" if room.get("sale_unit") == "exclusive_group" else
                              "등록" if room["registered"] else "당일 발견"], (), (7, 9))
             link = detail.cell(detail.max_row, 11)
             link.hyperlink = room["source_url"]
@@ -173,8 +200,14 @@ def add_confirmed_daily_report(wb, entries, day, protected=()):
         inferred = sum(f["inferred_available"] for f in facts)
         priced = sum(f["priced_reserved"] for f in facts)
         revenue = sum(f["revenue"] for f in facts) if not unknown and all(f["revenue"] is not None for f in facts) else None
-        _append(summary, [day, company, " · ".join(labels[company]), total, sold, available,
-                          sold / total, priced, revenue, unknown, inferred], (7,), (9,))
+        scope_unknown = any(f.get("physical_scope_unknown") for f in facts)
+        missing_denominator = company in missing_denominators or scope_unknown
+        coverage = ("통대관 포함 실물 분모 미확인" if scope_unknown else "당시 등록 분모 미확인" if missing_denominator
+                    else "일부 조회" if unknown else "전체 조회")
+        _append(summary, [day, company, " · ".join(labels[company]), None if missing_denominator else total, sold, available,
+                          None if missing_denominator else sold / total, priced, None if missing_denominator else revenue,
+                          None if missing_denominator else unknown, inferred, confirmed_booking_subtotal(facts, unknown or missing_denominator),
+                          coverage], (7,), (9, 12))
     for ws in (summary, detail):
         ws.auto_filter.ref = ws.dimensions
 
@@ -185,7 +218,7 @@ def add_daily_report(wb, state, histories):
     dates = [day.isoformat(), (day + timedelta(days=1)).isoformat()] if day else [None, None]
     protected = {e["sheet_title"] for e in state["entries"]}
     if any("selected_day_sales" in (entry.get("result") or {}) or observed_day_sales(entry, dates[0]) for entry in entries):
-        add_confirmed_daily_report(wb, entries, dates[0], protected)
+        add_confirmed_daily_report(wb, entries, dates[0], protected, histories=histories, today=state.get("today"))
         return
     summary = _sheet(wb, "당일 업체 집계",
                      ["체크인", "체크아웃", "업체 ID", "캠핑장·원장 분류", "총 등록명", "명시 제외", "예약가능 표시",

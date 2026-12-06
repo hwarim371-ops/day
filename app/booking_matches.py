@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 from booking_business import expected_room_count, valid_day
 from booking_detail import dated_item_url
 from booking_pricing import ledger_rate
+from booking_schedule import SCOPES
 from room_classifier import item_key, normalize, partition
 from room_stays import BOOKING_ITEM
 
@@ -33,6 +34,21 @@ def record_room_identities(checks, cards, snapshot):
         product = item_key(card)
         if name == normalize(card.get("title")) or bound == product:
             check["identity_item_key"] = product
+
+
+def _identity_checks(result):
+    """Only a source-verified, specifically bound whole-zone product adds an identity."""
+    checks = list(result.get("room_checks") or [])
+    for offer in result.get("exclusive_offers") or []:
+        if not isinstance(offer, dict):
+            continue
+        rule = SCOPES.get(offer.get("item_key"))
+        if (rule and offer.get("scope_source_url") == rule["source"] and offer.get("scope_verified_on") == rule["verified_on"]
+                and normalize(offer.get("room")) == normalize(rule["name"])
+                and offer.get("date") == result.get("date") and offer.get("checked_at") == result.get("checked_at")):
+            checks.append({"room": offer["room"], "identity_item_key": offer["item_key"],
+                           "source_url": offer.get("source_url"), "sale_unit": "exclusive_group"})
+    return checks
 
 
 def confirmed_reservation_fact(checks, day, expected):
@@ -70,7 +86,7 @@ def annotate_room_matches(entries):
         if expected_room_count(entry["rooms"], result) != len(names - excluded):
             excluded = set()
         expected = names - excluded
-        checks = result.get("room_checks") or []
+        checks = _identity_checks(result)
         reviewed_save = entry.get("review_recollection_pending") and (
             entry.get("review_recollection_attempted") or entry.get("review_identity_attempted"))
         # A parser upgrade can invalidate financial figures while the same dated
@@ -159,7 +175,7 @@ def dated_bindings(result):
     stamp = result.get("checked_at")
     if not day or day == date.max or not observed_at(stamp) or result.get("superseded"):
         return {}
-    checks = result.get("room_checks") or []
+    checks = _identity_checks(result)
     counts = Counter(normalize(c.get("room")) for c in checks)
     records = {}
     for check in checks:
@@ -167,6 +183,8 @@ def dated_bindings(result):
         identity = check.get("identity_item_key")
         if name and counts[name] == 1 and dated_item_url(check.get("source_url"), identity, day):
             records[name] = {"item_key": identity, "checked_at": stamp, "checkin": day.isoformat()}
+            if check.get("sale_unit"):
+                records[name]["sale_unit"] = check["sale_unit"]
     return records
 
 
@@ -252,7 +270,8 @@ def annotate_catalog_matches(entries, bindings, evidence, room_rules, inactive):
             candidates[room] = (identity, proof if proof.get("item_key") == identity else {})
         rows.append((entry, candidates, len(entry["rooms"]) - len(omitted), len(omitted)))
     for entry, candidates, expected, excluded in rows:
-        details = {room: {"item_key": identity, "source_checked_at": proof.get("checked_at"), "checkin": proof.get("checkin")}
+        details = {room: {"item_key": identity, "source_checked_at": proof.get("checked_at"), "checkin": proof.get("checkin"),
+                          **({"sale_unit": "exclusive_group"} if proof.get("sale_unit") == "exclusive_group" else {})}
                    for room, (identity, proof) in candidates.items() if owners[identity] == 1}
         seen = [p["source_checked_at"] for p in details.values() if observed_at(p["source_checked_at"])]
         matched = len(seen)

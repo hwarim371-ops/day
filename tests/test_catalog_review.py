@@ -113,6 +113,60 @@ class UndatedCatalog(unittest.TestCase):
                             {**match, "rooms": {**proof, rooms[0]: {**proof[rooms[0]], "source_checked_at": None}}}):
                 self.assertTrue(project_catalog_review({**active, "catalog_match": invalid})["needs_review"])
 
+    def test_group_product_settles_only_the_ledger_item_proven_by_the_same_dated_listing(self):
+        self.run_job([ValueError("예약 사이트가 날짜가 지정된 주소로 이동함")])
+        base = self.manager.state()["entries"][2]
+        rooms = ["캐빈3", "캐빈3,4"]
+        day, stamp = "2026-12-06", "2026-12-06T22:10:00"
+        merchant = "/booking/3/bizes/200"
+        entry = {**base, "room_authority": "manual", "rooms": rooms,
+                 "unit_prices": {rooms[0]: 190000, rooms[1]: 340000},
+                 "room_inventory": [{"room": rooms[1], "units": ["캐빈3", "캐빈4"]}]}
+        listing = {"company_id": entry["company_id"], "merchant_path": merchant, "date": day,
+                   "url": "https://m.booking.naver.com" + merchant + "/items?guests=2&startDate=2026-12-06&endDate=2026-12-07"}
+        key = "product:" + merchant + "/items/30"
+        offer = {"room": rooms[1], "item_key": key, "structure": "one_sale_product", "product_count": 1,
+                 "date": day, "checked_at": stamp, "source_url": "https://m.booking.naver.com" + key[8:] +
+                 "?startDate=2026-12-06&endDate=2026-12-07", "listing_url": listing["url"],
+                 "overlaps_registered": [rooms[0]], "physical_count": None, "counted": False,
+                 "availability_state": "unknown"}
+        result = {"date": day, "checked_at": stamp, "selected_day_sales": {"listing_source": listing},
+                  "grouped_sale_products": [offer]}
+        entry["result"] = result
+        original = copy.deepcopy(entry)
+        review = project_catalog_review(entry)
+        self.assertEqual((review["source_needs_review"], review["user_action_required"]), (True, False))
+        self.assertEqual(entry, original)
+        for offer_changes in ({"date": "2026-12-05"}, {"checked_at": stamp + "Z"}, {"overlaps_registered": []},
+                              {"structure": "unverified"}, {"product_count": 2}, {"product_count": True},
+                              {"physical_count": 2}, {"counted": True}, {"listing_url": ""}, {"item_key": key + "1"}):
+            with self.subTest(offer_changes=offer_changes):
+                altered = {**entry, "result": {**result, "grouped_sale_products": [{**offer, **offer_changes}]}}
+                self.assertTrue(project_catalog_review(altered)["needs_review"])
+        for blocked in ({"grouped_sale_products": []}, {"grouped_sale_products": [offer, offer]},
+                        {"superseded": True}, {"stale": True}, {"legacy": True}, {"group_offer_reviews": {rooms[0]: "수량 미확인"}},
+                        {"room_checks": [{"room": rooms[0], "identity_item_key": key}]},
+                        {"selected_day_sales": {"listing_source": {**listing, "company_id": "77777"}}}):
+            with self.subTest(blocked=blocked):
+                self.assertTrue(project_catalog_review({**entry, "result": {**result, **blocked}})["needs_review"])
+        for unsettled in ({"unit_prices": {rooms[0]: 190000}}, {"proposal": {"added": ["캐빈4"]}},
+                          {"room_inventory": entry["room_inventory"] + [{"room": rooms[0]}]}):
+            self.assertTrue(project_catalog_review({**entry, **unsettled})["needs_review"])
+
+    def test_resolved_exclusive_does_not_need_a_catalog_exception_or_weaken_real_conflicts(self):
+        self.run_job([ValueError("예약 사이트가 날짜가 지정된 주소로 이동함")])
+        entry = self.manager.state()["entries"][2]
+        rooms = entry["rooms"]
+        ids = {room: {"item_key": f"product:/booking/3/bizes/200/items/{i}",
+                      "source_checked_at": "2026-12-06T22:00:00"} for i, room in enumerate(rooms, 1)}
+        match = {"status": "matched", "expected": len(rooms), "matched": len(rooms), "rooms": ids}
+        result = {"exclusive_offers": [{"room": rooms[-1], "item_key": ids[rooms[-1]]["item_key"]}]}
+        entry.update(room_authority="auto", catalog_match=match, unit_prices={room: 120000 for room in rooms}, result=result)
+        self.assertFalse(project_catalog_review(entry)["needs_review"])
+        for changes in ({"unit_prices": {}}, {"result": {**result, "group_offer_reviews": {rooms[-1]: "미확인"}}},
+                        {"result": {**result, "room_checks": [{"room": rooms[-1], "identity_item_key": ids[rooms[0]]["item_key"]}]}}):
+            self.assertTrue(project_catalog_review({**entry, **changes})["needs_review"])
+
     def test_stored_catalog_high_can_complete_missing_rates_only_for_identical_official_rooms(self):
         rooms = self.entries[2].rooms
         self.run_job([ValueError("달력 또는 예약 날짜 입력에 실제 선택 날짜가 표시됨")])

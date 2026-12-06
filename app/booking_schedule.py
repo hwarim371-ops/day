@@ -13,6 +13,23 @@ WEEKDAY_OFFER = re.compile(r"(?:평일(?:\s*(?:에만|만|전용|한정))?|월\s
                            r"\s*(?:프라이빗\s*)?(?:(?:[a-z]\s*)?구역\s*)?(?:통\s*대관|전체\s*대관)\s*(?=$|[\])])", re.I)
 
 
+# Scope published by the operator on Camfit. The two ROOMs have no individual
+# identifiers in the buyout description. Do not assign them to named Stay & Camp
+# products from the listing simply because both descriptions mention ROOM.
+HOENGSEONG_A = "product:/booking/3/bizes/1681606/items/7960886"
+SCOPES = {
+    HOENGSEONG_A: {
+        "owner": "2081324391", "name": "우리끼리. A [평일 프라이빗 통대관]",
+        "verified_on": "2026-12-06", "schedule": "평일 한정",
+        "source": "https://camfit.co.kr/camp/6a94e949e74c28001d1b92fa/6a94ec83de11e5001d314ca3",
+        "members": (("A1", 1), ("A2", 1), ("A3", 1), ("ROOM", 2)),
+        "member_labels": tuple(f"{prefix}{pitch}{suffix}" for pitch in ("A1", "A2", "A3", "A-1", "A-2", "A-3")
+                               for prefix in ("", "A구역") for suffix in ("", "사이트")),
+        "separate": {"7806239": "너른. B5", "7806262": "너른. B6",
+                     "7806267": "품은. C [프라이빗 단독 구역]", "7806288": "우뚝. D [프라이빗 단독 구역]"},
+    },
+}
+
 def is_whole_zone(name):
     return bool(AREA.search(name) and BUYOUT.search(name))
 
@@ -33,7 +50,7 @@ def dated_zone_offers(snapshot, checkin, rooms, matches):
                    and normalize(title) == normalize(room) and is_whole_zone(title)
                    and normalize(title) in {normalize(line) for line in text.splitlines()}
                    and dated_item_url(card.get("itemUrl"), item_key(card), checkin))
-        if (current and checkin.weekday() == 5 and WEEKDAY_OFFER.search(title)
+        if (current and item_key(card) not in SCOPES and checkin.weekday() == 5 and WEEKDAY_OFFER.search(title)
                 and card.get("availabilityState") == "closed" and not card.get("availabilityEvidence")
                 and not card.get("saleConfirmed") and not card.get("priceAmount")
                 and not re.search(r"(?:토요일|주말|토\s*[·/]\s*일)", text)

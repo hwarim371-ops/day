@@ -287,7 +287,9 @@ test("전체 원장 계산은 해당 업체의 당일 2인 전체 목록만 허�
   const booking = 'https://m.booking.naver.com/booking/3/bizes/123/items?startDate=2026-12-05&endDate=2026-12-06&guests=2';
   const place = 'https://m.place.naver.com/accommodation/123/room?entry=pll&level=top&guest=2&checkin=20261205&checkout=20261206';
   for (const url of [booking,place]) {
-    assert.equal(read(url).reservationRate,.5); assert.equal(read(url).inferred,1);
+    assert.equal(read(url).reservationRate,.5);
+    assert.equal(read(url).inferred,url === booking ? 1 : 0);
+    assert.equal(read(url).unknown,url === booking ? 0 : 1);
     for (const bad of [url+'#room',url+'&filter=available',url.replace('123','999'),url.replace('06','08')]) {
       assert.equal(read(bad).reservationRate,null);
     }
@@ -357,4 +359,46 @@ test("저장한 원장과 같은 날짜·규칙으로 조회가 완료된 예약
     {result:{...r,selected_day_sales:{...sales,count_basis:"registered_partial"}}}]) {
     assert.equal(ctx.savedRecollectionDue({...e,...changed},day),true);
   }
+});
+
+test("selected-place partials keep only dated products open and show the priced booking subtotal", () => {
+  const e = make("810",["sold","available","available"]), [sold,open]=project(e), s=e.result.selected_day_sales;
+  open.status_basis="no_closure";
+  Object.assign(s,{count_basis:"registered_partial",unknown:1,inferred_available:1,available:1,rooms:[sold,open],
+    unknown_rooms:[e.rooms[2]],listing_source:{company_id:"810",date:day,merchant_path:"/booking/3/bizes/810",
+      url:"https://m.place.naver.com/accommodation/810/room?guest=2&checkin=20261205&checkout=20261206"}});
+  const g=metrics([e]).groups[0];
+  assert.equal(g.unknown,1); assert.equal(g.reserved,1); assert.equal(g.inferred,1);
+  assert.equal(g.revenue,null); assert.equal(g.knownRevenue,50000);
+  open.item_key=null;open.source_url=s.listing_source.url;
+  const weaker=metrics([e]).groups[0];assert.equal(weaker.unknown,2);assert.equal(weaker.inferred,0);
+});
+
+test("a booked whole-area offer contributes one sale and one rate while unresolved physical scope keeps occupancy empty", () => {
+  const e=make("811",["sold","available"]), [group]=project(e);
+  group.sale_unit="exclusive_group";
+  const sale=e.result.selected_day_sales;
+  sale.physical_scope_unknown=true; sale.scope_hold_rooms=["연결 대기"];
+  for(const price of [50000,null]) {
+    group.price_amount=price;
+    const d=metrics([e]);
+    for(const item of [d.groups[0],d.totals]) {
+      assert.equal(item.reserved,1);assert.equal(item.capacity,2);assert.equal(item.reservationRate,.5);
+      assert.equal(item.occupancyRate,null);assert.equal(item.occupancyCapacity,null);assert.equal(item.revenue,price);
+    }
+  }
+});
+
+test("이력의 부분 추정 객실은 당일 상품 링크를 검증하고 확정된 예약의 단가 소계만 복원한다", () => {
+  const prior="2026-12-03",next="2026-12-04",e=make("814",["sold"]);
+  const source={company_id:e.company_id,date:prior,merchant_path:"/booking/3/bizes/814",
+    url:"https://m.place.naver.com/accommodation/814/room?checkin=20261203&checkout=20261204"};
+  const item={item_key:"product:/booking/3/bizes/814/items/500",source_url:"https://m.booking.naver.com/booking/3/bizes/814/items/500?startDate="+prior+"&endDate="+next};
+  const s={date:prior,total:3,registered:3,reserved:1,available:1,unknown:1,added:0,inferred_available:1,inferred_items:[item],
+    listing_source:source,count_basis:"registered_partial",revenue:null,known_revenue:70000,price_basis:"ledger",priced_reserved:1};
+  const read=(update={})=>metrics([e],prior,{historyByKey:{[e.key]:[{date:prior,selected_day_sales:{...s,...update}}]}}).groups[0];
+  assert.equal(read().knownRevenue,70000); assert.equal(read().revenue,null);
+  for(const change of [{inferred_items:[]},{inferred_items:[{...item,source_url:item.source_url+"&guests=5"}]},
+    {inferred_items:[{...item,item_key:"product:/booking/3/bizes/9/items/500"}]}]) assert.equal(read(change).capacity,null);
+  for(const x of [{price_basis:"observed"},{priced_reserved:0},{known_revenue:-1}]) assert.equal(read(x).knownRevenue,null);
 });

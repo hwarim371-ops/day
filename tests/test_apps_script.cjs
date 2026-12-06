@@ -1153,6 +1153,35 @@ test('booking history keeps each dated roster and distinguishes unresolved from 
   assert.equal(projection(day,{...historical,date:next}),null);
   assert.equal(projection(day,{...historical,total:0,reserved:0}),null);
 });
+test('partial history requires dated item evidence for vacancies and keeps only the known revenue subtotal', () => {
+  const project = harness().context.historicalSales_, day='2026-12-06', next='2026-12-07', path='/booking/3/bizes/200';
+  const listing={company_id:'1234',merchant_path:path,date:day,
+    url:'https://m.booking.naver.com'+path+'/items?startDate='+day+'&endDate='+next+'&guests=2'};
+  const room=(name,n,state)=>({room:name,registered:true,item_key:'product:'+path+'/items/'+n,
+    source_url:'https://m.booking.naver.com'+path+'/items/'+n+'?startDate='+day+'&endDate='+next,
+    availability_state:state,sale_confirmed:state==='closed',
+    status_basis:state==='closed'?'observed':'no_closure',price_source:'manual',price_amount:70000});
+  const receipt={date:day,listing_source:listing,price_basis:'ledger',count_basis:'registered_partial',
+    registered:3,total:3,reserved:1,available:1,unknown:1,added:0,priced_reserved:1,inferred_available:1,
+    rooms:[room('A',1,'closed'),room('B',2,'available')]};
+  const compact=project(receipt,day);
+  assert.equal(compact.unknown,1); assert.equal(compact.revenue,null); assert.equal(compact.known_revenue,70000);
+  assert.equal(compact.inferred_items.length,1); assert.equal(compact.inferred_items[0].item_key,receipt.rooms[1].item_key);
+  assert.equal(project(compact,day).known_revenue,70000);
+  const held=project({...compact,registered:2,total:2,unknown:0,physical_scope_unknown:true,
+    scope_hold_rooms:['A-1','A-1','A-2'],revenue:null},day);
+  assert.equal(held.physical_scope_unknown,true);
+  assert.equal(held.scope_hold_rooms.join(','),'A-1,A-2');
+  assert.equal(held.revenue,null); assert.equal(held.known_revenue,70000);
+  for (const changed of [{inferred_items:[]},{inferred_items:[{...compact.inferred_items[0],source_url:listing.url}]},
+    {inferred_items:[{...compact.inferred_items[0],source_url:receipt.rooms[1].source_url+'&guests=3'}]},
+    {inferred_items:[{...compact.inferred_items[0],item_key:'product:/booking/3/bizes/999/items/2'}]},
+    {inferred_items:[{...compact.inferred_items[0],source_url:receipt.rooms[1].source_url.replace(next,'2026-12-08') }]}]) {
+    assert.equal(project({...compact,...changed},day),null);
+  }
+  assert.equal(project({...compact,known_revenue:100000001},day).known_revenue,null);
+  assert.equal(project({...receipt,rooms:[receipt.rooms[0],{...receipt.rooms[1],item_key:null,source_url:listing.url}]},day),null);
+});
 test('owner-only order writes no job or workbook and survives snapshots and cached polling', () => {
   const h = harness(), keys = ['a','b','c'].map(x=>x.repeat(20));
   const manifestId = h.props.get('CURRENT_MANIFEST_ID'), manifest = h.context.current_();

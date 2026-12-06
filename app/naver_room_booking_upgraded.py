@@ -583,8 +583,9 @@ def write_result_row(wb, result: EntryResult, target_date: date, *, reservation_
                      ledger_revenue=_LEGACY_ESTIMATE, registered_sales=None) -> bool:
     from booking_business import selected_sales_summary
     roster = selected_sales_summary(registered_sales, target_date.isoformat()) if registered_sales else None
+    physical_scope_unknown = bool(roster and roster.get("physical_scope_unknown"))
     observed_closed = result.occupancy_evidence == "closed"
-    observed_unknown = result.occupancy_evidence == "unknown"
+    observed_unknown = result.occupancy_evidence == "unknown" or physical_scope_unknown
     has_counts = not observed_closed and not observed_unknown
     if not roster and has_counts and (result.status != "정상" or result.missing_count or result.saved_total <= 0):
         return False
@@ -610,6 +611,8 @@ def write_result_row(wb, result: EntryResult, target_date: date, *, reservation_
     ws[f"A{write_row}"].number_format = "yyyy-mm-dd"
     reserved = roster["reserved"] if roster else result.reserved_count if has_counts else None
     total = roster["total"] if roster else result.saved_total if has_counts else None
+    if physical_scope_unknown:
+        total = None
     ws[f"B{write_row}"] = reserved
     ws[f"C{write_row}"] = total
     rate = calc_rate(reserved, total) if total else None
@@ -634,8 +637,8 @@ def write_result_row(wb, result: EntryResult, target_date: date, *, reservation_
     ws[f"E{write_row}"].number_format = "#,##0"
     ws[f"F{write_row}"].number_format = "#,##0"
     details = {
-        OCCUPANCY_EVIDENCE_HEADER: result.occupancy_evidence,
-        OCCUPANCY_REASON_HEADER: occupancy_observation_reason(result.status) if observed_unknown else None,
+        OCCUPANCY_EVIDENCE_HEADER: "unknown" if physical_scope_unknown else result.occupancy_evidence,
+        OCCUPANCY_REASON_HEADER: "통대관 포함 실물 분모 미확인" if physical_scope_unknown else occupancy_observation_reason(result.status) if observed_unknown else None,
         RAW_OCCUPANCY_HEADER: format_raw_occupancy(result.raw_observation) if observed_unknown else None,
         PRICE_BASIS_HEADER: "원장" if from_ledger else None,
         REGISTERED_SALES_HEADER: json.dumps(roster, ensure_ascii=False, separators=(",", ":")) if roster else None,
@@ -774,6 +777,7 @@ def write_status_sheet(wb, entries: list[DbEntry]) -> None:
         "가동률",
         "추정매출",
         "비고",
+        "확인 예약분 소계(원)",
     ]
     fill = PatternFill(start_color="2F5597", end_color="2F5597", fill_type="solid")
     font = Font(bold=True, color="FFFFFF")
@@ -804,6 +808,9 @@ def write_status_sheet(wb, entries: list[DbEntry]) -> None:
             reserved, total, revenue = roster["reserved"], roster["registered"], roster["revenue"]
             rate = calc_rate(reserved, total)
             status = "일부 조회" if roster["unknown"] else "등록 사이트 예약 확인"
+            if roster.get("physical_scope_unknown"):
+                total = rate = revenue = None
+                status = "판매상품 예약 확인 · 실물 객실 수 미확인"
         values = [
             status,
             entry.excel_row,
@@ -817,6 +824,7 @@ def write_status_sheet(wb, entries: list[DbEntry]) -> None:
             rate,
             revenue,
             latest.get("observation_reason", "") if latest else "",
+            roster.get("known_revenue") if roster else None,
         ]
         for col, value in enumerate(values, start=1):
             ws.cell(row=row_idx, column=col).value = value
@@ -824,6 +832,7 @@ def write_status_sheet(wb, entries: list[DbEntry]) -> None:
         ws.cell(row=row_idx, column=10).number_format = percent_number_format(rate)
         ws.cell(row=row_idx, column=6).number_format = "#,##0"
         ws.cell(row=row_idx, column=11).number_format = "#,##0"
+        ws.cell(row=row_idx, column=13).number_format = "#,##0"
         row_idx += 1
 
     for sheet_name in wb.sheetnames:
@@ -858,7 +867,7 @@ def write_status_sheet(wb, entries: list[DbEntry]) -> None:
         ws.cell(row=row_idx, column=10).number_format = percent_number_format(rate)
         row_idx += 1
 
-    widths = [12, 8, 14, 18, 24, 12, 14, 10, 10, 10, 14, 34]
+    widths = [12, 8, 14, 18, 24, 12, 14, 10, 10, 10, 14, 34, 22]
     for col, width in enumerate(widths, start=1):
         ws.column_dimensions[chr(64 + col)].width = width
     ws.freeze_panes = "A2"

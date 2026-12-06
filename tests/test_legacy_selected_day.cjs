@@ -114,3 +114,27 @@ test('an earlier split category uses its own room/date receipts and cannot borro
   wrong.entry.items_checked_at=wrong.workspace.catalogs['11'].checked_at=later;
   assert.equal(project(wrong),null);
 });
+
+test('grouped sale evidence is separate from physical counts, uses the exact dated owner and ledger rate', () => {
+  const f = fixture(), name = '108,109 패밀리 글램핑', card = f.cards[0], raw = f.raw;
+  card.title = name;
+  card.text = name + '\n글램핑, 기준 4인\n최소 1박';
+  const check = {...f.checks[0], room:name};
+  raw.room_checks = [check];
+  raw.selected_day_sales = {total:0, reserved:0, available:0, registered:0, revenue:0};
+  Object.assign(f.entry,{rooms:[name],rules_revision:raw.rules_revision,result:structuredClone(raw)});
+  f.workspace.room_bindings.category = {[name.replace(/\s/g,'')]:card.itemKey};
+  const listing = 'https://m.booking.naver.com/booking/3/bizes/11/items?startDate=' + day + '&endDate=' + next + '&guests=2';
+  const source = {company_id:f.entry.company_id, date:day, merchant_path:'/booking/3/bizes/11',url:listing};
+  const snap = {...f.workspace.catalogs['11'].snapshot,selectedSaleSource:source,roomCards:[card]};
+  f.workspace.dated_sources = {[f.entry.company_id]:{checked_at:stamp,snapshot:snap}};
+  project(f);
+  const [product] = f.entry.result.grouped_sale_products;
+  assert.deepEqual([product.room,product.availability_state,product.price_amount,product.product_count,product.counted,product.physical_count],
+    [name,'closed',50000,1,false,null]);
+  assert.deepEqual(f.entry.result.selected_day_sales,raw.selected_day_sales);
+  delete f.entry.result.grouped_sale_products;
+  snap.selectedSaleSource = {...source, company_id:'1234'};
+  project(f);
+  assert.equal(f.entry.result.grouped_sale_products,undefined);
+});

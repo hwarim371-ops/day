@@ -31,6 +31,8 @@
   overflow-wrap: anywhere; font-size: 13px;
 }
 .desk-edit-issue strong { flex: none; }
+.desk-edit-issue.desk-edit-info { background: #edf4f1; color: #36584d; border-color: #9ab9ab; }
+.desk-status.desk-room-listed .desk-status-mark { display: none; }
 .desk-editor input:not([type="checkbox"]), .desk-editor textarea {
   display: block; width: 100%; min-width: 0; height: auto; min-height: 36px; margin: 0;
   border: 1px solid #b7c9bf; border-radius: 5px; color: #19392d; background: #fff;
@@ -148,3 +150,7 @@
   .desk-sales-table :is(th,td):nth-child(2) { width: 25%; }
   .desk-sales-table .desk-status { padding: 2px 4px; gap: 3px; font-size: 11px; }
 }
+
+.desk-offers { padding: 8px 12px; background: var(--desk-soft, #f3f7f5); border-radius: 5px; font-size: 13px; }
+.desk-offers ul { margin: 4px 0; padding-inline-start: 18px; }
+.desk-offers small, .desk-category-figures small { display: block; color: var(--edit-muted); }

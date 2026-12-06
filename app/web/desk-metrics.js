@@ -88,8 +88,13 @@ function deskMetrics(entries, day, {historyByKey = {}, mode = "adjusted", parser
     }
   }
   totals.reservationCompanies = active.filter(g => g.reservationRate !== null).length;
-  totals.occupancyCompanies = active.filter(g => g.occupancyRate !== null).length;
   totals.revenueCompanies = active.filter(g => g.revenue !== null).length;
+  for (const figures of [...groups, totals]) {
+    if (figures.physicalScopeUnknown) {
+      figures.occupancyCapacity = figures.occupancyReserved = figures.occupancyRate = null;
+    }
+  }
+  totals.occupancyCompanies = active.filter(g => g.occupancyRate !== null).length;
   return {groups, totals};
 }
 
@@ -111,6 +116,7 @@ function deskCombine(rows, portfolio = false) {
     out.capacity = out.occupancyCapacity = eligible.reduce((sum, row) => sum + row.capacity, 0);
     out.reservationRate = out.occupancyRate = out.reserved / out.capacity;
   }
+  out.physicalScopeUnknown = operating.some(row => row.physicalScopeUnknown);
   out.inferred = eligible.reduce((sum, row) => sum + (row.inferred || 0), 0);
   out.unknown = eligible.reduce((sum, row) => sum + (row.unknown || 0), 0);
   const measured = operating.filter(row => row.capacity > 0 || row.occupancyCapacity > 0 || row.operatingOff);
@@ -118,6 +124,8 @@ function deskCombine(rows, portfolio = false) {
   if (priced.length && (portfolio || priced.length === measured.length)) {
     out.revenue = priced.reduce((sum, row) => sum + row.revenue, 0);
   }
+  const known = measured.map(row => row.knownRevenue ?? row.revenue).filter(Number.isFinite);
+  out.knownRevenue = known.length ? known.reduce((sum, amount) => sum + amount, 0) : null;
   out.partial = operating.some(row => row.partial || !(row.capacity > 0));
   const missingPrices = measured.filter(row => row.revenue === null);
   if (missingPrices.length && missingPrices.every(row => Number.isInteger(row.missingPrices))) {
@@ -176,6 +184,14 @@ function deskRosterNames(entry) {
   return (entry.rooms || []).filter(name => typeof name === "string" && name.trim() && !exempt.has(name));
 }
 
+function deskInferredItem(item, source, day, next) {
+  if (typeof item?.item_key !== "string" || !source || !item.item_key.startsWith("product:" + source.merchant_path + "/items/") ||
+      datedBookingItem(item.source_url,day,next) !== item.item_key) return false;
+  const url = new URL(item.source_url);
+  return !url.hash && ["guest","guests"].every(field => !url.searchParams.has(field) ||
+    url.searchParams.getAll(field).length === 1 && url.searchParams.get(field) === "2");
+}
+
 function deskSelectedRooms(entry, day) {
   const r = entry.result, sales = r?.selected_day_sales;
   if (!r || !Object.hasOwn(r, "selected_day_sales")) return null;
@@ -199,6 +215,8 @@ function deskSelectedRooms(entry, day) {
   const listing = current && deskListingEvidence(sales.listing_source,entry,day,next);
   if (current && (sales.registered !== roster.length || sales.total !== roster.length ||
       (sales.count_basis === "registered_closure" && !listing))) return [];
+  const directList = listing && /^https:\/\/(?:m\.)?booking\.naver\.com\//.test(sales.listing_source.url);
+  const unlisted = new Set();
   const byName = new Map(), official = new Map(), existingIds = new Set(), merchants = new Set();
   for (const candidate of sales.rooms) {
     if (candidate?.registered !== true || !roster.includes(candidate.room)) continue;
@@ -214,13 +232,15 @@ function deskSelectedRooms(entry, day) {
       merchants.add(path); existingIds.add(key);
     }
     if (byName.has(candidate.room)) return [];
+    if (inferred && ((!id && !directList) || sales.count_basis === "registered_partial" &&
+        !deskInferredItem(candidate,sales.listing_source,day,next))) unlisted.add(candidate.room);
     byName.set(candidate.room, candidate);
   }
   if (merchants.size > 1) return [];
   if (current) {
     const booked = [...byName.values()].filter(row => row.sale_confirmed).length;
     const inferred = [...byName.values()].filter(row => row.status_basis === "no_closure").length;
-    if (!byName.size || (sales.count_basis === "registered_partial" && inferred) ||
+    if (!byName.size || (sales.count_basis === "registered_partial" && inferred && !listing) ||
         booked !== sales.reserved || byName.size - booked !== sales.available ||
         roster.length - byName.size !== sales.unknown || inferred !== sales.inferred_available) return [];
   }
@@ -240,7 +260,7 @@ function deskSelectedRooms(entry, day) {
   if (!byName.size) return [];
   const resolved = [];
   for (const name of roster) {
-    const found = byName.get(name), check = official.get(name);
+    const found = unlisted.has(name) ? null : byName.get(name), check = official.get(name);
     if (found && check && found.item_key !== check.item_key) return [];
     if (found) { resolved.push(found); continue; }
     const open = check?.matched && check.availability_state === "available" && check.sale_confirmed !== true;
@@ -269,7 +289,9 @@ function deskSumRooms(category, rooms) {
   category.unknown = rooms.filter(room => room.availability_state === "unknown").length;
   category.partial ||= category.unknown > 0;
   category.missingPrices = booked.length - priced.length;
-  category.revenue = category.missingPrices || category.unknown ? null : priced.reduce((sum,room) => sum + room.price_amount,0);
+  category.knownRevenue = priced.length || (!booked.length && !category.unknown) ? priced.reduce((sum,room) => sum + room.price_amount,0) : null;
+  category.revenue = category.unknown || category.missingPrices ? null : category.knownRevenue;
+  if (category.physicalScopeUnknown) category.occupancyCapacity = category.occupancyReserved = category.occupancyRate = null;
 }
 
 function deskCategory(entry, day, historyByKey, mode, parserVersion) {
@@ -287,6 +309,7 @@ function deskCategory(entry, day, historyByKey, mode, parserVersion) {
   category.reason = r.status || "해당 날짜의 예약 원본 미확인";
   const projectedRooms = deskSelectedRooms(entry, day);
   if (projectedRooms !== null) {
+    category.physicalScopeUnknown = r.selected_day_sales?.physical_scope_unknown === true;
     category.confirmedRooms = projectedRooms;
     category.unitNames = projectedRooms.map(room => room.room);
     category.itemIds = projectedRooms.map(room => room.item_key);
@@ -361,12 +384,19 @@ function deskHistoryCategory(category, row, mode) {
     if (sales.listing_source) {
       const start = historyStamp(row.date), next = start === null ? null : new Date(start + 86400000).toISOString().slice(0,10);
       if (!next || !deskListingEvidence(sales.listing_source,category.entry,row.date,next)) return category;
+      if (sales.count_basis === "registered_partial" && sales.inferred_available > 0) {
+        const items = sales.inferred_items;
+        if (!Array.isArray(items) || items.length !== sales.inferred_available ||
+            !items.every(item => deskInferredItem(item,sales.listing_source,row.date,next)) ||
+            new Set(items.map(item => item.item_key)).size !== items.length) return category;
+      }
     }
     if (roster && (!Number.isSafeInteger(sales.inferred_available) || sales.inferred_available < 0 ||
         sales.inferred_available > sales.available || sales.inferred_available > 0 && !sales.listing_source)) return category;
     const unknown = roster ? sales.unknown : sales.registered - sales.total;
     if (!Number.isSafeInteger(unknown) || unknown < 0 || sales.available + sales.reserved + unknown !== sales.registered ||
         (roster && sales.total !== sales.registered) || !sales.available && !sales.reserved) return category;
+    category.physicalScopeUnknown = sales.physical_scope_unknown === true;
     category.capacity = sales.registered;
     category.reserved = sales.reserved;
     category.reservationRate = sales.reserved / sales.registered;
@@ -374,6 +404,9 @@ function deskHistoryCategory(category, row, mode) {
     category.inferred = Number.isSafeInteger(sales.inferred_available) ? sales.inferred_available : 0;
     category.partial = unknown > 0;
     category.missingPrices = sales.reserved - (sales.price_basis === "ledger" ? sales.priced_reserved : 0);
+    if (!category.missingPrices && sales.price_basis === "ledger" && sales.reserved > 0 &&
+        Number.isSafeInteger(sales.known_revenue) && sales.known_revenue > 0 && sales.known_revenue <= sales.reserved * 100000000)
+      category.knownRevenue = sales.known_revenue;
     const revenue = !category.missingPrices && !unknown ? ledgerSummaryRevenue(sales) : null;
     return deskApplyOperation(category,{revenue});
   }
@@ -404,6 +437,7 @@ function deskApplyOperation(category, result, adjustment, mode) {
   category.occupancyCapacity = category.capacity;
   category.occupancyRate = category.reservationRate;
   category.revenue = category.capacity > 0 && Number.isFinite(result.revenue) && result.revenue >= 0 ? result.revenue : null;
+  if (category.physicalScopeUnknown) category.occupancyCapacity = category.occupancyReserved = category.occupancyRate = null;
   return category;
 }
 

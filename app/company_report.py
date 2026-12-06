@@ -6,8 +6,8 @@ import re
 from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Font, PatternFill
 from booking_pricing import PRICE_SOURCE_LABELS, ledger_rate, pending_detail_reads
-from booking_business import (entry_counting_blocked, normalize_history, observed_day_sales, percent_number_format,
-                              historical_zero_sales, registered_section_size, reviewed_histories, selected_sales_summary, unique_dated_entries, valid_counts, valid_day)
+from booking_business import (confirmed_booking_subtotal, entry_counting_blocked, normalize_history, observed_day_sales, percent_number_format,
+                              historical_zero_sales, uncounted_dated_offers, registered_section_size, reviewed_histories, selected_sales_summary, unique_dated_entries, valid_counts, valid_day)
 
 MARK = "camping-insights:company-report:"
 
@@ -204,8 +204,8 @@ def add_company_views(wb, state, histories):
               "예약 완료 확인 수", "등록 사이트 수", "예약률·가동률"]
     widths = [15,17,38,14,34,12,12,12,12,15,19,15,12,12,15,19,15,44,18,20,14]
     if confirmed_columns:
-        header.extend(["확인 자리 예상매출(원)", "단가 확인 예약 자리 수"])
-        widths.extend([24, 25])
+        header.extend(["전체 예상매출(원)", "단가 확인 예약 자리 수", "확인 예약분 소계(원)"])
+        widths.extend([24, 25, 24])
     current = _sheet(wb, "업체별 현황", header, widths, protected)
     trend = _sheet(wb, "업체별 일별 추이", header, widths, protected)
     detail = _sheet(wb, "동별 단가", ["업체번호","업체 / 대표 분류","객실 분류","등록 객실·사이트","객실별 적용금액","최근 체크인","집계 상태","보정 예상매출",
@@ -254,7 +254,7 @@ def add_company_views(wb, state, histories):
                      and r.get("occupancy_evidence") != "closed" and not r.get("review_recollection_pending")]
             chosen = [fact for row in rows if (fact := selected_sales_summary(row.get("selected_day_sales"), d) or historical_zero_sales(row, d))]
             confirmed = [None, None, None]
-            amount, priced = None, None
+            amount, priced, subtotal = None, None, None
             can_project = len(chosen) + closed == count or current_roster is not None
             if chosen and can_project:
                 sold = sum(f["reserved"] for f in chosen)
@@ -265,23 +265,29 @@ def add_company_views(wb, state, histories):
                 if all(f["revenue"] is not None for f in chosen):
                     amount = sum(f["revenue"] for f in chosen)
                 unseen = units - measured_sites + sum(f["unknown"] for f in chosen)
-                if unseen:
+                subtotal = confirmed_booking_subtotal(chosen, unseen)
+                scope_unknown = any(f.get("physical_scope_unknown") for f in chosen)
+                if unseen or scope_unknown:
                     amount = None
                 coverage = [f"등록 사이트 {units}개 · 확인 예약 {sold}개"]
                 if unseen or len(chosen) + closed < count:
                     coverage.append(f"일부 조회 · 상태 미확인 {unseen}자리 · 수집 분류 {len(chosen)}/{count}")
                 # Both business rates use the same registered-site denominator.
-                raw = adjusted = [sold, units, sold / units, amount, priced]
+                if scope_unknown:
+                    confirmed = [sold, None, None]
+                    coverage = ["통대관 포함 실물 분모 미확인", f"확인 예약 {sold}개"]
+                raw = adjusted = [*confirmed, amount, priced]
             elif chosen:
+                subtotal = confirmed_booking_subtotal(chosen, True)
                 raw = adjusted = empty
                 coverage.append("미수집 분류의 당시 등록 사이트 수 미확인")
             elif facts and not any("selected_day_sales" in row for row in rows) and len(facts) + closed == count:
                 sold, units = sum(f["reserved"] for f in facts), sum(f["total"] for f in facts)
                 confirmed = [sold, units, sold / units]
             if confirmed_columns:
-                confirmed.extend([amount, priced])
+                confirmed.extend([amount, priced, subtotal])
             _append(ws, [d,str(cid),name,label,title,len(measured),count,*raw,*adjusted," · ".join(coverage),*confirmed],
-                    (10,15,21),(11,16,22))
+                    (10,15,21),(11,16,22,24))
         days = defaultdict(list)
         sections = []
         for e in entries:
@@ -313,7 +319,32 @@ def add_company_views(wb, state, histories):
             identifiable = ok and (r["reserved"] in (0,physical_count) or
                                    (len(booked)==r["reserved"] and booked.issubset(e["rooms"])))
             checks = {c.get("room"): c for c in r.get("room_checks", []) if isinstance(c, dict)}
+            dated_fact = (r.get("selected_day_sales") or {}) if selected_sales else {}
+            dated_rooms = {row["room"]: row for row in dated_fact.get("rooms", [])}
+            exclusive = {offer["room"]: offer for offer in r.get("exclusive_offers") or []
+                         if selected_sales and offer.get("date") == day and offer.get("checked_at") == r.get("checked_at")}
+            other_products = uncounted_dated_offers(e, day)
+            components = {name for offer in exclusive.values() if offer.get("counted") and offer["room"] in dated_rooms
+                          for name in offer.get("included_rooms") or []}
             for room in e["rooms"]:
+                if room in dated_rooms:
+                    site = dated_rooms[room]
+                    rate = ledger_rate(site)
+                    sold = site["sale_confirmed"]
+                    observed = "예약마감 확인" if sold else "마감 표시 없음" if site.get("status_basis") == "no_closure" else "예약 가능 표시"
+                    state_label = "예약 완료" if sold else "예약 가능"
+                    if site.get("sale_unit") == "exclusive_group":
+                        state_label += " · 통대관 한 팀"
+                    _append(detail, [str(cid), name, e["sheet_title"], room, rate, day, state_label,
+                                     rate if sold else 0, observed, None,
+                                     PRICE_SOURCE_LABELS.get(site.get("price_source")) if rate else None, None], (), (5,8,10))
+                    continue
+                if room in components or room in other_products:
+                    product = other_products.get(room) or {}
+                    reason = "통대관에 포함 · 개별 집계 제외" if room in components else product["reason"]
+                    _append(detail, [str(cid), name, e["sheet_title"], room, product.get("price_amount"), day, reason, None,
+                                     None, None, PRICE_SOURCE_LABELS.get(product.get("price_source")), None], (), (5,8,10))
+                    continue
                 group_reason = ((r.get("excluded_group_offers") or {}).get(room)
                                 or (r.get("group_offer_reviews") or {}).get(room))
                 if group_reason:
@@ -357,7 +388,9 @@ def add_company_views(wb, state, histories):
                                  None if not room_identifiable else 0 if closed or not sold else price, display,
                                  check.get("observed_price_amount"), source, detail_status.get(check.get("detail_check"))], (), (5,8,10))
         eligible_entries = [e for e in entries if not e.get("held")]
-        current_roster = sum(registered_section_size(e, day) for e in eligible_entries)
+        historical_gaps = (state.get("today") and state["today"] != day
+                           and any((e.get("result") or {}).get("date") != day for e in eligible_entries))
+        current_roster = None if historical_gaps else sum(registered_section_size(e, day) for e in eligible_entries)
         record(current, day, "업체 합계", None, [r for _, rows in sections for r in rows], len(eligible_entries), current_roster)
         start = current._current_row+1
         for title, rows in sections:

@@ -67,7 +67,9 @@ class LedgerWorkbookTests(unittest.TestCase):
         fact = row["selected_day_sales"]
         self.assertEqual((fact["count_basis"], fact["unknown"], fact["available"]), ("registered_partial", 3, 0))
         core.write_status_sheet(wb, [camp])
-        self.assertEqual(list(wb[core.STATUS_SHEET_NAME].values)[1][7:11], (2, 5, .4, None))
+        overview = list(wb[core.STATUS_SHEET_NAME].values)[1]
+        self.assertEqual(overview[7:11], (2, 5, .4, None))
+        self.assertEqual(overview[12], 160000)
         wb.close()
 
     def test_official_overview_counts_confirmed_rooms_but_ignores_day_quote(self):
@@ -86,6 +88,12 @@ class LedgerWorkbookTests(unittest.TestCase):
         _, unknown_amount, priced = list(wb[core.STATUS_SHEET_NAME].values)
         self.assertEqual(unknown_amount[4:10], (1, 3, 3, 1 / 3, None, None))
         self.assertEqual(priced[4:10], (1, 3, 3, 1 / 3, None, None))
+        self.assertEqual((unknown_amount[12], priced[12]), (None, 70000))
+        master_price["result"]["selected_day_sales"]["physical_scope_unknown"] = True
+        Manager._overview(manager, wb, day)
+        priced = list(wb[core.STATUS_SHEET_NAME].values)[2]
+        self.assertEqual(priced[4:10], (1, None, 3, None, None, None))
+        self.assertEqual(priced[12], 70000)
         wb.close()
 
 

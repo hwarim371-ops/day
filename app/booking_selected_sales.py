@@ -21,14 +21,32 @@ POOLED = re.compile(r"선착순\s*배정|무작위\s*배정|지정\s*(?:불가|�
 MULTIPLE_NUMBERS = re.compile(r"(?<!\d)(?:[A-Z]\s*[-_]?\s*)?\d{1,3}\s*[,，~～〜–—]\s*"
                               r"(?:[A-Z]\s*[-_]?\s*)?\d{1,3}(?![\d,])", re.I)
 
+# Some venues prefix the identity of a single pitch with the numbered zone it lies in.
+# The suffix must name exactly one member of that same zone.
+ZONE_MEMBER = re.compile(r"\[[^\[\]\d]*?(?P<zone>[A-Z]{1,3})\s*[-_]?\s*(?P<first>\d{1,3})\s*[~～〜–—-]\s*"
+                         r"(?:(?P=zone)\s*[-_]?)?\s*(?P<last>\d{1,3})\s*(?:존|구역)\s*\]\s*"
+                         r"(?:사이트\s+)?(?P=zone)\s*[-_]?\s*(?P<unit>\d{1,3})(?:\s*(?:번|호))?", re.I)
+
+
+def _numbered_zone_member(name):
+    match = ZONE_MEMBER.fullmatch(name.strip())
+    return bool(match and 0 < int(match["first"]) <= int(match["unit"]) <= int(match["last"])
+                and int(match["first"]) < int(match["last"]))
+
+
+def multiple_unit_numbers(name):
+    return bool((grouped_room_inventory(name) or MULTIPLE_NUMBERS.search(name)
+                 or re.search(r"\d\s*-\s*[A-Z][- _]?\d+\s*(?:존|구역)\s*\]", name, re.I))
+                and not _numbered_zone_member(name))
+
 
 def individual_unit(card, registered, *, roster=False):
     title = card["title"]
     text = str(card.get("text") or "")
     if (card.get("schemaVersion") != 3 or card.get("unitEvidence") is not True or card.get("overnightEvidence") is not True
             or card.get("ratePlanEvidence") or card.get("stayEvidence") or card.get("inventoryUnitCount")
-            or card.get("occupancyScope") == "room_type" or is_whole_zone(title) or grouped_room_inventory(title)
-            or MULTIPLE_NUMBERS.search(title) or TYPE.search(text) or POOLED.search(text)
+            or card.get("occupancyScope") == "room_type" or is_whole_zone(title) or multiple_unit_numbers(title)
+            or TYPE.search(text) or POOLED.search(text)
             or RATE_PLAN_TITLE.search(title) or stay_length(card) != 1):
         return False
     if normalize(title) not in {normalize(line) for line in text.splitlines()}:
@@ -124,7 +142,8 @@ def valid_roster_room(room, source, day):
         return False
     item = room.get("item_key")
     if item is None:
-        return room.get("source_url") == source["url"]
+        return (urlsplit(source["url"]).hostname in {"booking.naver.com", "m.booking.naver.com"}
+                and room.get("source_url") == source["url"])
     day = date.fromisoformat(day) if isinstance(day, str) else day
     return (dated_item_url(room.get("source_url"), item, day)
             and BOOKING_ITEM.fullmatch(item)[1] == source["merchant_path"])
@@ -157,8 +176,8 @@ def _list_source(snapshot, checks, day, owner):
 
 def _eligible_name(name):
     text = str(name or "")
-    return bool(text.strip() and not (grouped_room_inventory(text) or is_whole_zone(text) or TYPE.search(text)
-                                      or POOLED.search(text) or MULTIPLE_NUMBERS.search(text) or RATE_PLAN_TITLE.search(text))
+    return bool(text.strip() and not (multiple_unit_numbers(text) or is_whole_zone(text) or TYPE.search(text)
+                                      or POOLED.search(text) or RATE_PLAN_TITLE.search(text))
                 and classify({"title": text})[0] == "room")
 
 
@@ -194,7 +213,11 @@ def _roster_sales(rooms, snapshot, checks, day, source, rules, catalog_prices, e
     names = Counter(normalize(card.get("title")) for card in raw)
     checks_by_name = {normalize(check.get("room")): check for check in checks}
     check_names = Counter(normalize(check.get("room")) for check in checks)
-    rows, used = [], set()
+    rows, unknown, used = [], [], set()
+    direct_list = urlsplit(source["url"]).hostname in {"booking.naver.com", "m.booking.naver.com"}
+    uncertain_detail = any(check.get("issue") and not (by_name.get(normalize(check.get("room")))
+                           or by_item.get(check.get("identity_item_key"))) for check in checks)
+    listing_covers_missing = direct_list and not uncertain_detail and not snapshot.get("partialListingStates")
     for room in rooms:
         name = normalize(room)
         check = checks_by_name.get(name, {})
@@ -228,11 +251,22 @@ def _roster_sales(rooms, snapshot, checks, day, source, rules, catalog_prices, e
                 return None
         if check.get("detail_availability") in {"restricted", "conflict"} or check.get("sale_confirmed") is True:
             return None
+        # A stable Place tab may show only part of the registered inventory.
+        # Only the full merchant list supports the older list-only rule, and a
+        # failed individual lookup still leaves that specific room unresolved.
+        if not card and not listing_covers_missing:
+            unknown.append(room)
+            continue
         rows.append({"room": room, "registered": True, "item_key": identity,
                      "source_url": card["itemUrl"] if card else source["url"],
                      "status_basis": "no_closure", "availability_state": "available", "sale_confirmed": False,
                      "price_amount": ledger_rate(check), "price_source": check.get("price_source") if ledger_rate(check) else None})
-    return summarize_selected_rooms(rows, day.isoformat(), len(rows), source)
+    if not any(row["item_key"] for row in rows):
+        return None
+    fact = summarize_selected_rooms(rows, day.isoformat(), len(rows) + len(unknown), source)
+    if fact and unknown:
+        fact["unknown_rooms"] = unknown
+    return fact
 
 
 def selected_day_sales(rooms, snapshot, checks, day, *, rules=None, allow_new=True, excluded_ids=(),
@@ -333,10 +367,47 @@ def selected_day_sales(rooms, snapshot, checks, day, *, rules=None, allow_new=Tr
     return fact
 
 
+def _replay_card_coverage(rooms, previous, snapshot, checks, day, owner, rules, bindings):
+    """Recheck an earlier dated roster receipt that treated missing cards as open or a zone label as a pool."""
+    source = previous.get("listing_source")
+    if (previous.get("count_basis") != "registered_closure" or previous.get("date") != day.isoformat()
+            or previous.get("unknown") != 0 or previous.get("added") != 0 or not valid_roster_source(source, day, owner)
+            or source != (snapshot.get("registeredRosterSource") or snapshot.get("selectedSaleSource"))):
+        return None
+    rows = previous.get("rooms")
+    if (not isinstance(rows, list) or len(rows) != previous.get("registered") or not rows
+            or not all(isinstance(row, dict) and row.get("room") in rooms for row in rows)):
+        return None
+    by_room = {row["room"]: row for row in rows}
+    if len(by_room) != len(rows):
+        return None
+    missing_cards = any(not row.get("item_key") and row.get("status_basis") == "no_closure" for row in rows)
+    restored = [room for room in rooms if room not in by_room and _numbered_zone_member(room)]
+    if not (missing_cards or restored):
+        return None
+    eligible = [room for room in rooms if room in by_room or room in restored]
+    fresh = selected_day_sales(eligible, snapshot, checks, day, company_id=owner, rules=rules,
+                               bindings=bindings, registered_roster=True)
+    if not fresh or fresh.get("listing_source") != source or fresh["registered"] < previous["registered"]:
+        return None
+    confirmed = {row["room"]: row for row in fresh["rooms"]}
+    # A historical correction must retain the actual item and sale evidence
+    # for every individually identified row of the previous receipt.
+    for name, prior in by_room.items():
+        if prior.get("item_key"):
+            after = confirmed.get(name, {})
+            if any(after.get(field) != prior.get(field) for field in ("item_key", "availability_state", "sale_confirmed")):
+                return None
+    if (fresh["unknown"] == 0 and fresh["registered"] == previous["registered"]
+            and fresh["inferred_available"] == previous.get("inferred_available")):
+        return None
+    return fresh
+
+
 def replay_registered_sales(rooms, observation, source_record, *, company_id, rules, bindings):
     """Interpret only the complete dated listing saved with this very observation."""
     previous = observation.get("selected_day_sales")
-    if (not isinstance(source_record, dict) or previous is not None and (not isinstance(previous, dict) or previous.get("count_basis"))
+    if (not isinstance(source_record, dict) or previous is not None and not isinstance(previous, dict)
             or not observation.get("checked_at") or source_record.get("checked_at") != observation["checked_at"]
             or observation.get("superseded") or observation.get("legacy") or observation.get("parser_stale_only")
             or observation.get("occupancy_evidence") == "closed" or observation.get("occupancy_scope") == "room_type"
@@ -360,6 +431,8 @@ def replay_registered_sales(rooms, observation, source_record, *, company_id, ru
             or not isinstance(checks, list) or not checks or not all(isinstance(check, dict) and isinstance(check.get("room"), str) for check in checks)
             or {check.get("room") for check in checks} != set(registered)):
         return None
+    if previous and previous.get("count_basis"):
+        return _replay_card_coverage(registered, previous, snapshot, checks, day, company_id, rules, bindings)
     # Never reinterpret a genuinely missing site, split assignment, permission
     # failure or newer roster as a historical zero. An archived daily receipt is
     # sufficient when each registered identity is present on the original page.
@@ -389,10 +462,14 @@ def summarize_selected_rooms(rows, day, registered, listing_source=None, *, regi
         return None
     coverage = {}
     if roster:
-        coverage = {"count_basis": "registered_closure" if listing_source else "registered_partial",
+        coverage = {"count_basis": "registered_closure" if listing_source and len(rows) == registered else "registered_partial",
+                    "known_revenue": sum(prices) if len(prices) == len(booked) and (booked or len(rows) == registered) else None,
                     "unknown": registered - len(rows), "inferred_available": sum(row.get("status_basis") == "no_closure" for row in rows)}
         if listing_source:
             coverage["listing_source"] = listing_source
+            if coverage["unknown"] and coverage["inferred_available"]:
+                coverage["inferred_items"] = [{"item_key": row["item_key"], "source_url": row["source_url"]}
+                                              for row in rows if row.get("status_basis") == "no_closure"]
     return {**coverage, "date": day, "price_basis": "ledger", "registered": registered, "total": registered if roster else len(rows), "reserved": len(booked),
             "available": len(rows) - len(booked), "added": sum(not row["registered"] for row in rows),
             "priced_reserved": len(prices), "revenue": sum(prices) if len(prices) == len(booked)

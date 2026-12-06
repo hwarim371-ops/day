@@ -1,13 +1,14 @@
 """Save room identities and reference rates from the official merchant catalogue."""
 from time import monotonic
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from booking_catalog_source import catalog_merchant
 
 import naver_room_booking_upgraded as core
 from booking_store import entry_key
 from booking_matches import observed_at
 from booking_pricing import KST, catalog_ledger_amount
+from booking_selected_sales import valid_roster_source
 from room_classifier import normalize
 
 
@@ -57,14 +58,56 @@ def _source_retry_only(receipt, rooms):
             and len(set(ids)) == len(rooms) and {row.get("room_name") for row in products} == set(rooms))
 
 
-def _catalog_room_ids(entry, receipt, rooms):
+def _inventory_product_ids(entry, rooms):
+    """A documented sale product resolves its ledger entry, never its physical unit count."""
+    inventory = entry.get("room_inventory") or []
+    if not inventory:
+        return {}
+    result = entry.get("result") or {}
+    products = result.get("grouped_sale_products") or []
+    listing = (result.get("selected_day_sales") or {}).get("listing_source")
+    day = result.get("date")
+    if (not isinstance(inventory, list) or not isinstance(products, list) or not products
+            or not observed_at(result.get("checked_at")) or result.get("superseded") or result.get("legacy")
+            or result.get("stale") and not entry.get("review_recollection_attempted")
+            or not entry.get("company_id") or not valid_roster_source(listing, day, entry["company_id"])):
+        return None
+    checkin = date.fromisoformat(day)
+    bound = {}
+    for group in inventory:
+        if not isinstance(group, dict) or not isinstance(group.get("units"), list):
+            return None
+        name, members = group.get("room"), group["units"]
+        if (not isinstance(name, str) or name not in rooms or name in bound or len(members) < 2
+                or not all(isinstance(m, str) and normalize(m) for m in members)):
+            return None
+        offers = [p for p in products if isinstance(p, dict) and p.get("room") == name]
+        if len(offers) != 1:
+            return None
+        offer = offers[0]
+        key = offer.get("item_key")
+        item = core.BOOKING_ITEM.fullmatch(key) if isinstance(key, str) else None
+        units = {normalize(member) for member in members}
+        overlaps = [room for room in rooms if normalize(room) in units]
+        if (not item or item[1] != listing["merchant_path"] or offer.get("date") != day
+                or offer.get("checked_at") != result["checked_at"] or offer.get("listing_url") != listing["url"]
+                or not core.dated_item_url(offer.get("source_url"), key, checkin)
+                or offer.get("structure") != "one_sale_product" or type(offer.get("product_count")) is not int
+                or offer["product_count"] != 1 or offer.get("counted") is not False or "physical_count" not in offer
+                or offer["physical_count"] is not None or offer.get("overlaps_registered") != overlaps):
+            return None
+        bound[name] = key
+    return bound
+
+
+def _catalog_room_ids(entry, receipt, rooms, groups):
     # The same name can occur under a new SKU. Never inherit the old rate or
     # dismiss a conflict between the stored link, sale receipt and catalogue.
     proofs = (entry.get("catalog_match") or {}).get("rooms") or {}
     if not isinstance(proofs, dict):
         return None
-    ids = {room: [] for room in rooms}
-    witnessed = {}
+    ids = {room: [groups[room]] if room in groups else [] for room in rooms}
+    witnessed = dict(groups)
     for name, proof in proofs.items():
         if name in ids and isinstance(proof, dict) and observed_at(proof.get("source_checked_at")):
             ids[name].append(proof.get("item_key"))
@@ -105,11 +148,14 @@ def catalog_user_action(entry, receipt):
     pending = entry.get("changed") or entry.get("review_recollection_pending") or entry.get("pending_collection")
     attempted = entry.get("review_recollection_attempted") or entry.get("review_identity_attempted")
     if (result.get("superseded") or pending and not attempted
-            or entry.get("room_inventory") or result.get("group_offer_reviews") or result.get("occupancy_scope") == "room_type"
+            or result.get("group_offer_reviews") or result.get("occupancy_scope") == "room_type"
             or "중복" in str(result.get("status", "")) or "중복" in str(result.get("source_status", ""))
             or any(proposal.get(field) for field in ("changed", "added", "removed", "review", "manual_new", "manual_new_review", "verified_change"))):
         return True
-    identities = _catalog_room_ids(entry, receipt, rooms)
+    groups = _inventory_product_ids(entry, rooms)
+    if groups is None:
+        return True
+    identities = _catalog_room_ids(entry, receipt, rooms, groups)
     if identities is None:
         return True
     matched = entry.get("catalog_match") or {}

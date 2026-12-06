@@ -47,11 +47,13 @@ from booking_detail import dated_item_url
 from room_stays import booking_closed_label
 from booking_group_matches import annotate_group_matches, ingest_group_catalogs
 from booking_pricing import apply_catalog_rates, PRICE_ISSUE_LABELS, only_price_changed, pending_detail_reads
+from booking_exclusive import exclusive_review, project_exclusive_offers
 from booking_schedule import dated_zone_offers
 from booking_selected_sales import replay_registered_sales, selected_day_sales
+from booking_grouped_products import grouped_sale_products
 from booking_business import POLICY, assess, desk_history, expected_room_count, valid_counts, valid_day, history_review_marker, observed_day_sales, recover_history_reviews, reviewed_histories, unique_dated_entries
 
-VERSION = "2.23.2"
+VERSION = "2.23.3"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -139,6 +141,9 @@ def review_diagnosis(row):
         return "source", result.get("missing", 0)
     if result.get("group_offer_reviews"):
         return "inventory", len(result["group_offer_reviews"])
+    group_issue = exclusive_review(result.get("exclusive_offers") or [])
+    if group_issue:
+        return group_issue[:2]
     missing = result.get("missing") or 0
     diagnosis = result.get("diagnosis") or {}
     partial_list = (missing and result.get("matched") and not proposal.get("error")
@@ -397,13 +402,43 @@ class Manager:
                 if (result and attempted and key not in archived and e.company_id not in held_companies
                         and e.excel_row not in overlapping and (not pending or review_attempted)
                         and not (proposal or {}).get("changed") and not (proposal or {}).get("error")):
+                    if "grouped_sale_products" not in result:
+                        receipts = grouped_sale_products(e.rooms, result, self.data["dated_sources"].get(e.company_id),
+                            company_id=e.company_id, rules=self.rules(e.company_id), bindings=self.catalog_bindings(e))
+                        if receipts:
+                            other_ids = {identity for other, links in self.data["room_bindings"].items() if other != key
+                                         for identity in links.values()}
+                            result["grouped_sale_products"] = [row for row in receipts if row["item_key"] not in other_ids]
+                    exclusive = project_exclusive_offers(e.rooms, result, self.data["dated_sources"].get(e.company_id),
+                        company_id=e.company_id, rules=self.rules(e.company_id), bindings=self.catalog_bindings(e))
+                    if exclusive:
+                        result.update(exclusive)
+                        sales = exclusive["selected_day_sales"] or {}
+                        issue = exclusive_review(exclusive["exclusive_offers"])
+                        if issue and result["status"].startswith("구역 전체 대관"):
+                            result.update(source_status=result["status"], status=issue[2])
+                        if (not issue and not exclusive["group_offer_reviews"] and result.get("identity_inventory_verified")
+                                and sales.get("count_basis") == "registered_closure" and sales.get("unknown") == 0
+                                and not sales.get("physical_scope_unknown")
+                                and all(o["state"] != "unknown" for o in exclusive["exclusive_offers"])
+                                and result["status"].startswith("구역 전체 대관") and not (proposal or {}).get("review")):
+                            result.update(source_status=result["status"], status="정상", collection_review=False)
+                            if proposal:
+                                proposal = {**proposal, "collection_review": False, "review_reason": ""}
                     replayed = replay_registered_sales(e.rooms, result, self.data["dated_sources"].get(e.company_id),
                         company_id=e.company_id, rules=self.rules(e.company_id), bindings=self.catalog_bindings(e))
                     if replayed:
                         result.update(selected_day_sales=replayed, registered_sales_replayed=True,
-                                      source_status=result.get("source_status") or result["status"], status="정상")
-                        if proposal and proposal.get("collection_review"):
+                                      source_status=result.get("source_status") or result["status"])
+                        if replayed.get("unknown"):
+                            result["status"] = f"선택 날짜 객실 원본 미확인 {replayed['unknown']}개"
+                            result["counting_eligible"] = False
+                        else:
+                            result["status"] = "정상"
+                        if proposal and proposal.get("collection_review") and not replayed.get("unknown"):
                             proposal = {**proposal, "collection_review": False}
+                elif result:
+                    result.pop("grouped_sale_products", None)
                 groups = partition(catalog["snapshot"], self.rules(e.company_id)) if catalog else {}
                 manual = self.manual_rooms(e)
                 proposal = review_proposal(proposal, e.rooms, manual=manual, excluded=groups.get("excluded", []))
@@ -1225,8 +1260,27 @@ class Manager:
                                 excluded_ids=sibling_ids, excluded_names=sibling_names,
                                 excluded_new_ids=archived_ids, excluded_new_names=archived_names,
                                 catalog_prices=self.store.meta.get("catalog_prices", {}).get(key, {}))
+                        checked_at = now()
+                        exclusive = None
+                        if group_offer_checks and not (catalog_failed or conflict or key in self.store.meta["archived"]
+                                or e.company_id in self.store.meta.get("held_companies", ())):
+                            apply_catalog_rates(group_offer_checks, self.store.meta.get("catalog_prices", {}).get(key, {}), checkin)
+                            exclusive = project_exclusive_offers(e.rooms, {"group_offer_reviews": zone_reviews,
+                                "date": checkin.isoformat(), "checked_at": checked_at, "db_count": len(e.rooms),
+                                "room_checks": room_checks, "group_offer_checks": group_offer_checks, "selected_day_sales": selected_sales},
+                                {"snapshot": {**snapshot, "checkin_date": checkin.isoformat()}, "checked_at": checked_at},
+                                company_id=e.company_id, rules=self.rules(e.company_id), bindings=self.catalog_bindings(e),
+                                excluded_ids=sibling_ids | archived_ids, excluded_names=sibling_names | archived_names)
+                            if exclusive:
+                                zone_reviews = exclusive["group_offer_reviews"]
+                                selected_sales = exclusive["selected_day_sales"]
+                                group_issue = exclusive_review(exclusive["exclusive_offers"])
+                                if group_issue and not zone_reviews:
+                                    result.status = group_issue[2]
+                                    proposal["review_reason"] = result.status
                         roster_complete = bool(selected_sales and selected_sales.get("count_basis") == "registered_closure"
-                            and not selected_sales["unknown"] and not (catalog_failed or conflict or zone_reviews
+                            and not selected_sales["unknown"] and not selected_sales.get("physical_scope_unknown")
+                            and not (catalog_failed or conflict or zone_reviews
                             or proposal.get("changed") or proposal.get("review") or key in preserved_proposals)
                             and result.occupancy_scope != "room_type" and not result.raw_observation)
                         if roster_complete:
@@ -1234,7 +1288,12 @@ class Manager:
                             pending_identity = (key in selected_review and any(not row.get("item_key")
                                                 for row in selected_sales["rooms"]))
                             roster_complete = (not pending_identity and set(result.missing_rooms) <= inferred
-                                               and (ok or bool(result.missing_rooms)))
+                                               and (ok or bool(result.missing_rooms) or exclusive is not None)
+                                               and (not exclusive or not exclusive_review(exclusive["exclusive_offers"])))
+                        roster_missing = selected_sales.get("unknown", 0) if selected_sales and selected_sales.get("listing_source") else 0
+                        if roster_missing:
+                            ok = counting_eligible = False
+                            reservation_fact = revenue = None
                         if roster_complete:
                             ok = True
                             proposal["collection_review"] = False
@@ -1243,7 +1302,6 @@ class Manager:
                                    and core.write_result_row(wb, result, checkin, reservation_fact=reservation_fact,
                                                              ledger_revenue=revenue, registered_sales=selected_sales))
                         history_changed = history_changed or written
-                        checked_at = now()
                         with self.lock:
                             if not catalog_failed:
                                 sources = self.data["dated_sources" if kind == "collect" else "catalogs"]
@@ -1272,7 +1330,7 @@ class Manager:
                                     "priced_rooms": priced_rooms, "revenue": revenue, "counting_eligible": counting_eligible,
                                     "manual_source": manual_source, "collection_review": bool(proposal.get("collection_review")),
                                     "db_count": len(e.rooms), "missing": result.missing_count,
-                                    "physical_room_count": len(counted.rooms) if rate_plans or excluded_offers or zone_reviews else None,
+                                    "physical_room_count": len(counted.rooms) if rate_plans or excluded_offers or zone_reviews or exclusive else None,
                                     "duplicate_rate_plans": rate_plans,
                                     "excluded_group_offers": excluded_offers, "group_offer_reviews": zone_reviews,
                                     "reserved_rooms": result.reserved_rooms, "missing_rooms": result.missing_rooms,
@@ -1282,10 +1340,21 @@ class Manager:
                                     "diagnosis": changes,
                                     "stay_units": [dict(title=c["title"], state=c["availabilityState"],
                                         evidence=c["stayEvidence"]) for c in matches if c and c.get("stayEvidence")]}
-                                if roster_complete and result.status != "정상":
+                                if not catalog_failed and not conflict:
+                                    products = grouped_sale_products(e.rooms, observation, self.data["dated_sources"].get(e.company_id),
+                                        company_id=e.company_id, rules=self.rules(e.company_id), bindings=self.catalog_bindings(e),
+                                        excluded_ids=sibling_ids | archived_ids)
+                                    if products:
+                                        observation["grouped_sale_products"] = products
+                                if roster_missing:
+                                    observation["source_status"] = result.status
+                                    observation["status"] = f"선택 날짜 객실 원본 미확인 {roster_missing}개"
+                                elif roster_complete and result.status != "정상":
                                     observation["source_status"] = result.status
                                 if reservation_fact is not None:
                                     observation["reservation_fact"] = reservation_fact
+                                if exclusive:
+                                    observation["exclusive_offers"] = exclusive["exclusive_offers"]
                                 if group_offer_checks:
                                     observation["group_offer_checks"] = group_offer_checks
                                 if key in selected_review:
@@ -1587,7 +1656,7 @@ class Manager:
         for merged in list(ws.merged_cells.ranges):
             ws.unmerge_cells(str(merged))
         ws.delete_rows(1, ws.max_row)
-        ws.append(["업체번호", "대분류", "중분류", "체크인", "마감 객실", "등록 사이트 수", "DB 객실", "예약률·가동률", "입력 금액", "추정 매출", "수집 상태", "확인 시각"])
+        ws.append(["업체번호", "대분류", "중분류", "체크인", "마감 객실", "등록 사이트 수", "DB 객실", "예약률·가동률", "입력 금액", "추정 매출", "수집 상태", "확인 시각", "확인 예약분 소계(원)"])
         day = checkin.isoformat()
         for entry in self.state(histories={})["entries"]:
             if entry["archived"]:
@@ -1597,15 +1666,17 @@ class Manager:
             if result and result.get("date") != day:
                 status = "이전 기록 / 재수집 필요"
             sales = observed_day_sales(entry, day)
-            if sales and sales["unknown"]:
+            if sales and sales.get("physical_scope_unknown"):
+                status = "판매상품 예약 확인 · 실물 객실 수 미확인"
+            elif sales and sales["unknown"]:
                 status = f"일부 조회 · 등록 {sales['registered']}개 중 상태 미확인 {sales['unknown']}개"
             reserved = sales["reserved"] if sales else None
-            total = sales["total"] if sales else None
+            total = sales["total"] if sales and not sales.get("physical_scope_unknown") else None
             manual = (entry.get("price_policy") or {}).get("mode") == "manual"
             ws.append([entry["company_id"], entry["major"], entry["sheet_title"], result.get("date", ""), reserved,
                 total, len(entry["rooms"]), reserved / total if total else None,
                 exact_price(entry["price"]) if manual else None, sales["revenue"] if sales else None,
-                status, result.get("checked_at", "")])
+                status, result.get("checked_at", ""), sales.get("known_revenue") if sales else None])
         for cell in ws[1]:
             cell.fill = PatternFill("solid", fgColor="13734D")
             cell.font = Font(name="맑은 고딕", color="FFFFFF", bold=True, size=10)
@@ -1620,7 +1691,8 @@ class Manager:
             row[7].number_format = "0.0%"
             row[8].number_format = "#,##0"
             row[9].number_format = "#,##0"
-        for col, width in zip("ABCDEFGHIJKL", [18, 22, 30, 15, 12, 12, 12, 12, 18, 18, 42, 23]):
+            row[12].number_format = "#,##0"
+        for col, width in zip("ABCDEFGHIJKLM", [18, 22, 30, 15, 12, 12, 12, 12, 18, 18, 42, 23, 22]):
             ws.column_dimensions[col].width = width
         ws.freeze_panes = "D2"
         ws.auto_filter.ref = ws.dimensions

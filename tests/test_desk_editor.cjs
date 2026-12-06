@@ -7,7 +7,7 @@ const helpers = app.slice(app.indexOf("function ledgerUnitPrice"),app.indexOf("f
   + app.slice(app.indexOf("function confirmedClosure"), app.indexOf("function rawAvailabilityOnly"))
   + app.slice(app.indexOf("function historyStamp"), app.indexOf("function cleanHistory"));
 const metrics = fs.readFileSync("app/web/desk-metrics.js","utf8");
-Object.assign(global,vm.runInNewContext(helpers + metrics + "\n({ledgerUnitPrice,deskCheckedItem,deskReservationClearsReview,deskSelectedRooms})", {URL}));
+Object.assign(global,vm.runInNewContext(helpers + metrics + "\n({ledgerUnitPrice,deskCheckedItem,deskReservationClearsReview,deskSelectedRooms,datedBookingItem,deskListingEvidence})", {URL}));
 const {render, selectedChecks, observation, catalogAction} = require("../app/web/desk-editor.js");
 
 const day = "2026-12-06";
@@ -53,7 +53,7 @@ test("재접속한 로컬 편집의 객실·단가·확인과 소스 텍스트�
   assert.match(html, /data-desk-removal checked/);
   assert.match(html, /value="155000"/);
   assert.match(html, /value="234000"/);
-  assert.match(html, /&lt;script&gt;bad\(\)&lt;\/script&gt;/);
+  assert.match(html, /분류 &quot;&lt;확인&gt;&quot;/);
   assert.doesNotMatch(html, /<script>/);
   assert.match(html, /등록 객실과 수집 근거/);
 });
@@ -129,7 +129,7 @@ test("날짜 미지정 원장 상품과 최고단가를 선택일 표시가·직
   assert.match(cleared,/수집 시 원장 단가 95,000원 · AI 원장 최고가/);
   assert.match(cleared,/AI 기준가 미확인/); assert.doesNotMatch(cleared,/<strong>AI 기준가 95,000원/);
   const failed=render({...entry, catalog_review:{...review,verified:false,reason:"상품 목록 미확인",needs_review:true}},null,{day});
-  assert.match(failed,/판매상품 원본 미확인/); assert.doesNotMatch(failed,/판매상품 2개|AI 기준가 95,000원/);
+  assert.match(failed,/등록할 객실이 바뀌었는지/); assert.doesNotMatch(failed,/판매상품 2개|AI 기준가 95,000원/);
 });
 
 const reviewRetry = {verified:false,source_count:null,unresolved_count:null,matched_count:0,priced_count:0,rooms:[],
@@ -157,7 +157,7 @@ test("실제 객실 변경과 비어 있는 단가는 원장 편집에서 조치
   assert.ok(catalogAction({...manualRoster,catalog_review:{...reviewRetry,reason:"판매 업체 번호 충돌"}}));
   assert.ok(catalogAction({...manualRoster,proposal:{added:["C"]}}));
   assert.ok(catalogAction({...manualRoster,room_inventory:[{room:"A",units:["A1"]}]}));
-  assert.ok(catalogAction({...manualRoster,result:{...entry.result,group_offer_reviews:{A:"수량 미확인"}}}));
+  assert.equal(catalogAction({...manualRoster,result:{...entry.result,group_offer_reviews:{A:"수량 미확인"}}}).label,"통대관");
   assert.ok(catalogAction({...manualRoster,catalog_match:{...matchedCatalog,rooms:{A:matchedCatalog.rooms.A,B:matchedCatalog.rooms.A}}}));
   assert.equal(catalogAction({...manualRoster,review_recollection_pending:true}).label,"저장한 객실 재수집");
 });
@@ -203,9 +203,9 @@ test("수정 후 같은 원장을 재수집한 날에는 확인된 개별 자리
   assert.equal((live.match(/data-desk-live-room /g) || []).length,2);
   assert.match(live,/예약 완료 <b>1개<\/b> \/ 등록 사이트 <b>2개<\/b> · 가동률 <b>50%<\/b> · 예약 가능 <b>1개/);
   assert.match(live,/50,000원<small>직접 입력<\/small><\/td><td>50,000원/);
-  assert.doesNotMatch(live,/통대관 A|재고 미확인|data-desk-room-name|data-desk-remove/);
+  assert.match(live,/통대관 A/); assert.doesNotMatch(live,/재고 미확인|data-desk-room-name|data-desk-remove/);
   assert.equal((ledger.match(/data-desk-room-name /g) || []).length,4);
-  assert.match(ledger,/대관 상품 예약 가능/); assert.match(ledger,/실물 객실 수 확인 필요/);
+  assert.match(ledger,/대관 상품 예약 가능/); assert.match(ledger,/한 팀이 구역 전체를 써요/);
   assert.doesNotMatch(ledger,/^ open/);
   assert.match(render(sample,{rooms:sample.rooms.join("\n")},{day}),/class="desk-registered-editor" open>/);
   const notYet = render({...sample, review_recollection_attempted:false},null,{day}).split('<details class="desk-registered-editor"')[0];
@@ -224,4 +224,46 @@ test("미등록 상품은 등록 사이트 예약률과 편집 목록에 포함�
   assert.equal((ledger.match(/data-desk-room-name /g)||[]).length,2);
   const wrongDay={...saved,result:{...saved.result,selected_day_sales:{...saved.result.selected_day_sales,date:"2026-12-04"}}};
   assert.doesNotMatch(render(wrongDay,null,{day}).split('<details class="desk-registered-editor"')[0],/새 자리/);
+});
+
+test("canonical ledger warning stays actionable on mixed rooms and an exclusive offer", () => {
+  const review={...reviewRetry,user_action_required:true}, sample={...manualRoster,catalog_review:review,
+    result:{...manualRoster.result,group_offer_reviews:{A:"통대관"}}};
+  assert.equal(catalogAction(sample).label,"통대관");
+  assert.match(catalogAction({...sample,unit_prices:{A:250000}}).label,/단가/);
+  assert.match(catalogAction({...sample,changed:true}).label,/재수집/);
+  assert.ok(catalogAction({...sample,result:{...sample.result,status:"상품 중복"}}));
+  assert.equal(catalogAction({...sample,catalog_review:{...review,user_action_required:false}}),null);
+});
+
+test("원장 점검의 묶음상품 예외는 업체·날짜·상품 목록·원장 단가를 모두 확인했을 때만 적용한다", () => {
+  const source={company_id:"123",date:day,merchant_path:"/booking/3/bizes/123",
+    url:"https://m.place.naver.com/accommodation/123/room?checkin=20261206&checkout=20261207"};
+  const offer={room:"A",item_key:available.identity_item_key,date:day,source_url:available.source_url,
+    checked_at:day+"T13:10:00",listing_url:source.url,price_amount:250000,price_source:"manual",
+    structure:"one_sale_product",product_count:1,physical_count:null,counted:false,overlaps_registered:[],availability_state:"no_closure"};
+  const e={...manualRoster,room_inventory:[{room:"A",units:["A-1","A-2"]}],
+    result:{...entry.result,checked_at:offer.checked_at,selected_day_sales:{listing_source:source},grouped_sale_products:[offer]}};
+  assert.equal(catalogAction(e),null);
+  assert.match(render(e,null,{day}),/묶음 판매 · 원장 단가 250,000원 · 조회 2026-12-06 13:10/);
+  for (const fields of [{item_key:offer.item_key+"0"},{source_url:offer.source_url.replace("2026-12-06","2026-12-05")},
+      {listing_url:source.url+"#other"},{checked_at:day+"T11:00:00"},{overlaps_registered:["B"]},{physical_count:2},{product_count:2}]) {
+    assert.ok(catalogAction({...e,result:{...e.result,grouped_sale_products:[{...offer,...fields}]}}));
+  }
+  assert.match(catalogAction({...e,unit_prices:{A:250000}}).label,/단가/);
+  assert.ok(catalogAction({...e,catalog_review:{...reviewRetry,user_action_required:true}}));
+});
+
+test("판매 목록과 원장에 있는 통대관 예약 1건은 판매 표에서 한 번 집계된다", () => {
+  const key=available.identity_item_key, booked={...available,item_key:key,registered:true,
+    sale_confirmed:true,availability_state:"closed",sale_unit:"exclusive_group"};
+  const offer={room:"A",item_key:key,date:day,checked_at:day+"T17:10:00",source_url:available.source_url,state:"closed",
+    sale_confirmed:true,counted:true,rate_source:"manual",rate_amount:110000};
+  const e={...entry,rooms:["A"],result:{...entry.result,checked_at:offer.checked_at,exclusive_offers:[offer],
+    selected_day_sales:{date:day,total:1,registered:1,reserved:1,available:0,unknown:0,added:0,rooms:[booked]}}};
+  const [live,ledger]=render(e,null,{day}).split('<details class="desk-registered-editor"');
+  assert.equal((live.match(/data-desk-live-room /g)||[]).length,1);
+  assert.match(live,/통대관 · 한 팀 예약/); assert.doesNotMatch(live,/별도 판매 상품/);
+  assert.match(live,/예약 완료 <b>1개/);
+  assert.match(ledger,/예약마감/); assert.match(ledger,/통대관 · 원장 단가 110,000원/);
 });

@@ -5,7 +5,7 @@ import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_FILES = ['booking_manager.py', 'booking_store.py', 'booking_discovery.py', 'booking_matches.py', 'booking_group_matches.py',
-             'booking_pricing.py', 'booking_catalog_source.py', 'booking_detail.py', 'booking_schedule.py', 'booking_business.py',
+             'booking_pricing.py', 'booking_catalog_source.py', 'booking_exclusive.py', 'booking_grouped_products.py', 'booking_detail.py', 'booking_schedule.py', 'booking_business.py',
              'booking_daily_report.py', 'booking_selected_sales.py', 'booking_catalog_review.py', 'company_report.py', 'room_stays.py',
              'naver_room_booking_upgraded.py', 'room_classifier.py', 'room_reconcile.py', 'booking_file_lock.py']
 WEB_SCRIPTS = ['lucide.min.js', 'desk-drafts.js', 'desk-metrics.js', 'desk-editor.js', 'desk.js', 'app.js']

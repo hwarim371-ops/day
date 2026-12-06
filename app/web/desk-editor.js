@@ -172,11 +172,12 @@ var BookingDeskEditor = (() => {
   ]);
   const rosterProduct = /^product:(\/booking\/\d+\/bizes\/\d+)\/items\/\d+$/;
   const nonempty = value => typeof value === "object" && value !== null ? Object.keys(value).length > 0 : !!value;
-  function catalogRoomIds(entry, review, rooms) {
+  function catalogRoomIds(entry, review, rooms, grouped) {
     const ids = new Map(rooms.map(name => [name,new Set()])), witnessed = new Map();
     const remember = (name,id) => {
       if (ids.has(name)) {ids.get(name).add(id); witnessed.set(name,id);}
     };
+    for (const [name,id] of grouped || []) remember(name,id);
     for (const [name,row] of Object.entries(entry.catalog_match?.rooms || {})) {
       if (typeof row?.source_checked_at === "string" && row.source_checked_at.includes("T") && Number.isFinite(Date.parse(row.source_checked_at)))
         remember(name,row.item_key);
@@ -237,6 +238,54 @@ var BookingDeskEditor = (() => {
     return !!merchant && products.every(p => rooms.includes(p?.room_name) && rosterProduct.exec(p.item_key)?.[1] === merchant)
       && new Set(products.map(p => p.room_name)).size === n && new Set(products.map(p => p.item_key)).size === n;
   }
+  function reviewNote(entry, category, day) {
+    const r = entry.result || {};
+    if (!sameDate(entry,day)) return null;
+    if (r.status?.startsWith("오류") || entry.proposal?.error)
+      return {label:"접속 실패", detail:"예약 페이지를 열지 못했습니다. 다음 수집 때 다시 확인합니다."};
+    if (category?.unknown > 0 || category?.partial)
+      return {label:"목록 누락", detail:"당일 예약 목록에서 확인한 객실만 집계했습니다."};
+    const groups = (entry.room_inventory || []).filter(g => g?.units?.length > 1);
+    const grouped = r.grouped_sale_products || [];
+    const overlap = grouped.find(offer => offer.overlaps_registered?.length);
+    if (overlap) {
+      const separate = overlap.overlaps_registered.join(", ");
+      return {label:"묶음 판매", detail:separate + "은 단독으로도 판매합니다. 묶음 상품만으로 나머지 객실의 예약 여부를 알 수 없습니다.", neutral:true};
+    }
+    if (groups.length) {
+      const name = groups[0].room;
+      return {label:"묶음 판매", detail:name + " 상품을 객실별로 따로 예약할 수 있는지 확인해 주세요."};
+    }
+    if (grouped.length) return {label:"묶음 판매", detail:"함께 판매하는 상품은 따로 표시하고 개별 객실 집계에서 제외했습니다.", informational:true};
+    if (r.exclusive_offers?.length || Object.keys(r.group_offer_reviews || {}).length)
+      return {label:"통대관", detail:"한 팀이 구역 전체를 써요. 따로 수정할 필요가 없습니다.", informational:true};
+    if (r.status !== "정상" && (r.missing || r.collection_review)) {
+      return {label:"목록 누락", detail:"당일 예약 목록에서 확인한 객실만 집계했습니다."};
+    }
+    return null;
+  }
+  function groupedCatalogIds(entry, rooms) {
+    const groups = entry.room_inventory || [], ids = new Map();
+    if (!groups.length) return ids;
+    const r = entry.result || {}, day = r.date, next = nextNight(day), source = r.selected_day_sales?.listing_source;
+    if (!next || !sameDate(entry,day) || !catalogStamp(r.checked_at) || !deskListingEvidence(source,entry,day,next)) return null;
+    for (const group of groups) {
+      if (!group || !rooms.includes(group.room) || ids.has(group.room) || !Array.isArray(group.units) ||
+          group.units.length < 2 || !group.units.every(name => typeof name === "string" && normalize(name))) return null;
+      const offers = (r.grouped_sale_products || []).filter(offer => offer?.room === group.room);
+      const offer = offers[0];
+      if (offers.length !== 1 || offer.date !== day || offer.checked_at !== r.checked_at || offer.listing_url !== source.url ||
+          !offer.item_key || rosterProduct.exec(offer.item_key)?.[1] !== source.merchant_path ||
+          datedBookingItem(offer.source_url,day,next) !== offer.item_key || offer.structure !== "one_sale_product" ||
+          offer.product_count !== 1 || offer.physical_count !== null || offer.counted !== false) return null;
+      const members = new Set(group.units.map(normalize));
+      const overlap = rooms.filter(name => members.has(normalize(name)));
+      if (!Array.isArray(offer.overlaps_registered) || offer.overlaps_registered.length !== overlap.length ||
+          !overlap.every((name,index) => name === offer.overlaps_registered[index])) return null;
+      ids.set(group.room,offer.item_key);
+    }
+    return ids;
+  }
   function catalogAction(entry) {
     const review = entry.catalog_review;
     if (!review || (review.user_action_required ?? review.needs_review) !== true) return null;
@@ -246,20 +295,30 @@ var BookingDeskEditor = (() => {
     const pending = (entry.changed || entry.review_recollection_pending || entry.pending_collection)
       && !(entry.review_recollection_attempted || entry.review_identity_attempted);
     const changed = ["changed","added","removed","review","manual_new","manual_new_review","verified_change"].some(key => nonempty(proposal[key]));
-    const units = nonempty(entry.room_inventory) || nonempty(result.group_offer_reviews) || result.occupancy_scope === "room_type";
+    const grouped = groupedCatalogIds(entry,rooms);
+    const units = grouped === null || nonempty(result.group_offer_reviews) || result.occupancy_scope === "room_type";
     const duplicate = /중복/.test(result.status || "") || /중복/.test(result.source_status || "");
-    const ids = catalogRoomIds(entry,review,rooms), match = entry.catalog_match;
+    const ids = catalogRoomIds(entry,review,rooms,grouped), match = entry.catalog_match;
     const complete = (match?.status === "matched" && match.expected === rooms.length && match.matched === rooms.length)
       || (review.verified === true && review.inventory_verified === true);
     const approved = validNames && ids && (entry.room_authority === "manual" || (complete && ids.size === rooms.length));
     const retry = retryOnlyCatalog(review,rooms), missing = missingRates(entry,rooms,ids);
     if (review.user_action_required !== true && retry && approved && !missing.length && !entry.archived && !entry.held
         && review.registered_count === rooms.length && !pending && !result.superseded && !changed && !units && !duplicate) return null;
-    if (!validNames || changed || duplicate || units || review.registered_count !== rooms.length || (!retry && !/단가/.test(review.reason || ""))) {
-      const instruction = "등록 객실명과 판매상품을 대조하고 포함할 객실을 선택하세요.";
-      return {label:"객실 목록 확인", detail:retry || !review.reason ? instruction : review.reason + ". " + instruction};
-    }
     if (pending || result.superseded) return {label:"저장한 객실 재수집", detail:"저장한 캠핑장을 일괄 재수집해 변경된 객실을 확인하세요."};
+    if (retry && validNames && !changed && !duplicate) {
+      if (!ids) return {label:"객실 상품 연결 확인", detail:"같은 객실에 서로 다른 예약 상품이 연결됐습니다. 상품 연결을 확인해 주세요."};
+      if (missing.length) return {label:`객실 단가 ${missing.length}개 확인`, detail:"객실별 단가를 확인해 입력하거나 같은 단가를 쓰는 객실에는 공통 단가를 입력하세요."};
+      if (entry.room_inventory?.length || result.grouped_sale_products?.length) {
+        return {label:"묶음 판매", detail:reviewNote(entry,null,result.date)?.detail || "함께 판매하는 상품입니다."};
+      }
+      if (result.exclusive_offers?.length || Object.keys(result.group_offer_reviews || {}).length)
+        return {label:"통대관", detail:"한 팀이 구역 전체를 써요. 따로 수정할 필요가 없습니다."};
+    }
+    if (!validNames || changed || duplicate || units || review.registered_count !== rooms.length || (!retry && !/단가/.test(review.reason || ""))) {
+      const instruction = "등록할 객실이 바뀌었는지 확인해 주세요.";
+      return {label:"객실 목록 확인", detail:instruction};
+    }
     if (!approved) return {label:"객실 상품 연결 확인", detail:"등록 객실과 예약 사이트의 상품을 대조한 뒤 ‘상품 포함·제외 편집’에서 연결을 확인하세요."};
     if (missing.length) return {label:`객실 단가 ${missing.length}개 확인`, detail:"객실별 단가를 확인해 입력하거나 같은 단가를 쓰는 객실에는 공통 단가를 입력하세요."};
     return {label:"객실 목록 확인", detail:review.reason || "등록 객실과 판매상품을 대조하세요."};
@@ -270,7 +329,6 @@ var BookingDeskEditor = (() => {
     const action = catalogAction(entry);
     if (!action && review.verified === false) return "";
     const metrics = [];
-    if (review.verified !== true) metrics.push("판매상품 원본 미확인");
     for (const [key,label] of [["source_count","판매상품"],["registered_count","등록 객실"],["matched_count","상품 연결"],["priced_count","가격 확인"]]) {
       if (key !== "registered_count" && review.verified !== true) continue;
       if (Number.isSafeInteger(review[key]) && review[key] >= 0) metrics.push(label + " " + review[key] + "개");
@@ -349,10 +407,16 @@ var BookingDeskEditor = (() => {
       : text.length > (key === "major" ? 120 : 150);
   }
   function evidenceCell(check, entry, name, day) {
+    const offer = name && datedOffers(entry,day).find(row => row.room === name && !row.legacy);
+    if (offer) {
+      const tone = offer.label === "예약마감" ? "confirmed" : offer.label === "예약 가능" ? "available" : offer.label === "마감 표시 없음" ? "listed" : "unknown";
+      const price = offer.price === null ? "" : " · 원장 단가 " + offer.price.toLocaleString("ko-KR") + "원";
+      return roomBadge({tone, label:offer.label}) + `<small>${offer.state ? "통대관" : "묶음 판매"}${price}${offer.stamp ? " · 조회 " + escape(offer.stamp) : ""}</small>`;
+    }
     const o = observation(check);
     const group = name && sameDate(entry,day) && (own(entry.result.group_offer_reviews,name) || own(entry.result.excluded_group_offers,name));
     const label = group ? (check ? "대관 상품 " + o.label : "대관 상품 · 판매 상태 미확인") : (o.label === "미확인" ? "예약 상태 미확인" : o.label);
-    const groupNote = group ? `<small>${own(entry.result.group_offer_reviews,name) ? "대관 구역의 실물 객실 수 확인 필요" : "선택일 개별 객실 집계 제외"}</small>` : "";
+    const groupNote = group ? `<small>${own(entry.result.group_offer_reviews,name) ? "통대관 · 한 팀이 구역 전체를 써요. 따로 수정할 필요가 없습니다." : "선택일 개별 객실 집계 제외"}</small>` : "";
     const amount = ledgerUnitPrice(check);
     const applied = check?.price_source === "manual" ? "직접 입력" : "AI 원장 최고가";
     return roomBadge(o,label) + (check?.status_basis === "no_closure" ? "<small>마감 표시 없음</small>" : "") +
@@ -380,7 +444,37 @@ var BookingDeskEditor = (() => {
     }
     return rooms;
   }
-  function salesTable(rooms, day, category) {
+  function datedOffers(entry, day) {
+    if (!sameDate(entry,day)) return [];
+    const r = entry.result, next = nextNight(day);
+    const exclusive = r.exclusive_offers || (r.group_offer_checks || []).filter(c => own(r.group_offer_reviews,c.room)).map(c => ({
+      room:c.room, item_key:c.identity_item_key, source_url:c.source_url, date:r.date, checked_at:r.checked_at,
+      state:"listed", rate_amount:ledgerUnitPrice(c), rate_source:c.price_source, counted:false, legacy:true
+    }));
+    const offers = [...exclusive, ...(r.grouped_sale_products || [])];
+    return offers.filter(offer => offer?.date === day && entry.rooms?.includes(offer.room) && offer.item_key &&
+      datedBookingItem(offer.source_url,day,next) === offer.item_key).map(offer => {
+      const state = offer.state || offer.availability_state;
+      const label = state === "closed" ? "예약마감" : state === "available" ? "예약 가능" :
+        state === "listed" || state === "no_closure" ? "마감 표시 없음" : "예약 상태 미확인";
+      const price = offer.state ? ledgerUnitPrice({price_amount:offer.rate_amount,price_source:offer.rate_source}) : ledgerUnitPrice(offer);
+      return {...offer, label, price, stamp:catalogStamp(offer.checked_at || r.checked_at)};
+    });
+  }
+  function otherOffers(entry, day, countedRows) {
+    const rows = [];
+    for (const offer of datedOffers(entry,day)) {
+      if (countedRows.some(row => row.item_key === offer.item_key)) continue;
+      const scope = (offer.scope_members || []).map(m => m.count > 1 ? m.label + " " + m.count + "실" : m.label).filter(Boolean).join(" · ");
+      const saleNote = offer.state === "listed" ? "당일 판매 여부 미확인 · " : "";
+      const counts = offer.counted ? "판매 단위 집계 확인 중" : "개별 객실 집계에서 제외";
+      rows.push(`<li>${productAnchor(offer.room,productUrl(offer.item_key,day,nextNight(day)),"data-desk-offer-link")}
+        · ${escape(offer.label)} · ${offer.price === null ? "원장 단가 미확인" : "원장 단가 " + offer.price.toLocaleString("ko-KR") + "원"}
+        ${offer.stamp ? ` · 조회 ${escape(offer.stamp)}` : ""}<small>${scope ? "포함 " + escape(scope) + " · " : ""}${saleNote}${counts}</small></li>`);
+    }
+    return rows.length ? '<div class="desk-offers"><strong>별도 판매 상품</strong><ul>' + rows.join("") + '</ul></div>' : "";
+  }
+  function salesTable(rooms, day, category, entry) {
     if (!rooms.length) {
       const empty = category?.off ? "휴장일입니다." : category?.entry.held ? "수집 보류 중입니다." : "선택일 예약 상태를 확인할 수 없습니다.";
       return `<p class="desk-sales-empty">${empty}</p>`;
@@ -390,7 +484,9 @@ var BookingDeskEditor = (() => {
     const reserved = rooms.filter(row => row.sale_confirmed === true).length;
     const unknown = rooms.length - available - reserved;
     const rate = (100 * reserved / rooms.length).toLocaleString("ko-KR",{maximumFractionDigits:1});
-    const counts = `<p class="desk-category-figures">예약 완료 <b>${reserved}개</b> / 등록 사이트 <b>${rooms.length}개</b> · 가동률 <b>${rate}%</b> · 예약 가능 <b>${available}개</b>${unknown ? " · 일부 조회 · 상태 미확인 " + unknown + "개" : ""}</p>`;
+    const checked = catalogStamp(entry.result?.checked_at);
+    const subtotal = unknown && Number.isFinite(category?.knownRevenue) ? " · 확인분 예상 매출 " + category.knownRevenue.toLocaleString("ko-KR") + "원" : "";
+    const counts = `<p class="desk-category-figures">예약 완료 <b>${reserved}개</b> / 등록 사이트 <b>${rooms.length}개</b> · ${category?.physicalScopeUnknown ? "판매 단위 예약률" : unknown ? "확인된 예약 비율" : "가동률"} <b>${rate}%</b> · 예약 가능 <b>${available}개</b>${unknown ? " · 일부 조회 · 상태 미확인 " + unknown + "개" : ""}${subtotal}${category?.physicalScopeUnknown ? " · 통대관에 포함된 실물 객실 수 미확인" : ""}${checked ? ` <small>조회 ${escape(checked)}</small>` : ""}</p>`;
     const rows = rooms.map(row => {
       const o = observation(row), price = ledgerUnitPrice(row);
       const amount = price !== null ? price.toLocaleString("ko-KR") + "원" : "";
@@ -401,7 +497,7 @@ var BookingDeskEditor = (() => {
       const name = url ? productAnchor(row.room,url,"data-desk-live-room")
         : row.status_basis === "no_closure" && row.source_url ? `<a href="${escape(row.source_url)}" target="_blank" rel="noopener noreferrer" aria-label="${escape(row.room)} 당일 예약 목록 열기">${escape(row.room)}</a>`
         : escape(row.room);
-      return `<tr><td>${name}</td>
+      return `<tr><td>${name}${row.sale_unit === "exclusive_group" ? "<small>통대관 · 한 팀 예약</small>" : ""}</td>
         <td>${roomBadge(o)}${row.status_basis === "no_closure" ? "<small>마감 표시 없음</small>" : ""}</td><td>${basis}</td><td>${estimate}</td></tr>`;
     }).join("");
     return counts + `<table class="desk-sales-table"><caption class="desk-sr">${escape(day)} 개별 자리 예약 현황</caption>
@@ -453,7 +549,7 @@ var BookingDeskEditor = (() => {
     const rangeLinks = rangeProducts(entry, ranges), next = nextNight(day);
     const link = typeof deskVenueUrl === "function" ? deskVenueUrl([entry],day) : sourceUrl(entry,day);
     const catalogLink = typeof deskVenueUrl === "function" ? deskVenueUrl([entry],day,true) : "";
-    const issue = proposal.error || (result.status === "정상" || deskReservationClearsReview(entry, category, day) ? "" : result.status);
+    const note = reviewNote(entry, category, day);
     const sourceItems = Object.values(entry.item_groups || {}).some(items => Array.isArray(items) && items.length);
     const proposalReadyNow = typeof proposalReady === "function" && proposalReady(entry);
     const err = draft ? validation(entry, form) : "";
@@ -465,10 +561,11 @@ var BookingDeskEditor = (() => {
         <div class="desk-source-links">
           ${catalogLink ? `<a href="${escape(catalogLink)}" target="_blank" rel="noopener noreferrer">상품 소개 최고가 ↗</a>` : ""}
           ${link ? `<a href="${escape(link)}" target="_blank" rel="noopener noreferrer">${catalogLink ? "당일 예약 목록" : "등록 플레이스 예약 페이지"} ↗</a>` : ""}</div></header>
-      ${salesTable(confirmed,day,category)}
+      ${note ? `<div class="desk-edit-issue${note.informational || note.neutral ? " desk-edit-info" : ""}"><strong>${escape(note.label)}</strong><span>${escape(note.detail)}</span></div>` : ""}
+      ${salesTable(confirmed,day,category,entry)}
+      ${otherOffers(entry,day,confirmed)}
       <details class="desk-registered-editor" ${draft ? "open" : ""}><summary>등록 객실 편집 · ${(entry.rooms || []).length}개</summary>
       ${catalogSummary(entry)}
-      ${issue ? `<div class="desk-edit-issue"><strong>점검 사유</strong><span>${escape(issue)}</span></div>` : ""}
       <fieldset class="desk-edit-fields" aria-describedby="${slug}-error" ${locked || entry.archived ? "disabled" : ""}>
         <legend class="desk-sr">${escape(entry.sheet_title)} 수정 내용</legend>
         <div class="desk-edit-controls"><label class="desk-base-line"><span>공통 단가 <small>원 / 1박</small></span><input data-desk-base type="text" inputmode="numeric" aria-invalid="${invalidBase}" value="${escape(form.price)}" placeholder="자동 수집" aria-label="공통 단가 (원)"></label>
@@ -642,6 +739,6 @@ var BookingDeskEditor = (() => {
       container.removeEventListener("toggle", onToggle, true);
     };
   }
-  return {render, bind, selectedChecks, observation, catalogAction};
+  return {render, bind, selectedChecks, observation, catalogAction, reviewNote};
 })();
 if (typeof module !== "undefined" && module.exports) module.exports = BookingDeskEditor;

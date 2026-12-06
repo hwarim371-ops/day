@@ -77,6 +77,8 @@ const CampingDesk = (() => {
     const r = entry.result, p = entry.proposal;
     if (!r && !p?.changed && !p?.error) return "";
     if (r?.status?.startsWith("오류") || p?.error) return "수집 오류";
+    const note = BookingDeskEditor.reviewNote(entry,category,day());
+    if (note) return note.informational ? "" : note.label;
     if (deskReservationClearsReview(entry, category, day())) return "";
     if (p?.added?.length || p?.review?.length || p?.manual_missing?.length || p?.manual_new_review) return "객실 구성 확인";
     if (r?.missing > 0 || r?.collection_review || p?.collection_review) return "예약 원본 확인";
@@ -164,9 +166,7 @@ const CampingDesk = (() => {
     return model;
   }
   function tone(state, text) {
-    const label = state === "review" ? "점검 필요" : text;
-    const detail = state === "review" ? `<small class="desk-status-reason">${esc(text)}</small>` : "";
-    return `<span class="desk-status" data-state="${state}"><span class="desk-status-mark" aria-hidden="true"></span>${esc(label)}</span>${detail}`;
+    return `<span class="desk-status" data-state="${state}"><span class="desk-status-mark" aria-hidden="true"></span>${esc(text)}</span>`;
   }
   function stateOf(group) {
     if (group.entries.some(e => drafts.conflict(e))) return ["conflict", "원장 변경 · 비교 필요"];
@@ -180,13 +180,16 @@ const CampingDesk = (() => {
       if (!(group.capacity > 0)) return ["review", "재수집 후 예약 미확인"];
     }
     const issues = reasons(group);
-    if (group.capacity > 0 && group.partial) return ["review", "일부 조회 · 확인된 예약 기준"];
     if (issues.length) {
       const label = issues[0] + (issues.length > 1 ? " 외 " + (issues.length - 1) + "건" : "");
       return [issues.includes("수집 오류") ? "conflict" : "review", label];
     }
+    if (group.capacity > 0 && group.partial) return ["review", "일부 조회"];
     if (group.categories.some(c => c.entry.result?.parser_stale_only && c.entry.result?.date === day() && c.reservationRate == null)) return ["missing","새 기준 재수집"];
     if (group.off) return ["missing", "휴장"];
+    const info = typeof BookingDeskEditor !== "undefined" && group.categories
+      .map(c => BookingDeskEditor.reviewNote(c.entry,c,day())).find(note => note?.informational);
+    if (info) return ["ok", info.label];
     if (group.reservationRate == null && group.occupancyRate == null && group.revenue == null)
       return ["missing", group.categories.every(c => c.reason === "선택일 수집 기록 없음") ? "선택일 미수집" : "근거 미확인"];
     if (group.reservationRate != null && group.categories.every(c => c.off || c.reservationRate != null && c.capacity > 0)) {
@@ -202,10 +205,10 @@ const CampingDesk = (() => {
     const coverage = `${totals.reservationCompanies}/${totals.companies}개 업체 조회`;
     const count = registered == null ? "" : `${base} ${formatNumber(registered)}개 · `;
     const booked = totals.reserved == null ? "예약 완료 수 미확인" : `예약 완료 ${formatNumber(totals.reserved)}개`;
-    const scope = totals.capacity > 0 && totals.partial ? " · 일부 조회 · 확인된 예약 기준" : "";
+    const scope = totals.physicalScopeUnknown ? " · 통대관 포함 객실 수 미확인" : totals.capacity > 0 && totals.partial ? " · 일부 조회 · 확인된 예약 기준" : "";
     const list = [
-      ["가동률 (예약률)", rate(totals.reservationRate), `<em>${count}${booked}</em><span> · ${coverage}${scope}</span>`],
-      ["예상 매출", won(totals.revenue), measured(totals.revenueCompanies, totals.revenue == null ? "예약·단가 근거 미확인" : "원장 단가 확인 업체 합계")]
+      [totals.physicalScopeUnknown ? "판매 단위 예약률" : totals.unknown > 0 ? "확인된 예약 비율" : "가동률 (예약률)", rate(totals.reservationRate), `<em>${count}${booked}</em><span> · ${coverage}${scope}</span>`],
+      [totals.partial ? "확인분 예상 매출" : "예상 매출", won(totals.partial ? totals.knownRevenue : totals.revenue), measured(totals.revenueCompanies, totals.revenue == null ? "예약·단가 근거 미확인" : "원장 단가 확인 업체 합계")]
     ];
     $("#deskKpis").innerHTML = list.map(([label,value,detail]) => `<div class="desk-kpi"><span>${label}</span><strong${value === "미확인" ? ' class="desk-unknown"' : ""}>${value}</strong><small>${detail}</small></div>`).join("");
   }
@@ -369,12 +372,14 @@ const CampingDesk = (() => {
     const catalogStatus = first ? `<button class="desk-catalog-alert" type="button" data-desk-catalog="${esc(first.entry.key)}" aria-controls="desk-detail-${esc(group.id)}" title="${esc(first.action.detail)}">${esc(first.action.label)}${catalog.length > 1 ? " · " + catalog.length + "개 분류" : ""}</button>` : "";
     const dates = group.categories.filter(c => c.entry.result?.date === day())
       .map(c => c.entry.result.checked_at).filter(Boolean).sort();
+    const note = group.categories.map(c => BookingDeskEditor.reviewNote(c.entry,c,day())).find(n => n && n.label === state[1]);
+    const explanation = note ? `<small class="desk-status-reason">${esc(note.detail)}</small>` : "";
     const checked = dates.length ? `<small class="desk-observed-time">예약 조회 ${esc(formatTime(dates.at(-1)))}</small>` : "";
-    const revenue = group.revenue != null ? won(group.revenue) : group.missingPrices > 0
+    const revenue = group.revenue != null ? won(group.revenue) : group.unknown > 0 && group.knownRevenue != null ? "확인분 " + won(group.knownRevenue) : group.missingPrices > 0
       ? `예약 ${group.missingPrices}자리 단가 미확인` : group.reserved > 0 ? "예약 금액 미확인" : "미확인";
     const registered = group.registered ?? (day() === data.today ? group.entries.reduce((n,e) => n + (e.rooms?.length || 0),0) : null);
     const cell = v => `<td${v.includes("미확인") ? ' class="desk-unmeasured"' : ""}>${esc(v)}</td>`;
-    return `<td><div class="desk-company-cell">${toggle}<div>${companyName}${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}${catalogStatus}</div></div></td><td>${group.capacity == null && registered == null ? "—" : formatNumber(group.capacity ?? registered)}</td>${cell(group.reserved == null ? "미확인" : formatNumber(group.reserved))}${cell(rate(group.reservationRate))}${cell(revenue)}<td>${tone(...state)}${checked}</td><td class="desk-choice"><label><input type="checkbox" data-desk-select-company="${esc(group.id)}" aria-label="${esc(group.label)} 선택"></label></td>`;
+    return `<td><div class="desk-company-cell">${toggle}<div>${companyName}${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}${catalogStatus}</div></div></td><td>${group.capacity == null && registered == null ? "—" : formatNumber(group.capacity ?? registered)}</td>${cell(group.reserved == null ? "미확인" : formatNumber(group.reserved))}${cell(group.physicalScopeUnknown ? "실물 가동률 미확인" : group.unknown > 0 && group.reservationRate != null ? "확인분 " + rate(group.reservationRate) : rate(group.reservationRate))}${cell(revenue)}<td>${tone(...state)}${explanation}${checked}</td><td class="desk-choice"><label><input type="checkbox" data-desk-select-company="${esc(group.id)}" aria-label="${esc(group.label)} 선택"></label></td>`;
 
   }
   function editorFor(group) {
@@ -453,7 +458,7 @@ const CampingDesk = (() => {
     resumeSave();
     showTrend();
   }
-  const trendLabels = [["가동률 (예약률)","reservationRate","reservationCompanies"],["예상 매출","revenue","revenueCompanies"]];
+  const trendLabels = [["가동률 (예약률)","occupancyRate","occupancyCompanies"],["예상 매출","revenue","revenueCompanies"]];
   function spark(points, field, label) {
     const values = points.map(row => row.totals[field]);
     const known = values.filter(Number.isFinite);

@@ -139,6 +139,59 @@ class SelectedDaySalesTests(unittest.TestCase):
             self.assertIsNone(selected_day_sales(rooms, dict(snapshot, **change), checks, DAY,
                                                  company_id="91", registered_roster=True))
 
+    def test_zone_range_with_a_single_registered_pitch_uses_only_its_dated_card(self):
+        sold = source("[반려견 B1~B5존] B-01", 11, booked=True)
+        open_pitch = source("[파쇄석 C02~C05구역] C-03", 12, availabilityState="unknown",
+                            availabilityEvidence=False, statusLabels=[])
+        open_pitch["text"] = open_pitch["title"] + "\n캠핑사이트, 최소 1박"
+        absent = "[반려견 B1~B5존] B-02"
+        other = ["[반려견 B1~B5존] B-08", "[A1-A5 구역] D-01", "[반려견 B1~B5존] B-03,B-04",
+                 "[반려견 B1~B5존]", "108,109 패밀리 글램핑", "산촌마을 캐빈3,4"]
+        rooms = [sold["title"], open_pitch["title"], absent, *other]
+        cards = [sold, open_pitch, *(source(name, i + 20) for i, name in enumerate(other))]
+        checks = [receipt(sold, manual=70000), receipt(open_pitch), {"room":absent, "matched":False, "issue":"당일 원본 미확인"}]
+        where = {"company_id":"91", "merchant_path":"/booking/3/bizes/123", "date":DAY.isoformat(),
+                 "url":"https://m.place.naver.com/accommodation/91/room?checkin=20261206&checkout=20261207"}
+        snap = {**listing(cards), "checkin_date":DAY.isoformat(), "selectedSaleSource":where}
+        fact = selected_day_sales(rooms, snap, checks, DAY, company_id="91", registered_roster=True)
+        self.assertEqual((fact["total"], fact["reserved"], fact["available"], fact["unknown"], fact["inferred_available"]),
+                         (3, 1, 1, 1, 1))
+        self.assertEqual((fact["count_basis"], fact["known_revenue"], fact["revenue"]), ("registered_partial", 70000, None))
+        self.assertEqual(fact["inferred_items"], [{"item_key":open_pitch["itemKey"], "source_url":open_pitch["itemUrl"]}])
+        self.assertEqual(fact["unknown_rooms"], [absent])
+        direct = {**where, "url":"https://m.booking.naver.com/booking/3/bizes/123/items?guests=2&startDate=2026-12-06&endDate=2026-12-07"}
+        direct_fact = selected_day_sales(rooms, {**snap, "selectedSaleSource":direct}, checks, DAY, company_id="91", registered_roster=True)
+        self.assertEqual(direct_fact["unknown_rooms"], [absent])
+
+    def test_replay_legacy_place_list_only_rows_and_bracketed_zone_members_requires_matching_receipt(self):
+        ref = {"company_id":"91", "merchant_path":"/booking/3/bizes/123", "date":DAY.isoformat(),
+               "url":"https://m.place.naver.com/accommodation/91/room?checkin=20261206&checkout=20261207"}
+        a, b = source("A-01", 1, booked=True), source("[반려견 B1~B5존] B-02", 2)
+        b.update(text=b["title"] + "\n캠핑사이트, 최소 1박", availabilityState="unknown", availabilityEvidence=False,statusLabels=[])
+        rooms = [a["title"], "A-02", b["title"], "[반려견 B1~B5존] B-03"]
+        checks = [receipt(a, manual=70000), receipt(b), {"room":"A-02","matched":False}, {"room":rooms[-1],"matched":False}]
+        sn = {**listing([a,b]), "checkin_date":DAY.isoformat(),"selectedSaleSource":ref}
+        old = selected_day_sales([rooms[0]], sn, checks[:1], DAY, company_id="91", registered_roster=True)
+        old["rooms"].append({"room":"A-02","registered":True,"item_key":None,"source_url":ref["url"],"status_basis":"no_closure",
+                             "availability_state":"available","sale_confirmed":False,"price_amount":None,"price_source":None})
+        old.update(total=2, registered=2, available=1, inferred_available=1)
+        obs = {"date":DAY.isoformat(),"checked_at":"2026-12-06T22:14:00","selected_day_sales":old,
+               "db_count":4,"identity_inventory_verified":True,"room_checks":checks}
+        record = {"checked_at":obs["checked_at"],"snapshot":sn}
+        saved = deepcopy((obs, record))
+        def replay(saved_obs=obs, saved_record=record):
+            return replay_registered_sales(rooms, saved_obs, saved_record, company_id="91", rules={}, bindings={})
+        f = replay()
+        self.assertEqual((f["registered"],f["reserved"],f["available"],f["unknown"],f["known_revenue"],f["revenue"]),
+                         (4,1,1,2,70000,None))
+        self.assertEqual(f["unknown_rooms"],[rooms[1],rooms[3]])
+        self.assertEqual((obs, record),saved)
+        self.assertIsNone(replay(saved_record={**record,"checked_at":"2026-12-06T22:14:02"}))
+        inconsistent = deepcopy(obs)
+        inconsistent["selected_day_sales"]["rooms"][0]["sale_confirmed"] = False
+        self.assertIsNone(replay(inconsistent))
+        self.assertIsNone(replay(saved_record={**record,"snapshot":{**sn,"roomCards":[b]}}))
+
     def test_closure_conflicts_prevent_inference_and_unregistered_units_stay_out(self):
         a = source("사이트 1", 1, booked=True)
         b = source("사이트 2", 2, booked=True, detailAvailability="conflict")

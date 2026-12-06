@@ -574,7 +574,7 @@ async function refresh(force = false) {
     );
     $("#connection").dataset.status = data.preview ? "preview" : "ok";
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.23.2" + (data.version && !data.preview ? " · 수집기 " + data.version : "");
+    $("#version").textContent = "화면 2.23.3" + (data.version && !data.preview ? " · 수집기 " + data.version : "");
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
