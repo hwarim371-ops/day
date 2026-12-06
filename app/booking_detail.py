@@ -5,7 +5,7 @@ from collections import Counter
 from datetime import timedelta
 
 from room_classifier import normalize
-from room_stays import BOOKING_CLOSED_LABELS, CONFIRMED_SALE_LABELS, DETAIL_NON_OPERATING, DETAIL_UNAVAILABLE, dated_item_url
+from room_stays import BOOKING_CLOSED_LABELS, CONFIRMED_SALE_LABELS, DETAIL_NON_OPERATING, DETAIL_UNAVAILABLE, WEATHER_CLOSURE, dated_item_url
 
 # Extract only small visible blocks beside the selected stay, excluding calendars,
 # other products, recommendation lists and reviews. Never activate a booking action.
@@ -55,7 +55,12 @@ READ_DETAIL = r"""
       if (!((/체크인/.test(value) && /체크아웃/.test(value)) || /1\s*박/.test(value))) continue;
       const indicators = [...el.querySelectorAll('[role="status"],[class*="soldout" i],button,[role="button"],[class*="status" i]')];
       const statuses = indicators.filter(n => visible(n) && !n.closest('nav,[role="navigation"],[role="progressbar"],[class*="step" i]'))
-        .map(n => text(n) || n.getAttribute('aria-label') || '').filter(label => label.length < 16);
+        .map(n => {
+          const label = text(n) || n.getAttribute('aria-label') || '';
+          if ((n.disabled === true || n.getAttribute('aria-disabled') === 'true')
+              && /^(?:예약하기|예약가능|즉시예약|지금예약|예약신청)$/.test(norm(label))) return '예약불가';
+          return label;
+        }).filter(label => label.length <= 32);
       blocks.set(value, statuses);
     }
   }
@@ -113,6 +118,8 @@ def detail_proof(page, card, checkin):
         verified = True
         labels.update(normalize(label) for label in section.get("statuses", []) if normalize(label) in STATUSES)
         lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if any(WEATHER_CLOSURE.fullmatch(normalize(label)) for label in [*lines, *section.get("statuses", [])]):
+            labels.add("휴장")
         for index, line in enumerate(lines):
             for candidate in (line, line + " " + lines[index + 1] if index + 1 < len(lines) else ""):
                 quote = QUOTE.fullmatch(candidate)

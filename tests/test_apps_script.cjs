@@ -1098,7 +1098,7 @@ function publishedAiSource(options = {}) {
   const h = harness(), date = '2026-12-06';
   h.setClock(date + 'T14:00:00+09:00');
   const id = requestId(), key = 'a'.repeat(20);
-  const start = h.context.uiRequest('/api/start',{kind:'catalog',all:true,revision:h.state.revision,ai_monitor:true},id);
+  const start = h.context.uiRequest('/api/start',{kind:'catalog',all:true,revision:h.state.revision,ai_monitor:true,...options.payload},id);
   assert.equal(start.ok,true);
   assert.equal(h.context.uiRequest('/api/state').value.ai_monitor.state,'collecting');
   const bundle = options.bundle ? options.bundle(h) : h.bundle;
@@ -1281,5 +1281,84 @@ test('catalog rejects dated, mixed or unsigned scopes; review cannot overwrite a
   st.entries[0].unit_prices={A:80000};data['state.json']=[...Buffer.from(JSON.stringify(st))];
   x.h.props.set('CURRENT_MANIFEST_ID',x.h.context.storeBundle_([...Buffer.from(JSON.stringify(data))],requestId(),{kind:'collect',state:'completed'},{}).id);
   x.receipt();x.h.context.monitorAiReviewTimer_();assert.equal(x.monitor().state,'stale');
+});
+function catalogWithBookings(options={}) {
+  return publishedAiSource({...options,payload:{collect_today_after_catalog:true}});
+}
+function datedOutcome(date, extra={}) {
+  return {kind:'collect',date,state:'issues',total:2,completed:2,normal:1,issues:1,...extra};
+}
+test('AI catalog saves first and a separate dated run records room observations before Codex review', () => {
+  const {h,id,date,base,receipt,monitor,commit}=catalogWithBookings();
+  const catalog = h.context.findJob_(id);
+  assert.equal(catalog.payload.date,undefined);
+  assert.equal(h.context.uiRequest('/api/start',catalog.payload,id).value.booking_date,date);
+  assert.deepEqual([monitor().state,monitor().booking_observation.state,monitor().booking_observation.date],['waiting','waiting',date]);
+  receipt(); h.context.monitorAiReviewTimer_();
+  const booking=monitor().booking_observation, job=h.context.findJob_(booking.job_id);
+  assert.deepEqual([booking.state,job.kind,job.payload.date,job.payload.ai_review,job.payload.all,job.base_manifest],
+    ['running','collect',date,undefined,true,base]);
+  assert.equal(h.context.uiRequest('/api/job',{id:job.id}).value.source_job_id,id);
+  assert.equal(monitor().state,'waiting');
+  h.context.monitorAiReviewTimer_(); assert.equal(h.dispatchCount(),2);
+  commit(job.id,datedOutcome(date));
+  const done=monitor().booking_observation;
+  assert.deepEqual([done.state,done.completed,done.normal,done.issues,done.unprocessed,done.manifest],
+    ['issues',2,1,1,0,h.props.get('CURRENT_MANIFEST_ID')]);
+  assert.notEqual(done.manifest,base);
+  h.context.monitorAiReviewTimer_(); const review=h.context.findJob_(monitor().review_job_id);
+  assert.equal(review.kind,'catalog'); assert.equal(review.payload.date,undefined);
+  assert.equal(review.ai_receipt_manifest,base); assert.equal(review.base_manifest,done.manifest);
+  assert.equal(monitor().booking_observation.manifest,done.manifest);
+});
+test('a matching independent owner or 22:00 collection supplies the observation exactly once', () => {
+  for (const scheduled of [false,true]) {
+    const {h,id,date,monitor,commit}=catalogWithBookings();
+    let response;
+    if (scheduled) {
+      h.setClock(date+'T22:00:01+09:00');
+      h.context.installDailyCollection(); h.context.monitorAiReviewTimer_(); assert.equal(h.dispatchCount(),1);
+      response=h.context.scheduledDailyCollection_();
+    } else {
+      response=h.context.uiRequest('/api/start',{kind:'collect',revision:h.state.revision,today_only:true,all:true},requestId()).value;
+    }
+    const job=h.context.findJob_(response.job_id);
+    assert.equal(job.catalog_source_job_id,id); assert.equal(monitor().booking_observation.job_id,job.id);
+    if (scheduled) assert.equal(job.payload.change_review,true);
+    commit(job.id,datedOutcome(date,{completed:1,normal:0}));
+    h.context.monitorAiReviewTimer_(); if (scheduled) h.context.scheduledDailyCollection_();
+    assert.equal(h.dispatchCount(),2); assert.equal(monitor().booking_observation.unprocessed,1);
+  }
+});
+test('published partial catalog may observe today while source blocks and user stop remain final', () => {
+  for (const [reason,status,expected] of [['time_budget','issues','running'],['access_limited','issues','stopped'],['stopped','stopped','stopped']]) {
+    const {h,monitor}=catalogWithBookings({outcome:{state:status,completed:1,total:3,normal:0,issues:1,
+      catalog_review:{total:3,processed:1,normal:0,needs_review:1,unprocessed:2,changed_entries:0,verified_after_fix:0,prices_saved:1,defer_reason:reason}}});
+    h.context.monitorAiReviewTimer_();
+    assert.equal(monitor().booking_observation.state,expected); assert.equal(monitor().source_catalog.unprocessed,2);
+    assert.equal(h.dispatchCount(),expected==='running'?2:1);
+  }
+});
+test('changed ledger, expired date and unpublished booking failures have explicit follow-up states', () => {
+  const stale=catalogWithBookings();
+  stale.h.props.set('CURRENT_MANIFEST_ID',stale.h.context.storeBundle_([...stale.h.bundle],requestId(),{kind:'apply'},{}).id);
+  stale.h.context.monitorAiReviewTimer_();
+  assert.equal(stale.monitor().booking_observation.state,'stale'); assert.equal(stale.h.dispatchCount(),1);
+  const expired=catalogWithBookings(); expired.h.advance(11*3600000); expired.h.context.monitorAiReviewTimer_();
+  assert.equal(expired.monitor().booking_observation.state,'stale'); assert.equal(expired.h.dispatchCount(),1);
+  const failed=catalogWithBookings(); failed.h.dispatchCode(403); failed.h.context.monitorAiReviewTimer_();
+  failed.h.context.monitorAiReviewTimer_(); const observation=failed.monitor().booking_observation;
+  assert.equal(observation.state,'failed'); assert.match(observation.message,/403/); assert.equal(observation.manifest,undefined);
+  assert.equal(failed.h.dispatchCount(),2);
+});
+test('automatic booking retry retains the catalog source and duplicates cannot create another collection', () => {
+  const {h,id,date,monitor,commit}=catalogWithBookings();
+  h.context.monitorAiReviewTimer_(); const first=h.context.findJob_(monitor().booking_observation.job_id);
+  h.context.failJob_(first,'시작 전 실패'); h.context.retryUnstartedJob_(first,{conclusion:'failure'});
+  const retry=h.context.findJob_(monitor().booking_observation.job_id);
+  assert.equal(retry.retry_of,first.id); assert.equal(retry.catalog_source_job_id,id);
+  commit(retry.id,datedOutcome(date,{state:'completed',normal:2,issues:0}));
+  h.context.monitorAiReviewTimer_(); assert.equal(monitor().booking_observation.state,'completed');
+  assert.equal(h.dispatchCount(),3);
 });
 console.log(`${tests} Apps Script boundary tests passed (Google services mocked).`);

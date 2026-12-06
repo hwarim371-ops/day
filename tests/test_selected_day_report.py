@@ -1,0 +1,111 @@
+import copy
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from openpyxl import Workbook
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
+from booking_business import desk_history, history_review_marker, reviewed_histories, unique_dated_entries
+from booking_daily_report import add_daily_report
+from booking_manager import Manager, PARSER_VERSION
+from company_report import add_company_views
+
+DAY = "2026-12-06"
+
+
+def entry(company="42", booked_price=None):
+    rooms = []
+    for index in range(1, 4):
+        path = f"/booking/3/bizes/23/items/{index}"
+        sold = index == 1
+        rooms.append({"room": f"데크 {index}", "item_key": "product:" + path,
+                      "source_url": f"https://booking.naver.com{path}?startDate={DAY}&endDate=2026-12-07",
+                      "availability_state": "closed" if sold else "available", "sale_confirmed": sold,
+                      "price_amount": booked_price if sold else None, "price_source": "manual" if sold and booked_price else None,
+                      "registered": index < 3})
+    sales = {"date": DAY, "reserved": 1, "available": 2, "total": 3, "revenue": booked_price,
+             "priced_reserved": int(booked_price is not None), "registered": 3, "added": 1, "rooms": rooms}
+    return {"key": company, "company_id": company, "sheet_title": company, "major": "캠핑장",
+            "rooms": ["데크 1", "데크 2", "미개방 데크"],
+            "result": {"date": DAY, "checked_at": DAY + "T10:00:00", "status": "목록 일부 미확인",
+                       "occupancy_evidence": "unknown", "selected_day_sales": sales}}
+
+
+class SelectedDayReport(unittest.TestCase):
+    def test_summary_survives_pending_attempt_and_only_same_day_replaced(self):
+        e = dict(entry(), changed=True, review_recollection_pending=True, review_recollection_attempted=True)
+        e["result"]["stale"] = True
+        raw = {"date": "2026-12-05", "total": 5, "reserved": 4}
+        history = reviewed_histories({"42": [raw]}, [e])
+        marker = history["42"][1]
+        self.assertIsNone(marker["reserved"])
+        self.assertEqual(marker["selected_day_sales"]["reserved"], 1)
+        self.assertIsNone(marker["selected_day_sales"]["revenue"])
+        self.assertNotIn("rooms", marker["selected_day_sales"])
+        for disabled in (dict(e, review_recollection_attempted=False),
+                         dict(e, result={**e["result"], "superseded": True}),
+                         dict(e, result={**e["result"], "date": "2026-12-07"})):
+            self.assertIsNone(history_review_marker(disabled)["selected_day_sales"])
+        updated = reviewed_histories(history, [dict(e, review_recollection_attempted=False)])
+        points = desk_history(updated, DAY)["historyByKey"]["42"]
+        self.assertEqual(points[0]["reserved"], 4)
+        self.assertIsNone(points[1]["selected_day_sales"])
+
+    def test_healthy_summary_merges_with_existing_observation(self):
+        e = entry(booked_price=50000)
+        e["result"].update(occupancy_evidence="verified", status="정상")
+        histories = {"42": [{"date": DAY, "total": 2, "reserved": 1, "revenue": 80000}]}
+        record, = reviewed_histories(histories, [e])["42"]
+        self.assertEqual((record["total"], record["revenue"], record["business_adjustment"]["total"]), (2, 80000, 2))
+        self.assertEqual(record["selected_day_sales"]["total"], 3)
+        selected, = desk_history({"42": [record]}, DAY)["historyByKey"]["42"]
+        self.assertEqual(selected["selected_day_sales"]["revenue"], 50000)
+
+    def test_store_retains_partial_day_under_matching_token_and_rejects_superseded_retry(self):
+        for token, expected in [("same", True), ("newer", False)]:
+            with self.subTest(token=token):
+                manager = Manager.__new__(Manager)
+                old = dict(entry()["result"], review_recollection_token="same", fingerprint="f", rules_revision="r",
+                           parser_version=PARSER_VERSION)
+                manager.data = {"results": {"42": old}, "catalog_evidence": {}, "history_reviews": {}}
+                manager.store = SimpleNamespace(meta={"review_recollection_pending": {"42": token}})
+                new = {**old, "date": "2026-12-07", "selected_day_sales": dict(old["selected_day_sales"], date="2026-12-07")}
+                manager._record_observation("42", new)
+                days = manager.data["history_reviews"]["42"]
+                self.assertEqual(bool(days[DAY]["selected_day_sales"]), expected)
+                self.assertEqual(bool(days["2026-12-07"]["selected_day_sales"]), expected)
+
+    def test_export_partial_dates_and_duplicate_sources(self):
+        e = entry()
+        state = {"entries": [e], "today": DAY}
+        wb = Workbook()
+        add_company_views(wb, state, {})
+        for title in ["업체별 현황", "업체별 일별 추이"]:
+            row = list(wb[title].values)[1]
+            self.assertEqual(row[18:23], (1, 3, 1/3, None, 0))
+        add_daily_report(wb, state, {})
+        summary, = list(wb["당일 업체 집계"].values)[1:]
+        self.assertEqual(summary[3:], (3, 1, 2, 1/3, 0, None))
+        details = list(wb["당일 객실 근거"].values)[1:]
+        self.assertEqual([row[4] for row in details], ["데크 1", "데크 2", "데크 3"])
+        self.assertEqual(details[2][-1], "당일 발견")
+        self.assertIn("startDate=2026-12-06", wb["당일 객실 근거"]["K2"].hyperlink.target)
+        duplicate = copy.deepcopy(e)
+        duplicate.update(company_id="999", key="999", sheet_title="999")
+        duplicate["result"]["selected_day_sales"]["rooms"] = duplicate["result"]["selected_day_sales"]["rooms"][:1]
+        canonical = unique_dated_entries([e, duplicate])
+        day_summary = history_review_marker(canonical[0])["selected_day_sales"]
+        self.assertEqual((day_summary["total"], day_summary["reserved"], day_summary["revenue"]), (2, 0, 0))
+        self.assertIsNone(history_review_marker(canonical[1])["selected_day_sales"])
+        self.assertEqual(e["result"]["selected_day_sales"]["total"], 3)
+        add_company_views(wb, {"entries": [e, duplicate], "today": DAY}, {})
+        for title in ("업체별 현황", "업체별 일별 추이"):
+            row = next(row for row in list(wb[title].values)[1:] if row[1] == "42")
+            self.assertEqual(row[18:23], (0, 2, 0, 0, 0))
+        add_daily_report(wb, {"entries": [e, duplicate]}, {})
+        summary, = list(wb["당일 업체 집계"].values)[1:]
+        self.assertEqual(summary[3:], (2, 0, 2, 0, 0, 0))
+        self.assertEqual(wb["당일 객실 근거"].max_row, 3)
+        wb.close()

@@ -6,7 +6,8 @@ import re
 from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Font, PatternFill
 from booking_pricing import PRICE_SOURCE_LABELS, pending_detail_reads
-from booking_business import entry_counting_blocked, history_review_marker, normalize_history, percent_number_format, valid_counts, valid_day
+from booking_business import (entry_counting_blocked, normalize_history, observed_day_sales, percent_number_format,
+                              reviewed_histories, selected_sales_summary, unique_dated_entries, valid_counts, valid_day)
 
 MARK = "camping-insights:company-report:"
 
@@ -190,14 +191,19 @@ def _add_review_view(wb, state, protected):
 def add_company_views(wb, state, histories):
     protected = {e["sheet_title"] for e in state["entries"]}
     groups = defaultdict(list)
-    for e in state["entries"]:
+    for e in unique_dated_entries(state["entries"]):
         if not e.get("archived"):
             groups[e.get("company_id") or e["key"]].append(e)
+    confirmed_columns = (any("selected_day_sales" in (e.get("result") or {}) for e in state["entries"])
+                         or any("selected_day_sales" in row for rows in histories.values() for row in rows))
     header = ["체크인", "업체번호", "업체 / 대표 분류", "구분", "객실 분류", "확인 분류", "등록 분류",
               "원본 마감", "원본 객실", "원본 가동률", "원본 예상매출", "원본 금액확인",
               "보정 마감", "영업 객실", "보정 가동률", "보정 예상매출", "보정 금액확인", "관측 범위",
               "예약 완료 확인 수", "예약 상태 확인 객실 수", "예약률"]
     widths = [15,17,38,14,34,12,12,12,12,15,19,15,12,12,15,19,15,44,18,20,14]
+    if confirmed_columns:
+        header.extend(["확인 자리 예상매출(원)", "단가 확인 예약 자리 수"])
+        widths.extend([24, 25])
     current = _sheet(wb, "업체별 현황", header, widths, protected)
     trend = _sheet(wb, "업체별 일별 추이", header, widths, protected)
     detail = _sheet(wb, "동별 단가", ["업체번호","업체 / 대표 분류","객실 분류","등록 객실·사이트","객실별 적용금액","최근 체크인","집계 상태","보정 예상매출",
@@ -237,12 +243,24 @@ def add_company_views(wb, state, histories):
             adjusted = empty if incomplete_company else _summary(rows, True)
             facts = [r["reservation_fact"] for r in rows if r.get("reservation_fact")
                      and r.get("occupancy_evidence") != "closed" and not r.get("review_recollection_pending")]
+            chosen = [fact for row in rows if (fact := selected_sales_summary(row.get("selected_day_sales"), d))]
             confirmed = [None, None, None]
-            if facts and len(facts) + closed == count:
+            amount, priced = None, None
+            if chosen:
+                sold = sum(f["reserved"] for f in chosen)
+                units = sum(f["total"] for f in chosen)
+                confirmed = [sold, units, sold / units]
+                priced = sum(f["priced_reserved"] for f in chosen)
+                if all(f["revenue"] is not None for f in chosen):
+                    amount = sum(f["revenue"] for f in chosen)
+                coverage.append(f"당일 확인 자리 {units}개")
+            elif facts and not any("selected_day_sales" in row for row in rows) and len(facts) + closed == count:
                 sold, units = sum(f["reserved"] for f in facts), sum(f["total"] for f in facts)
                 confirmed = [sold, units, sold / units]
+            if confirmed_columns:
+                confirmed.extend([amount, priced])
             _append(ws, [d,str(cid),name,label,title,len(measured),count,*raw,*adjusted," · ".join(coverage),*confirmed],
-                    (10,15,21),(11,16))
+                    (10,15,21),(11,16,22))
         days = defaultdict(list)
         sections = []
         for e in entries:
@@ -253,10 +271,7 @@ def add_company_views(wb, state, histories):
             explicit_closure = (r.get("occupancy_evidence") == "closed" and not pending
                                 and not r.get("stale") and not e.get("changed")
                                 and not (e.get("proposal") or {}).get("changed"))
-            records = histories.get(e["key"], [])
-            marker = history_review_marker(e)
-            if marker:
-                records = [*records, marker]
+            records = reviewed_histories({e["key"]: histories.get(e["key"], [])}, [e]).get(e["key"], [])
             for h in normalize_history(records):
                 days[h["date"]].append(h)
             ok = bool(a and valid_counts(r) and r.get("status") == "정상" and not r.get("stale") and not e.get("changed")
@@ -268,6 +283,9 @@ def add_company_views(wb, state, histories):
             if (observation is None and r.get("reservation_fact") and not pending and not e.get("changed")
                     and not r.get("superseded") and (not r.get("stale") or r.get("booking_labels_revalidated"))):
                 observation = {"occupancy_evidence": "unknown", "reservation_fact": r["reservation_fact"]}
+            selected_sales = observed_day_sales(e, day)
+            if "selected_day_sales" in r:
+                observation = {**(observation or {"occupancy_evidence": "unknown"}), "selected_day_sales": selected_sales}
             sections.append((e["sheet_title"], [observation] if observation and r.get("date") == day else []))
             booked = set(r.get("reserved_rooms") or [])
             physical_count = r["physical_room_count"] if r.get("physical_room_count") is not None else len(e["rooms"])

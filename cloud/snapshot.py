@@ -69,6 +69,13 @@ def pack(manager):
         marker = history_review_marker(entry)
         if marker:
             manager.data["history_reviews"].setdefault(entry["key"], {})[marker["date"]] = marker
+        else:
+            result = entry.get("result") or {}
+            day = result.get("date")
+            days = manager.data["history_reviews"].get(entry["key"], {})
+            if result.get("parser_stale_only") and days.get(day) == {"date": day, "selected_day_sales": None}:
+                # A parser upgrade alone creates no review or new observation.
+                del days[day]
     manager.persist()
     state.update(cloud=True, folder="Google Drive", busy=False)
     # Absolute PC paths are not useful in a cloud snapshot.

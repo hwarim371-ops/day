@@ -152,6 +152,61 @@ class BookingSource(unittest.TestCase):
             self.assertEqual((check["availability_state"], check["reserved"], check["observed_price_amount"]),
                              ("unknown", None, None))
             self.assertIsNone(failed["identity_item_key"])
+            sales = result["selected_day_sales"]
+            self.assertEqual((sales["registered"], sales["reserved"], sales["total"], sales["revenue"]),
+                             (2, 1, 1, 99000))
+            sold, = sales["rooms"]
+            self.assertEqual((sold["room"], sold["item_key"], sold["observed_price_origin"]), (first, key, "detail"))
+
+    def test_all_new_units_require_independent_owner_listing_and_one_section(self):
+        from booking_selected_sales import selected_day_sales
+        snap = listing(PLACE + "/room", "room", occupancy_evidence="verified", checkin_date=DAY.isoformat())
+        card = snap["roomCards"][0]
+        card.update(title="데크 1", text="데크 1\n예약마감\n캠핑사이트, 기준 3인", statusLabels=["예약마감"],
+                    availabilityState="closed", availabilityEvidence=False, reserved=True)
+        snap["selectedSaleSource"] = core.selected_sale_source(snap, COMPANY, DAY, {}, set())
+        self.assertIsNotNone(snap["selectedSaleSource"])
+        rooms = ["판매종료된 옛이름"]
+        f = selected_day_sales(rooms, snap, [], DAY, company_id=COMPANY)
+        self.assertEqual((f["added"], f["total"], f["reserved"]), (1, 1, 1))
+        self.assertIsNone(selected_day_sales(rooms, snap, [], DAY, company_id="99"))
+        self.assertIsNone(selected_day_sales(rooms, snap, [], DAY, company_id=COMPANY, allow_new=False))
+        self.assertIsNone(core.selected_sale_source({**snap, "selectedStayText": ""}, COMPANY, DAY, {}, set()))
+        self.assertIsNone(core.selected_sale_source(snap, "99", DAY, {}, set()))
+        self.assertIsNone(core.selected_sale_source(snap, COMPANY, DAY, {}, {MERCHANT}))
+        loose_storefront = {**snap, "url": core.dated_listing_url(STORE, "storefront", DAY, 1),
+                            "placeLinks": [PLACE + "/home"]}
+        self.assertIsNone(core.selected_sale_source(loose_storefront, COMPANY, DAY, {}, set()))
+        self.assertIsNotNone(core.selected_sale_source({**loose_storefront, "publishedBookingMerchants": [MERCHANT]},
+                                                       COMPANY, DAY, {}, set()))
+
+    def test_partial_listing_requires_verified_stay_bound_place_and_explicit_control(self):
+        from booking_selected_sales import selected_day_sales
+        base = listing(PLACE + "/room", "room", listingStable=False, occupancy_evidence="unknown",
+                       occupancy_issue="예약 목록 미확인", checkin_date=DAY.isoformat())
+        card = base["roomCards"][0]
+        card.update(title="데크 1", text="데크 1\n예약마감\n캠핑사이트 · 1박", statusLabels=["예약 마감"],
+                    availabilityEvidence=False, reserved=True)
+        collector = core.BrowserCollector(DAY, WORDS, False, 5, lambda _: None)
+        collector.configure_stays({}, {}, {COMPANY: {card["itemKey"]: [card["title"]]}})
+        checks = [{"room": card["title"], "matched": False, "source_url": card["itemUrl"],
+                   "identity_item_key": None, "availability_state": "unknown", "price_source": "manual", "price_amount": 70000}]
+
+        def tally(snapshot):
+            source = collector._recover_bound_rooms(COMPANY, snapshot)
+            return selected_day_sales(["데크 1", "데크 2"], source, checks, DAY)
+
+        result = tally(base)
+        self.assertEqual((result["registered"], result["total"], result["reserved"], result["revenue"]), (2, 1, 1, 70000))
+        open_card = {**card, "statusLabels": [], "reserved": False, "availabilityEvidence": True}
+        self.assertIsNone(tally({**base, "roomCards": [open_card]}))
+        self.assertEqual(tally({**base, "roomCards": [{**open_card, "explicitBookingOpen": True}]})["available"], 1)
+        for override in ({"selectedStayText": ""}, {"availabilityNotice": "closed"}, {"occupancy_issue": "예약 접수기간 미확인"},
+                         {"roomEvidenceFiltered": False}, {"placeLinks": [PLACE + "99/home"]},
+                         {"roomCards": [card, card]}, {"url": base["url"].replace(COMPANY, "12345")}):
+            self.assertIsNone(tally({**base, **override}))
+        collector.configure_stays({}, {}, {COMPANY: {card["itemKey"]: ["다른 객실"]}})
+        self.assertIsNone(tally(base))
 
     def test_missing_listing_filters_owners_notices_and_unusable_detail(self):
         key = "product:" + ITEM

@@ -543,7 +543,7 @@ async function refresh(force = false) {
     );
     $("#connection").dataset.status = data.preview ? "preview" : "ok";
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.20.0 · 수집기 " + data.version;
+    $("#version").textContent = "화면 2.21.0 · 수집기 " + data.version;
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -590,7 +590,9 @@ function renderAiMonitor() {
   if (!data) return;
   const button = $("#deskAiCollect"), strip = $("#deskAiStatus"), monitor = data.ai_monitor;
   const supported = data.cloud === true && Object.hasOwn(data, "ai_monitor");
-  const pending = ["collecting", "waiting", "working"].includes(monitor?.state);
+  const observation = monitor?.booking_observation;
+  const pending = ["collecting", "waiting", "working"].includes(monitor?.state)
+    || ["awaiting_catalog", "waiting", "running"].includes(observation?.state);
   const sending = aiDispatching || CampingDesk.working?.();
   $("#collectAll").disabled = sending || data.busy || !data.entries.some(e => !e.archived && !e.held);
   button.hidden = !supported || view !== "desk";
@@ -598,12 +600,15 @@ function renderAiMonitor() {
   strip.hidden = !supported || !monitor?.message;
   if (!strip.hidden) {
     const catalog = monitor.schema_type === "catalog";
-    $("#deskAiTitle").textContent = catalog ? "AI 상품·기준가 수집" : "예약 수집 검토";
+    $("#deskAiTitle").textContent = observation ? "AI 자동 수집" : catalog ? "AI 상품·기준가 수집" : "예약 수집 검토";
     const cadence = monitor.state === "waiting" && !monitor.scheduled_date ? "요청 확인은 시간당 1회" : "";
-    $("#deskAiMessage").textContent = [catalog ? "날짜 미지정 원장" : monitor.date, monitor.message, cadence].filter(Boolean).join(" · ");
+    const bookingStatus = observation ? [observation.date, (observation.message || "예약 수집 대기")
+      .replace(/^\d{4}-\d{2}-\d{2}\s+/, "")].filter(Boolean).join(" ") : "";
+    $("#deskAiMessage").textContent = [bookingStatus, catalog ? "기준단가 원장" : monitor.date, monitor.message, cadence].filter(Boolean).join(" · ");
     strip.dataset.state = monitor.state || "";
-    const id = monitor.result_manifest || monitor.base_manifest;
+    const id = observation?.manifest || monitor.result_manifest || monitor.base_manifest;
     const receipt = $("#deskAiReceipt");
+    receipt.textContent = observation?.manifest ? "당일 예약 저장 기록" : catalog ? "기준단가 저장 기록" : "저장 기록 열기";
     receipt.hidden = !/^[A-Za-z0-9_-]{12,160}$/.test(id || "");
     if (receipt.hidden) receipt.removeAttribute("href");
     else receipt.href = "https:\x2f\x2fdrive.google.com/open?id=" + encodeURIComponent(id);
@@ -1344,9 +1349,13 @@ async function startTopCollection(catalog) {
   renderAiMonitor();
   try {
     if (catalog) {
-      await api("/api/start", {kind:"catalog",all:true,ai_monitor:true,revision:data.revision});
+      if (data.supports_catalog_booking_chain !== true) throw new Error("오늘 예약까지 자동 수집하려면 운영 Apps Script의 Code.gs를 2.21.0으로 배포해 주세요.");
+      const receipt = await api("/api/start", {kind:"catalog",all:true,ai_monitor:true,collect_today_after_catalog:true,revision:data.revision});
+      const input = $("#checkin");
+      input.value = receipt?.booking_date && historyStamp(receipt.booking_date) !== null ? receipt.booking_date : koreaToday();
+      tableSignature = "";
       await refresh(true);
-      toast("날짜 미지정 상품·기준가 수집을 요청했습니다.");
+      toast("기준단가 확인 후 오늘 예약을 수집합니다.");
     } else {
       const today = koreaToday(), input = $("#checkin");
       if (input.value !== today) {input.value = today; tableSignature = ""; render();}
@@ -2233,6 +2242,7 @@ async function addDiscoveries() {
 function jobTitle(job) {
   if (job.kind === "catalog") return job.ai_review_requested ? "AI 상품·기준가 재검증" : "AI 상품·기준가 수집";
   if (job.ai_review_requested) return "AI 검토 항목 재수집";
+  if (job.kind === "collect" && job.source_job_id && !job.scheduled_date) return "AI 자동 수집 · 오늘 예약";
   if (job.ai_monitor_requested && !job.scheduled_date) return "예약현황 수집 · AI 검토";
   if (job.scheduled_date) return "22시 예약 수집" + (job.retry_count ? " · 시작 재시도" : "");
   return kinds[job.kind] || job.kind || "활동 로그";

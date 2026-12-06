@@ -129,8 +129,13 @@ const CampingDesk = (() => {
     if (group.entries.some(e => drafts.conflict(e))) return ["conflict", "원장 변경 · 비교 필요"];
     if (group.entries.some(e => drafts.has(e.key) && drafts.problem(e))) return ["conflict", "입력 확인"];
     if (dirty(group)) return ["draft", "수정 중"];
-    if (pending(group)) return ["pending", "저장됨 · 재수집 대기"];
+    if (pending(group)) {
+      const checkedAfterSave = group.categories.some(c => c.entry.review_recollection_attempted && c.entry.result?.date === day());
+      if (!checkedAfterSave) return ["pending", "저장됨 · 재수집 대기"];
+      if (!(group.capacity > 0)) return ["review", "재수집 후 예약 미확인"];
+    }
     const issues = reasons(group);
+    if (group.capacity > 0 && group.partial) return ["review", "확인된 자리만 집계"];
     if (issues.length) {
       const label = issues[0] + (issues.length > 1 ? " 외 " + (issues.length - 1) + "건" : "");
       return [issues.includes("수집 오류") ? "conflict" : "review", label];
@@ -148,9 +153,9 @@ const CampingDesk = (() => {
   function showKpis(totals) {
     const measured = (n, text) => `<em>${esc(text)}</em><span> · ${n}/${totals.companies}개 업체 확인</span>`;
     const list = [
-      ["예약률", rate(totals.reservationRate), measured(totals.reservationCompanies, totals.capacity == null ? "실판매 근거 미확인" : `예약 ${formatNumber(totals.reserved)} / ${formatNumber(totals.capacity)}실`)],
-      ["추정 가동률", rate(totals.occupancyRate), measured(totals.occupancyCompanies, totals.occupancyCapacity == null ? "영업 객실 근거 미확인" : `가동 ${formatNumber(totals.occupancyReserved)} / ${formatNumber(totals.occupancyCapacity)}실`)],
-      ["예상 매출", won(totals.revenue), measured(totals.revenueCompanies, totals.revenue == null ? "예약·단가 근거 미확인" : "예약 수 × 객실 단가")]
+      ["예약률", rate(totals.reservationRate), measured(totals.reservationCompanies, totals.capacity == null ? "예약 상태 미확인" : `예약 ${formatNumber(totals.reserved)} / 확인 ${formatNumber(totals.capacity)}자리`)],
+      ["추정 가동률", rate(totals.occupancyRate), measured(totals.occupancyCompanies, totals.occupancyCapacity == null ? "영업 객실 근거 미확인" : `가동 ${formatNumber(totals.occupancyReserved)} / 확인 ${formatNumber(totals.occupancyCapacity)}자리`)],
+      ["예상 매출", won(totals.revenue), measured(totals.revenueCompanies, totals.revenue == null ? "예약·단가 근거 미확인" : "단가가 확인된 업체 합계")]
     ];
     $("#deskKpis").innerHTML = list.map(([label,value,detail]) => `<div class="desk-kpi"><span>${label}</span><strong${value === "미확인" ? ' class="desk-unknown"' : ""}>${value}</strong><small>${detail}</small></div>`).join("");
   }
@@ -194,19 +199,22 @@ const CampingDesk = (() => {
   function filter(value) { filterName = value; }
   function matches(group) {
     if (held(group) !== (filterName === "held")) return false;
+    if (filterName === "all" && !(group.capacity > 0)) return false;
     if (filterName === "draft" && !dirty(group) || filterName === "issue" && !attention(group) || filterName === "saved" && !pending(group)) return false;
     if (!query) return true;
-    return [group.label,...group.entries.flatMap(e => [e.company_id,e.major,e.sheet_title,e.region,...e.rooms,drafts.get(e.key)?.rooms])].some(v => String(v || "").toLocaleLowerCase().includes(query));
+    const names = (group.categories || []).flatMap(c => (c.confirmedRooms || []).map(room => room.room));
+    return [group.label, ...names, ...group.entries.flatMap(e => [e.company_id,e.major,e.sheet_title,e.region,...e.rooms,drafts.get(e.key)?.rooms])]
+      .some(v => String(v || "").toLocaleLowerCase().includes(query));
   }
   function showFilters(groups, visible) {
     const active = groups.filter(g => !held(g));
-    const counts = {all:active.length, held:groups.length-active.length, issue:active.filter(attention).length, draft:active.filter(dirty).length, saved:active.filter(pending).length};
+    const counts = {all:active.filter(g => g.capacity > 0).length, ledger:active.length, held:groups.length-active.length, issue:active.filter(attention).length, draft:active.filter(dirty).length, saved:active.filter(pending).length};
     $$("#deskFilters [data-desk-filter]").forEach(b => {
       b.setAttribute("aria-pressed", String(b.dataset.deskFilter === filterName));
       const count = b.querySelector("[data-desk-filter-count]");
       if (count) count.textContent = String(counts[b.dataset.deskFilter]);
     });
-    $("#deskCount").textContent = `업체 ${visible.length} / ${filterName === "held" ? counts.held : counts.all}곳`;
+    $("#deskCount").textContent = `업체 ${visible.length} / ${filterName === "held" ? counts.held : counts.ledger}곳`;
   }
   const working = () => !!(isSaving || collecting || drafts?.saving || drafts?.pending || selectionAction);
   const selectionLocked = () => !data || data.busy || working() || typeof aiDispatching !== "undefined" && aiDispatching;
@@ -289,15 +297,24 @@ const CampingDesk = (() => {
     ]);
   }
   function displayGroup(group) {
-    const state = held(group) ? ["held", "수집 보류"] : stateOf(group), isOpen = opened.has(group.id), n = group.entries.reduce((sum,e) => sum + e.rooms.length, 0);
+    const state = held(group) ? ["held", "수집 보류"] : stateOf(group), isOpen = opened.has(group.id);
     const categoryHint = group.entries.length > 1 ? `${group.entries.length}개 분류` : group.entries[0].region || "";
     const source = deskVenueUrl(group.entries, day());
     const companyName = source ? `<a class="desk-place-link" data-desk-company-link="${esc(group.id)}" href="${esc(source)}" target="_blank" rel="noopener noreferrer" aria-label="${esc(group.label)} 예약 사이트 열기 (새 탭)">${esc(group.label)}${icon("external-link")}</a>` : `<strong>${esc(group.label)}</strong>`;
     const toggle = `<button type="button" data-desk-company="${esc(group.id)}" class="desk-expand" aria-label="${esc(group.label)} 객실 편집 ${isOpen ? "접기" : "펼치기"}" title="객실 편집 ${isOpen ? "접기" : "펼치기"}" aria-expanded="${isOpen}" aria-controls="desk-detail-${esc(group.id)}">${icon(isOpen ? "chevron-down" : "chevron-right")}</button>`;
-    const needsCatalog = group.entries.filter(e => e.catalog_review?.needs_review === true).length;
-    const catalogStatus = needsCatalog ? `<small class="desk-catalog-alert">AI 상품 원장 점검${needsCatalog > 1 ? " · " + needsCatalog + "개 분류" : ""}</small>` : "";
-    const cell = v => `<td${v === "미확인" ? ' class="desk-unmeasured"' : ""}>${esc(v)}</td>`;
-    return `<td><div class="desk-company-cell">${toggle}<div>${companyName}${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}</div></div></td><td>${formatNumber(n)}</td>${cell(rate(group.reservationRate))}${cell(rate(group.occupancyRate))}${cell(won(group.revenue))}<td>${tone(...state)}${catalogStatus}</td><td class="desk-choice"><label><input type="checkbox" data-desk-select-company="${esc(group.id)}" aria-label="${esc(group.label)} 선택"></label></td>`;
+    const catalog = group.entries.filter(e => e.catalog_review?.needs_review === true);
+    const first = catalog[0];
+    const reviewTime = first?.catalog_review.checked_at;
+    const catalogTitle = first ? [reviewTime ? "AI 원장 확인 " + formatTime(reviewTime) : "", first.catalog_review.reason].filter(Boolean).join(" · ") : "";
+    const catalogStatus = first ? `<button class="desk-catalog-alert" type="button" data-desk-catalog="${esc(first.key)}" aria-controls="desk-detail-${esc(group.id)}" title="${esc(catalogTitle || "날짜 없는 상품 목록과 원장 확인")}">AI 원장 점검${catalog.length > 1 ? " · " + catalog.length + "개 분류" : ""}</button>` : "";
+    const dates = group.categories.filter(c => c.entry.result?.date === day())
+      .map(c => c.entry.result.checked_at).filter(Boolean).sort();
+    const checked = dates.length ? `<small class="desk-observed-time">예약 조회 ${esc(formatTime(dates.at(-1)))}</small>` : "";
+    const revenue = group.revenue != null ? won(group.revenue) : group.missingPrices > 0
+      ? `예약 ${group.missingPrices}자리 단가 미확인` : group.reserved > 0 ? "예약 금액 미확인" : "미확인";
+    const cell = v => `<td${v.includes("미확인") ? ' class="desk-unmeasured"' : ""}>${esc(v)}</td>`;
+    return `<td><div class="desk-company-cell">${toggle}<div>${companyName}${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}${catalogStatus}</div></div></td><td>${group.capacity == null ? "—" : formatNumber(group.capacity)}</td>${cell(rate(group.reservationRate))}${cell(rate(group.occupancyRate))}${cell(revenue)}<td>${tone(...state)}${checked}</td><td class="desk-choice"><label><input type="checkbox" data-desk-select-company="${esc(group.id)}" aria-label="${esc(group.label)} 선택"></label></td>`;
+
   }
   function editorFor(group) {
     const e = group.entries.find(item => item.key === openedCategory.get(group.id)) || group.entries[0];
@@ -350,7 +367,7 @@ const CampingDesk = (() => {
       } else if (!drafts.has(e.key)) reset?.remove();
     }
     for (const old of prev.values()) old.remove();
-    if (!visible.length) tbody.innerHTML = '<tr><td colspan="7" class="desk-empty">' + (query ? "검색어와 일치하는 업체가 없습니다." : filterName === "draft" ? "수정 중인 업체가 없습니다." : "해당하는 업체가 없습니다.") + "</td></tr>";
+    if (!visible.length) tbody.innerHTML = '<tr><td colspan="7" class="desk-empty">' + (query ? "검색어와 일치하는 업체가 없습니다." : filterName === "draft" ? "수정 중인 업체가 없습니다." : filterName === "all" ? "선택일에 예약 상태가 확인된 자리가 없습니다. 원장 전체에서 등록 업체를 볼 수 있습니다." : "해당하는 업체가 없습니다.") + "</td></tr>";
   }
   function drawRows() {
     if (!data || view !== "desk") return;
@@ -486,6 +503,17 @@ const CampingDesk = (() => {
       drawRows();
       const focus = [...$("#deskRows").querySelectorAll("[data-desk-company]")].find(el => el.dataset.deskCompany === a.deskCompany);
       focus?.focus({preventScroll:true});
+    } else if (a.deskCatalog) {
+      const entry = entryByKey(a.deskCatalog);
+      if (!entry) return;
+      const id = String(entry.company_id || entry.key);
+      opened.add(id); openedCategory.set(id, entry.key); generation++; drawRows();
+      const ledger = document.getElementById("desk-detail-" + id)?.querySelector(".desk-registered-editor");
+      if (ledger) {
+        ledger.open = true;
+        ledger.querySelector("summary")?.focus({preventScroll:true});
+        ledger.scrollIntoView({block:"nearest"});
+      }
     } else if (a.deskCategory) {
       const entry = entryByKey(a.deskCategory);
       openedCategory.set(String(entry.company_id || entry.key), entry.key); generation++; drawRows();

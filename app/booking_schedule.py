@@ -17,10 +17,11 @@ def is_whole_zone(name):
     return bool(AREA.search(name) and BUYOUT.search(name))
 
 
-def zone_offers(snapshot, checkin, rooms, matches):
-    excluded, unresolved = {}, {}
+def dated_zone_offers(snapshot, checkin, rooms, matches):
+    """Keep a verified dated sale card even when its physical unit count is unknown."""
+    excluded, unresolved, cards = {}, {}, {}
     if snapshot.get("occupancy_evidence") != "verified" or snapshot.get("listingStable") is not True:
-        return excluded, unresolved
+        return excluded, unresolved, cards
     identities = Counter(item_key(card) for card in snapshot.get("roomCards", []))
     for room, card in zip(rooms, matches):
         title = str((card or {}).get("title") or "")
@@ -41,4 +42,11 @@ def zone_offers(snapshot, checkin, rooms, matches):
             excluded[room] = "평일 전용 구역 통대관 · 선택한 토요일 판매 대상 제외"
         else:
             unresolved[room] = "구역 전체 대관 · 포함된 실물 객실과 판매 일정 확인 필요"
+            if current:
+                cards[room] = card
+    return excluded, unresolved, cards
+
+
+def zone_offers(snapshot, checkin, rooms, matches):
+    excluded, unresolved, _ = dated_zone_offers(snapshot, checkin, rooms, matches)
     return excluded, unresolved

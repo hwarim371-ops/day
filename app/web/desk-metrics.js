@@ -1,41 +1,41 @@
-/* Selected-night figures for the operations desk. Amounts are estimates in won.
- * A null metric means that the whole company could not be verified for that metric. */
+/* Selected-night operating figures use only identifiable sites observed for that night. */
 function deskMetrics(entries, day, {historyByKey = {}, mode = "adjusted", parserVersion} = {}) {
-  const groups = [];
-  const conflicts = new Set(), owners = new Map();
-  const remember = (identity, key) => {
-    const other = owners.get(identity);
-    if (other !== undefined) {
-      conflicts.add(other);
-      conflicts.add(key);
-    } else {
-      owners.set(identity, key);
-    }
-  };
-
+  const groups = [], identities = new Map();
+  const remember = identity => identities.set(identity, (identities.get(identity) || 0) + 1);
+  const unit = (id, name) => JSON.stringify(["unit", id, name.replace(/[\s\u200b]/g, "").toLowerCase()]);
   for (const [id, members] of companies(entries)) {
-    const categories = members.map(entry => {
-      const category = deskCategory(entry, day, historyByKey, mode, parserVersion);
-      for (const name of category.unitNames) remember(JSON.stringify(["unit", id, name]), entry.key);
-      for (const item of category.itemIds) remember("item|" + item, entry.key);
-      return category;
-    });
+    const categories = members.map(entry => deskCategory(entry, day, historyByKey, mode, parserVersion));
+    for (const c of categories) {
+      if (c.entry.held || (!c.confirmedRooms && c.capacity == null)) continue;
+      for (const name of c.unitNames) remember(unit(id, name));
+      for (const item of c.itemIds) remember(item);
+    }
     groups.push({id, label:companyLabel(members), entries:members, categories});
   }
-
   for (const group of groups) {
     for (const c of group.categories) {
-      if (conflicts.has(c.key)) {
+      const duplicate = (name, item) => identities.get(unit(group.id, name)) > 1 || identities.get(item) > 1;
+      if (c.confirmedRooms) {
+        const rooms = c.confirmedRooms.filter(r => !duplicate(r.room, r.item_key));
+        if (rooms.length < c.confirmedRooms.length) {
+          c.partial = true;
+          c.reason = "동일 객실·판매상품의 분류 배정 확인";
+        }
+        c.confirmedRooms = rooms;
+        if (rooms.length) deskSumRooms(c, rooms, day);
+      } else if (c.unitNames.some(name => identities.get(unit(group.id, name)) > 1) ||
+                 c.itemIds.some(item => identities.get(item) > 1)) {
         Object.assign(c, deskUnknownFigures(), {off:false, reason:"동일 객실·판매상품의 분류 배정 확인"});
       }
     }
     Object.assign(group, deskCombine(group.categories));
   }
-  const totals = deskCombine(groups, true);
-  totals.companies = groups.length;
-  totals.reservationCompanies = groups.filter(g => g.reservationRate !== null).length;
-  totals.occupancyCompanies = groups.filter(g => g.occupancyRate !== null).length;
-  totals.revenueCompanies = groups.filter(g => g.revenue !== null).length;
+  const active = groups.filter(g => !g.entries.every(e => e.held));
+  const totals = deskCombine(active, true);
+  totals.companies = active.length;
+  totals.reservationCompanies = active.filter(g => g.reservationRate !== null).length;
+  totals.occupancyCompanies = active.filter(g => g.occupancyRate !== null).length;
+  totals.revenueCompanies = active.filter(g => g.revenue !== null).length;
   return {groups, totals};
 }
 
@@ -48,25 +48,30 @@ function deskQuantity(total, count) {
   return Number.isSafeInteger(total) && total > 0 && Number.isSafeInteger(count) && count >= 0 && count <= total;
 }
 
-function deskCombine(rows, partial = false) {
+function deskCombine(rows, portfolio = false) {
   const out = deskUnknownFigures();
   const operating = rows.filter(r => !r.off);
-  // Explicitly closed categories have no rooms for sale. Unobserved categories
-  // leave the entire company unmeasured; portfolio summaries disclose coverage.
+  // Each rate is weighted by the sites with evidence for that metric.
   for (const [rate, numerator, denominator] of [
     ["reservationRate", "reserved", "capacity"], ["occupancyRate", "occupancyReserved", "occupancyCapacity"]
   ]) {
     const applicable = rate === "occupancyRate" ? operating.filter(row => !row.operatingOff) : operating;
     const eligible = applicable.filter(row => deskQuantity(row[denominator], row[numerator]));
-    if (eligible.length && (partial || eligible.length === applicable.length)) {
+    if (eligible.length) {
       out[numerator] = eligible.reduce((sum, row) => sum + row[numerator], 0);
       out[denominator] = eligible.reduce((sum, row) => sum + row[denominator], 0);
       out[rate] = out[numerator] / out[denominator];
     }
   }
-  const priced = operating.filter(row => Number.isFinite(row.revenue) && row.revenue >= 0);
-  if (priced.length && (partial || priced.length === operating.length)) {
+  const measured = operating.filter(row => row.capacity > 0 || row.occupancyCapacity > 0 || row.operatingOff);
+  const priced = measured.filter(row => Number.isFinite(row.revenue) && row.revenue >= 0);
+  if (priced.length && (portfolio || priced.length === measured.length)) {
     out.revenue = priced.reduce((sum, row) => sum + row.revenue, 0);
+  }
+  out.partial = operating.some(row => row.partial || !(row.capacity > 0));
+  const missingPrices = measured.filter(row => row.revenue === null);
+  if (missingPrices.length && missingPrices.every(row => Number.isInteger(row.missingPrices))) {
+    out.missingPrices = missingPrices.reduce((sum, row) => sum + row.missingPrices, 0);
   }
   out.off = rows.length > 0 && operating.length === 0;
   out.operatingOff = operating.length > 0 && operating.every(row => row.operatingOff);
@@ -79,7 +84,7 @@ function deskReservationClearsReview(entry, category, day) {
   const fact = r?.reservation_fact;
   const priceHold = entry.review_reason_type === "pricing" && r?.pricing_verified === false
     && fact && fact.total === category?.capacity && fact.reserved === category?.reserved && p?.review_reason === r.status;
-  return r?.date === day && category?.capacity > 0 && category.reservationRate != null
+  return r?.date === day && !category?.partial && category?.capacity > 0 && category.reservationRate != null
     && category.occupancyRate != null && ["availability", "pricing"].includes(entry.review_reason_type)
     && !r.superseded && !r.missing && !r.status?.startsWith("오류")
     && (!(r.collection_review || p?.collection_review) || priceHold === true)
@@ -88,11 +93,42 @@ function deskReservationClearsReview(entry, category, day) {
     && entry.room_match?.status !== "quantity";
 }
 
+// A projected room has already passed physical-unit and merchant checks in the collector.
+function deskSelectedRooms(entry, day) {
+  const r = entry.result, sales = r?.selected_day_sales;
+  if (!r || !Object.hasOwn(r, "selected_day_sales")) return null;
+  if (!sales) return [];
+  const start = historyStamp(day);
+  const afterSave = entry.review_recollection_pending === true && entry.review_recollection_attempted === true;
+  if (start == null || r.date !== day || sales.date !== day || !r.checked_at || entry.held || entry.archived ||
+      r.legacy || r.superseded || r.parser_stale_only || confirmedClosure(entry) ||
+      (!afterSave && (entry.pending_collection || entry.review_recollection_pending || entry.changed || r.stale)) ||
+      !Array.isArray(sales.rooms)) return [];
+  const next = new Date(start + 86400000).toISOString().slice(0, 10);
+  return sales.rooms.filter(room => room && typeof room.room === "string" && room.room.trim() &&
+    typeof room.registered === "boolean" && typeof room.item_key === "string" &&
+    datedBookingItem(room.source_url, day, next) === room.item_key &&
+    (room.availability_state === "available" && room.sale_confirmed === false ||
+     room.availability_state === "closed" && room.sale_confirmed === true));
+}
+
+function deskSumRooms(category, rooms, day) {
+  const booked = rooms.filter(room => room.sale_confirmed);
+  const priced = booked.filter(room => Number.isSafeInteger(room.price_amount) && room.price_amount > 0);
+  category.capacity = rooms.length;
+  category.reserved = booked.length;
+  category.reservationRate = booked.length / rooms.length;
+  category.missingPrices = booked.length - priced.length;
+  const revenue = category.missingPrices ? null : priced.reduce((sum, room) => sum + room.price_amount, 0);
+  return deskApplyOperation(category, {date:day, total:rooms.length, reserved:booked.length, revenue},
+    null, "raw");
+}
+
 function deskCategory(entry, day, historyByKey, mode, parserVersion) {
   const r = entry.result;
   const category = {entry, key:entry.key, ...deskUnknownFigures(), off:false, unitNames:[], itemIds:[],
     reason:"선택일 수집 기록 없음"};
-  if (historyStamp(day) === null) return category;
+  if (historyStamp(day) === null || entry.held) return category;
   if (r?.date !== day) {
     const history = historyByKey instanceof Map ? historyByKey.get(entry.key) : historyByKey?.[entry.key];
     const row = Array.isArray(history) ? history.findLast(h => h?.date === day) : history;
@@ -101,6 +137,16 @@ function deskCategory(entry, day, historyByKey, mode, parserVersion) {
   }
 
   category.reason = r.status || "해당 날짜의 예약 원본 미확인";
+  const projectedRooms = deskSelectedRooms(entry, day);
+  if (projectedRooms !== null) {
+    category.confirmedRooms = projectedRooms;
+    category.unitNames = projectedRooms.map(room => room.room);
+    category.itemIds = projectedRooms.map(room => room.item_key);
+    category.partial = projectedRooms.filter(room => room.registered).length < (entry.rooms || []).length ||
+      r.inventory_verified !== true || !!r.missing || entry.review_recollection_pending === true;
+    category.off = confirmedClosure(entry) && !r.stale && !entry.pending_collection && !entry.changed;
+    return category;
+  }
   const rechecked = r.booking_labels_revalidated === true && !!r.reservation_fact;
   const parserChanged = r.parser_stale_only || (parserVersion && r.parser_version && r.parser_version !== parserVersion);
   if (entry.changed || entry.pending_collection || entry.review_recollection_pending || r.superseded || entry.proposal?.changed
@@ -159,7 +205,23 @@ function deskHistoryCategory(category, row, mode) {
     category.off = true;
     return category;
   }
-  if (row.review_recollection_pending || row.occupancy_evidence === "closed") return category;
+  if (row.occupancy_evidence === "closed") return category;
+  const sales = row.selected_day_sales;
+  if (Object.hasOwn(row, "selected_day_sales")) {
+    if (!sales || sales.date !== row.date || !deskQuantity(sales.total, sales.reserved) ||
+        !Number.isSafeInteger(sales.registered) || sales.registered < 0 ||
+        !Number.isSafeInteger(sales.added) || sales.added < 0 || sales.added > sales.total ||
+        sales.available !== sales.total - sales.reserved || !Number.isSafeInteger(sales.priced_reserved) ||
+        sales.priced_reserved < 0 || sales.priced_reserved > sales.reserved) return category;
+    category.reserved = sales.reserved;
+    category.capacity = sales.total;
+    category.reservationRate = sales.reserved / sales.total;
+    category.missingPrices = sales.reserved - sales.priced_reserved;
+    const revenue = !category.missingPrices && Number.isSafeInteger(sales.revenue) && sales.revenue >= 0 ? sales.revenue : null;
+    category.partial = sales.total - sales.added < sales.registered;
+    return deskApplyOperation(category, {...sales, revenue, date:row.date}, null, "raw");
+  }
+  if (row.review_recollection_pending) return category;
   const fact = row.reservation_fact;
   if (fact && deskQuantity(fact.total, fact.reserved) &&
       (fact.revenue === null || Number.isSafeInteger(fact.revenue) && fact.revenue >= 0)) {

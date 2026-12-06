@@ -3,8 +3,11 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs"), vm = require("node:vm");
 const app = fs.readFileSync("app/web/app.js","utf8");
-global.deskCheckedItem = vm.runInNewContext(app.slice(app.indexOf("function datedBookingItem"), app.indexOf("function savedRoomIdentities")) + "\ndeskCheckedItem;", {URL});
-Object.assign(global, require("../app/web/desk-metrics.js"));
+const helpers = app.slice(app.indexOf("function datedBookingItem"), app.indexOf("function savedRoomIdentities"))
+  + app.slice(app.indexOf("function confirmedClosure"), app.indexOf("function rawAvailabilityOnly"))
+  + app.slice(app.indexOf("function historyStamp"), app.indexOf("function cleanHistory"));
+const metrics = fs.readFileSync("app/web/desk-metrics.js","utf8");
+Object.assign(global,vm.runInNewContext(helpers + metrics + "\n({deskCheckedItem,deskReservationClearsReview,deskSelectedRooms})", {URL}));
 const {render, selectedChecks, observation} = require("../app/web/desk-editor.js");
 
 const day = "2026-12-06";
@@ -128,4 +131,42 @@ test("날짜 미지정 원장 상품과 최고단가를 선택일 표시가·직
   assert.match(cleared,/AI 기준가 미확인/); assert.doesNotMatch(cleared,/<strong>AI 기준가 95,000원/);
   const failed=render({...entry, catalog_review:{...review,verified:false,reason:"상품 목록 미확인",needs_review:true}},null,{day});
   assert.match(failed,/판매상품 원본 미확인/); assert.doesNotMatch(failed,/판매상품 2개|AI 기준가 95,000원/);
+});
+
+test("수정 후 같은 원장을 재수집한 날에는 확인된 개별 자리만 먼저 보이고 편집에는 모든 객실이 남는다", () => {
+  const room = (name, id, changes={}) => ({...available, room:name, identity_item_key:available.identity_item_key.replace("456",id),
+    source_url:available.source_url.replace("456",id), sale_confirmed:false, ...changes});
+  const sample = {...entry, rooms:["B5","품은 C","통대관 A","재고 미확인"], pending_collection:true,
+    changed:true, review_recollection_pending:true, review_recollection_attempted:true,
+    result:{...entry.result, checked_at:day + "T11:20:00", stale:true, inventory_verified:false,
+      group_offer_reviews:{"통대관 A":"실물 수량 미확인"},
+      room_checks:[room("B5","10"),room("품은 C","20",{availability_state:"closed",sale_confirmed:true,
+        price_amount:50000, observed_price_amount:null,observed_price_issue:"closed_hidden"}),
+        room("재고 미확인","40",{availability_state:"unavailable"})],
+      group_offer_checks:[room("통대관 A","30")]}};
+  const [live,ledger] = render(sample,null,{day}).split('<details class="desk-registered-editor"');
+  assert.equal((live.match(/data-desk-live-room /g) || []).length,2);
+  assert.match(live,/판매 자리 <b>2개<\/b> · 예약 가능 <b>1개<\/b> · 예약 완료 <b>1개/);
+  assert.match(live,/마감 후 미표시<\/td><td>50,000원<small>직접 입력/);
+  assert.doesNotMatch(live,/통대관 A|재고 미확인|data-desk-room-name|data-desk-remove/);
+  assert.equal((ledger.match(/data-desk-room-name /g) || []).length,4);
+  assert.match(ledger,/대관 상품 예약 가능/); assert.match(ledger,/실물 객실 수 확인 필요/);
+  assert.doesNotMatch(ledger,/^ open/);
+  assert.match(render(sample,{rooms:sample.rooms.join("\n")},{day}),/class="desk-registered-editor" open>/);
+  const notYet = render({...sample, review_recollection_attempted:false},null,{day}).split('<details class="desk-registered-editor"')[0];
+  assert.doesNotMatch(notYet,/data-desk-live-room/);
+});
+
+test("새로 판매한 개별 자리는 선택일 목록에만 추가하고 원장 편집·삭제 수에 영향을 주지 않는다", () => {
+  const added={room:"새 자리",item_key:available.identity_item_key.replace("456","900"),source_url:available.source_url.replace("456","900"),
+    availability_state:"available",sale_confirmed:false,registered:false,price_source:"selected_date",price_amount:40000};
+  const saved={...entry,result:{...entry.result,checked_at:day+"T12:00:00",
+    selected_day_sales:{date:day,total:1,available:1,reserved:0,added:1,registered:0,revenue:0,priced_reserved:0,rooms:[added]}}};
+  const [live,ledger]=render(saved,null,{day}).split('<details class="desk-registered-editor"');
+  assert.match(live,/새 자리<\/a><small>원장 미등록/); assert.match(live,/40,000원/);
+  assert.doesNotMatch(live,/data-desk-room-name|>A<\/a>/);
+  assert.doesNotMatch(ledger,/새 자리|기존 이름 \d개가 목록에서 빠지는/);
+  assert.equal((ledger.match(/data-desk-room-name /g)||[]).length,2);
+  const wrongDay={...saved,result:{...saved.result,selected_day_sales:{...saved.result.selected_day_sales,date:"2026-12-04"}}};
+  assert.doesNotMatch(render(wrongDay,null,{day}).split('<details class="desk-registered-editor"')[0],/새 자리/);
 });

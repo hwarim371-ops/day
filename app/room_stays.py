@@ -16,6 +16,9 @@ CONFIRMED_SALE_LABELS = {"예매완료", "예약완료", "판매완료", "매진
 DETAIL_NON_OPERATING = {"휴무", "휴장", "미운영", "운영중단", "운영중지"}
 DETAIL_UNAVAILABLE = {"판매중지", "예약불가", "예약접수종료", "예약접수마감", "판매종료"}
 
+WEATHER_CLOSURE = re.compile(r"(?:오늘|당일)?(?:우천|폭우|호우|강풍|폭설|태풍|기상악화|악천후)"
+                            r"(?:(?:으)?로(?:인한|인해)?|때문에)?(?:임시)?(?:휴장|휴무|미운영|운영중단|운영중지|예약중단)")
+
 
 def dated_item_url(url, identity, checkin):
     if not isinstance(url, str) or not isinstance(identity, str) or not BOOKING_ITEM.fullmatch(identity):

@@ -4,7 +4,12 @@ from __future__ import annotations
 import io
 import math
 import re
+from collections import Counter
 from datetime import date, timedelta
+
+from booking_selected_sales import summarize_selected_rooms
+from room_classifier import normalize
+from room_stays import dated_item_url
 
 
 POLICY = {"version": "weekday-off-v2", "window_days": 28, "min_weekdays": 10,
@@ -153,6 +158,73 @@ def annotate_history(rows, changed_days=()):
             for index, row in enumerate(normalized)]
 
 
+SALES_SUMMARY_FIELDS = ("date", "reserved", "available", "total", "revenue", "priced_reserved", "registered", "added")
+
+
+def selected_sales_summary(fact, day):
+    if not isinstance(fact, dict) or not valid_day(day) or fact.get("date") != day:
+        return None
+    numbers = ("reserved", "available", "total", "priced_reserved", "registered", "added")
+    if any(type(fact.get(k)) is not int or fact[k] < 0 for k in numbers):
+        return None
+    if (fact["total"] == 0 or fact["reserved"] + fact["available"] != fact["total"]
+            or fact["priced_reserved"] > fact["reserved"] or fact["added"] > fact["total"]):
+        return None
+    summary = {field: fact.get(field) for field in SALES_SUMMARY_FIELDS}
+    amount = summary["revenue"]
+    if (fact["priced_reserved"] != fact["reserved"] or type(amount) is not int or amount < 0):
+        summary["revenue"] = None
+    return summary
+
+
+def observed_day_sales(entry, day):
+    result = entry.get("result") or {}
+    if (entry.get("archived") or entry.get("held") or result.get("superseded") or result.get("legacy")
+            or result.get("occupancy_evidence") == "closed" or result.get("parser_stale_only") or not result.get("checked_at") or result.get("date") != day):
+        return None
+    if (result.get("stale") or entry.get("changed") or entry.get("pending_collection")
+            or entry.get("review_recollection_pending")) and not (
+                entry.get("review_recollection_pending") and entry.get("review_recollection_attempted") is True):
+        return None
+    return selected_sales_summary(result.get("selected_day_sales"), day)
+
+
+def unique_dated_entries(entries):
+    """Remove product / unit collisions before publishing a dated summary without room IDs."""
+    by_item, by_name, candidates = Counter(), Counter(), {}
+    for entry in entries:
+        result = entry.get("result") or {}
+        day = result.get("date")
+        if not observed_day_sales(entry, day):
+            continue
+        checkin = valid_day(day)
+        company = str(entry.get("company_id") or entry["key"])
+        rooms = []
+        for room in result["selected_day_sales"].get("rooms") or []:
+            if (not isinstance(room, dict) or not isinstance(room.get("room"), str) or not room["room"].strip()
+                    or type(room.get("registered")) is not bool or checkin == date.max
+                    or room.get("availability_state") not in ("available", "closed")
+                    or room.get("sale_confirmed") is not (room["availability_state"] == "closed")
+                    or not dated_item_url(room.get("source_url"), room.get("item_key"), checkin)):
+                continue
+            item, name = (day, room["item_key"]), (day, company, normalize(room["room"]))
+            by_item[item] += 1
+            by_name[name] += 1
+            rooms.append((room, item, name))
+        candidates[entry["key"]] = rooms
+    published = []
+    for entry in entries:
+        result = entry.get("result") or {}
+        if entry["key"] in candidates:
+            fact = result["selected_day_sales"]
+            kept = [room for room, item, name in candidates[entry["key"]] if by_item[item] == by_name[name] == 1]
+            if len(kept) != fact["total"] or len(kept) != len(fact.get("rooms") or []):
+                updated = summarize_selected_rooms(kept, result["date"], fact["registered"])
+                entry = {**entry, "result": {**result, "selected_day_sales": updated}}
+        published.append(entry)
+    return published
+
+
 def history_review_marker(entry):
     current = entry.get("result") or {}
     if not valid_day(current.get("date")) or entry.get("archived"):
@@ -160,6 +232,8 @@ def history_review_marker(entry):
     pending = bool(entry.get("review_recollection_pending"))
     proposal = entry.get("proposal") or {}
     unchanged = not (pending or entry.get("changed") or current.get("superseded") or proposal.get("changed"))
+    sales = observed_day_sales(entry, current["date"])
+    projection = {"selected_day_sales": sales} if "selected_day_sales" in current else {}
     old_parser = current.get("parser_stale_only") is True
     if (old_parser and unchanged and not proposal.get("collection_review")
             and current.get("status") == "정상" and current.get("pricing_verified") is True
@@ -170,10 +244,10 @@ def history_review_marker(entry):
         return None
     if (not entry_counting_blocked(entry) and current.get("status") in (None, "정상")
             and current.get("occupancy_evidence") not in ("closed", "unknown")):
-        return None
+        return {"date": current["date"], **projection} if projection else None
     closed = (current.get("occupancy_evidence") == "closed" and unchanged and
               (not current.get("stale") or old_parser and current.get("status") == "휴장 확인"))
-    return {"date": current["date"], "occupancy_evidence": "closed" if closed else "unknown",
+    return {"date": current["date"], **projection, "occupancy_evidence": "closed" if closed else "unknown",
             "counting_eligible": False, "review_recollection_pending": pending,
             "observation_reason": current.get("observation_reason") or current.get("status"),
             **({"reservation_fact": current["reservation_fact"]} if current.get("reservation_fact")
@@ -188,12 +262,23 @@ def reviewed_histories(histories, entries, saved=None):
     overrides = {key: dict(days) for key, days in (saved or {}).items() if key in histories}
     for entry in entries:
         marker = history_review_marker(entry)
+        current = entry.get("result") or {}
+        if (marker is None and not entry.get("archived") and current.get("parser_stale_only")
+                and "selected_day_sales" in current and valid_day(current.get("date"))):
+            # The strict historical observation is retained on a parser upgrade.
+            # Keep its dated confirmed-only sample, including an explicitly empty sample.
+            day = current["date"]
+            marker = {"date": day, "selected_day_sales": selected_sales_summary(current["selected_day_sales"], day)}
         if marker:
             overrides.setdefault(entry["key"], {})[marker["date"]] = marker
     result = {key: rows if all("business_adjustment" in row for row in rows) else annotate_history(rows)
               for key, rows in histories.items()}
     for key, days in overrides.items():
         rows = result.get(key, [])
+        by_day = {row["date"]: row for row in rows}
+        for when, marker in days.items():
+            if "selected_day_sales" in marker and "occupancy_evidence" not in marker:
+                days[when] = {**by_day.get(when, {"occupancy_evidence": "unknown"}), **marker}
         for row in rows:
             marker = days.get(row.get("date"))
             raw = row.get("raw_observation") or {}
@@ -219,6 +304,7 @@ def desk_history(histories, day):
                                 "sufficient", "weekday_rate", "weekend_rate"),
         "raw_observation": ("closed", "total", "confirmed_sold"),
         "reservation_fact": ("reserved", "total", "revenue"),
+        "selected_day_sales": SALES_SUMMARY_FIELDS,
     }
     history_by_key = {}
     for key, records in histories.items():
@@ -232,6 +318,8 @@ def desk_history(histories, day):
                 value = record.get(name)
                 if isinstance(value, dict):
                     row[name] = {k: value[k] for k in names if k in value}
+                elif name == "selected_day_sales" and name in record:
+                    row[name] = None
             days[row_day] = row
         if days:
             history_by_key[key] = [days[key_day] for key_day in sorted(days)]

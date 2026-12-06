@@ -179,7 +179,7 @@ function publicJob_(job) {
     scheduled_date: job.scheduled_date || null, retry_count: job.retry_count || 0,
     change_review_requested: job.payload.change_review === true, change_review: job.change_review || null,
     ai_monitor_requested: job.payload.ai_monitor === true, ai_review_requested: job.payload.ai_review === true,
-    source_job_id: job.payload.source_job_id || null, ai_review: job.ai_review || null,
+    source_job_id: job.catalog_source_job_id || job.payload.source_job_id || null, ai_review: job.ai_review || null,
     unpublished_review: ['failed','interrupted'].includes(job.state) ? (job.unpublished_review || null) : null,
     started_at: job.started_at, finished_at: job.finished_at || null,
     message: job.message, total: job.total || 0, completed: job.completed || 0,
@@ -198,7 +198,7 @@ function recoverJob_(job) {
   // Recover a crash after publishing the snapshot but before recording completion.
   if (manifest.job_id === job.id) {
     progress_(job, manifest.outcome, true);
-    Object.assign(job, {state: manifest.outcome.state, response: manifest.response, finished_at: manifest.created_at});
+    Object.assign(job, {state: manifest.outcome.state, response: manifest.response, finished_at: manifest.created_at, published_manifest: setting_('CURRENT_MANIFEST_ID')});
     saveJob_(job);
     return job;
   }
@@ -207,7 +207,8 @@ function recoverJob_(job) {
   const queueAge = Date.now() - Date.parse(job.started_at);
   const verifiedWaiting = ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(job.github_status)
     && Date.now() - Date.parse(job.github_checked_at || '') < 5 * 60 * 1000;
-  const dateExpired = job.scheduled_date && job.scheduled_date !== Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd');
+  const targetDay = job.scheduled_date || (job.catalog_source_job_id && job.payload.date);
+  const dateExpired = targetDay && targetDay !== iso_().slice(0,10);
   const expired = job.state === 'queued'
     ? dateExpired || queueAge > QUEUE_MAX_MS || (!verifiedWaiting && queueAge > QUEUE_UNVERIFIED_MS)
     : age > (startup ? 15 : 5) * 60 * 1000;
@@ -257,7 +258,230 @@ function datedRoomLink_(url, key, day, next) {
   return dates.startDate.length === 1 && dates.startDate[0] === day && dates.endDate.length === 1 && dates.endDate[0] === next;
 }
 
-function restoreLegacyBookingLabels_(state, workspaceId) {
+function legacyDayJob_(job, outcome) {
+  if (!job || !outcome || !job.id || job.kind !== 'collect' || !['completed','issues'].includes(job.state)
+      || job.result_saved !== true || !Number.isSafeInteger(job.total) || job.total < 1 || job.completed !== job.total
+      || !job.finished_at || !job.started_at || job.finished_at < job.started_at
+      || !['id','kind','state','date','started_at','finished_at','result_saved','total','completed'].every(k => outcome[k] === job[k])) return null;
+  const day = job.date;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day === '9999-12-31') return null;
+  const stamp = Date.parse(day + 'T00:00:00Z');
+  return Number.isFinite(stamp) && new Date(stamp).toISOString().slice(0,10) === day
+    ? {day:day, next:new Date(stamp + 86400000).toISOString().slice(0,10), start:job.started_at, end:job.finished_at} : null;
+}
+
+function legacyRoomName_(name) {
+  return String(name || '').replace(/[\s\u200b]/g,'').toLowerCase();
+}
+
+function legacyOnlyOne_(rows, key) {
+  // A duplicate item ID or normalized title makes every occurrence ambiguous.
+  const found = new Map();
+  for (const row of rows) {
+    const value = key(row);
+    if (value) found.set(value, found.has(value) ? null : row);
+  }
+  return found;
+}
+
+function legacyGroupedTitle_(title) {
+  // A bracketed zone range can prefix a different, unique pitch identifier.
+  // The terminal pitch (e.g. "[데크C1-4] 데크C-01") is the unit in that case.
+  title = String(title || '').replace(/^\[[^\],，~～〜–—]+\]\s*(?=[a-z가-힣]+\s*[-_]\d+\s*$)/i,'');
+  return /통\s*대관|전체\s*(?:구역\s*)?대관|구역\s*전체\s*(?:를\s*)?대관/.test(title) ||
+    /\d+\s*[~～〜–—,，]\s*(?:[a-z]\s*[-_]?)?\d+|[a-z]\d+\s*-\s*(?:[a-z]\s*)?\d+/i.test(title);
+}
+
+function legacyIndividualCard_(card, registered) {
+  const title = String(card.title || ''), body = String(card.text || '');
+  if (card.schemaVersion !== 3 || card.unitEvidence !== true || card.overnightEvidence !== true
+      || !title || card.ratePlanEvidence || card.stayEvidence || card.inventoryUnitCount || card.occupancyScope === 'room_type'
+      || (card.inventoryUnits || []).length > 1 || (card.stayMembers || []).length > 1 || legacyGroupedTitle_(title)
+      || /랜덤|임의\s*배정|현장\s*배정|객실\s*(?:타입|유형)|룸\s*타입|사이트\s*타입|(?:객실|사이트)\s*\d+\s*(?:개|실)\s*(?:중|보유)|최소\s*(?:[2-9]|\d{2,})\s*박|선착순\s*배정|무작위\s*배정|지정\s*불가(?:능)?|사이트\s*(?:지정\s*)?불가|(?:현장|랜덤|임의)\s*(?:지정|추첨)|(?:복수|다수)\s*(?:객실|사이트)|(?:사이트|객실|데크|호실)\s*(?:번호\s*)?미지정/.test(body)
+      || /연박|특가|패키지|할인|프로모션|얼리버드|이벤트|평일\s*전용|주말\s*전용|\d+\s*박\s*(?:전용|상품)|\b(?:PKG|PACKAGE)\b|[[(]\s*(?:[2-9]|\d{2,})\s*박/i.test(title)
+      || !body.split('\n').some(line => legacyRoomName_(line) === legacyRoomName_(title))) return false;
+  return card.singleUnit === true ||
+    /(?:^|[\s(\[])[a-z]\s*[-_]?\d{1,3}\s*(?:카라반|글램핑|사이트|객실|캐빈|캠핑하우스)|(?:^|[\s(\[])\d{1,3}봉\s*(?=$|[\[(])|^(?:[a-z]|[가-힣]{1,8})동(?=\s*(?:$|[\[(]))/i.test(title) ||
+    /(?:^|[\s(\[-])(?:[A-Z]\d{0,3}|\d{1,3})\s*(?:번|호|동)?(?:$|[\s,):\]-])|(?:단독|독채)\s*(?:한\s*동|1\s*동)|(?:데크|강자갈|강돌|파쇄석|잔디|카라반|글램핑|사이트|객실|캐빈)\s*[-_]?\s*\d+|[a-z가-힣]+[-_]\d+|\d+\s*(?:번|호|동)|[a-z가-힣]+\s*\d{1,3}$|[a-z가-힣]+\s*\d{1,3}\s*\(\s*[a-z가-힣]+\s*\d{1,3}\s*\)$|[a-z가-힣]+\s*(?:구역|존)\s*\/[^*/\n]*?\d{1,3}\s*\*/i.test(title) ||
+    (registered && /^\s*독채\s*[,，]\s*기준\s*\d+\s*인/m.test(body)) ||
+    (registered && legacyRoomName_(body).includes('캠핑사이트') && /\d+(?:\.\d+)?\s*m\s*[x×]\s*\d+(?:\.\d+)?\s*m/i.test(body));
+}
+
+function legacyDatedState_(card, check) {
+  const closed = ['마감','예약마감','매진','예약완료','예매완료','판매완료'];
+  const restricted = ['휴무','휴장','미운영','운영중단','운영중지','판매중지','예약불가','예약접수종료','예약접수마감','판매종료'];
+  const state = card ? card.availabilityState : check.availability_state;
+  const labels = (card ? (card.statusLabels || []).concat(card.detailCheck === 'verified' ? card.detailStatusLabels || [] : [])
+    : (check.source_status_labels || []).concat(check.detail_check === 'verified' ? check.detail_status_labels || [] : [])).map(legacyRoomName_);
+  const weather = /^(?:오늘|당일)?(?:우천|폭우|호우|강풍|폭설|태풍|기상악화|악천후)(?:(?:으)?로(?:인한|인해)?|때문에)?(?:임시)?(?:휴장|휴무|미운영|운영중단|운영중지|예약중단)$/;
+  if ((check && check.availability_state !== state) || restricted.some(s => labels.includes(s))
+      || labels.some(s => weather.test(s)) || String(card && card.text || '').split('\n').some(line => weather.test(legacyRoomName_(line)))
+      || [card && card.detailAvailability, check && check.detail_availability].some(x => ['restricted','conflict'].includes(x))) return null;
+  if (state === 'available' && (!card || card.availabilityEvidence === true)
+      && !(card && (card.saleConfirmed || card.detailAvailability === 'sold'))
+      && !(check && (check.sale_confirmed || check.detail_availability === 'sold')) && !closed.some(s => labels.includes(s))) return state;
+  if (state === 'closed' && !labels.includes('예약가능') && !(card && (card.availabilityEvidence || card.detailAvailability === 'available'))
+      && !(check && check.detail_availability === 'available') && closed.some(s => labels.includes(s))
+      && (!card || labels.includes('마감') || labels.includes('예약마감') || card.saleConfirmed !== false)) return state;
+  return null;
+}
+
+function legacyUnitPrice_(v) {
+  return Number.isSafeInteger(v) && v > 0 && v <= 100000000 ? v : null;
+}
+
+function legacyCatalogPrice_(record, id, day) {
+  if (!record || record.basis !== 'catalog_high' || !legacyUnitPrice_(record.amount) || !legacyUnitPrice_(record.min_amount)
+      || record.max_amount !== record.amount || record.min_amount > record.amount || !String(record.title || '').trim()
+      || !/(?:Z|[+-]\d\d:\d\d)$/.test(record.checked_at || '')) return null;
+  const merchant = id.split('/items/')[0].slice(8);
+  const source = /^https:\/\/(?:m\.)?booking\.naver\.com(\/booking\/\d+\/bizes\/\d+)(?:\/items)?\/?(?:\?([^#]+))?$/.exec(record.source_url || '');
+  if (!source) return null;
+  const seen = new Set();
+  for (const pair of source[2] ? source[2].split('&') : []) {
+    if (!/^(?:lang=(?:ko|en)|theme=place|area=pll|tab=(?:items|rooms|details)|page=[1-9]\d{0,4})$/.test(pair)) return null;
+    const key = pair.split('=')[0];
+    if (seen.has(key)) return null;
+    seen.add(key);
+  }
+  const time = Date.parse(record.checked_at);
+  return source && source[1] === merchant && (!record.merchant_path || record.merchant_path === merchant)
+    && Number.isFinite(time) && new Date(time + 9*3600000).toISOString().slice(0,10) <= day ? record.amount : null;
+}
+
+function legacySalesRow_(entry, card, check, period, state) {
+  const id = check ? check.identity_item_key : card.itemKey;
+  let observed = check && !check.observed_price_issue ? legacyUnitPrice_(check.observed_price_amount) : null;
+  let origin = observed ? check.observed_price_origin : null;
+  if (!check && !card.detailPriceConflict) {
+    // A new unit has no saved price check. Accept an unambiguous one-night quote only.
+    const lines = String(card.text || '').split('\n').map(line => line.trim()).filter(line => /\d[\d,]*\s*원/.test(line));
+    const values = lines.map(line => /^(?:1박\s*(?:당|기준|요금|가격)?\s*[:：]?\s*)?(\d[\d,]*)\s*원(?:\s*(?:Npay|네이버페이)\s*\+?)?$/i.exec(line));
+    if (values.length && values.every(Boolean)) {
+      const quotes = new Set(values.map(m => Number(m[1].replace(/,/g,''))));
+      if (quotes.size === 1) { observed = legacyUnitPrice_(Array.from(quotes)[0]); origin = observed && 'listing'; }
+    }
+  }
+  const manual = check && check.price_source === 'manual' && legacyUnitPrice_(check.price_amount);
+  const catalog = legacyCatalogPrice_((entry.catalog_prices || {})[id] || (check && check.catalog_price), id, period.day);
+  return {room:check ? check.room : card.title, item_key:id, source_url:check ? check.source_url : card.itemUrl,
+    availability_state:state, sale_confirmed:state === 'closed', registered:!!check,
+    price_amount:manual || catalog || observed || null, price_source:manual ? 'manual' : catalog ? 'catalog_high' : observed ? 'selected_date' : null,
+    observed_price_amount:observed, observed_price_origin:origin || null,
+    observed_price_issue:observed ? null : (check && check.observed_price_issue || (state === 'closed' ? 'closed_hidden' : 'missing'))};
+}
+
+function legacySalesForEntry_(entry, work, peers, period) {
+  const r = entry.result, raw = (work.results || {})[entry.key], company = (work.catalogs || {})[entry.company_id];
+  const pending = entry.pending_collection || entry.changed || entry.review_recollection_pending;
+  if (entry.held || entry.archived || r.legacy || r.superseded || !raw || !company || !r.fingerprint || r.parser_stale_only
+      || r.date !== period.day || r.date !== raw.date || !r.checked_at || r.checked_at !== raw.checked_at
+      || r.checked_at < period.start || r.checked_at > period.end || r.fingerprint !== raw.fingerprint
+      || !entry.rules_revision || entry.rules_revision !== raw.rules_revision || r.rules_revision !== raw.rules_revision
+      || (pending || r.stale) && !(entry.review_identity_attempted && entry.review_recollection_attempted &&
+           r.review_recollection_token && r.review_recollection_token === raw.review_recollection_token)
+      || r.occupancy_scope === 'room_type' || !Array.isArray(raw.room_checks)) return null;
+  const snap = company.snapshot || {};
+  if (snap.checkin_date !== period.day || snap.listingStable !== true || snap.strictRoomCards !== true ||
+      snap.occupancy_evidence !== 'verified' || !Array.isArray(snap.roomCards) || entry.items_checked_at !== company.checked_at) return null;
+  const sameCapture = company.checked_at === r.checked_at;
+  const fact = raw.reservation_fact;
+  // A later split-category capture can replace the shared page. In that case
+  // only the earlier category's complete, dated per-room receipts are usable.
+  if (!sameCapture && (peers.length < 2 || company.checked_at < r.checked_at || company.checked_at > period.end
+      || raw.inventory_verified !== true || !fact || fact.total !== entry.rooms.length
+      || !peers.some(p => p.key !== entry.key && p.result && p.result.date === r.date && p.result.checked_at === company.checked_at))) return null;
+  const names = legacyOnlyOne_(entry.rooms, legacyRoomName_), checks = raw.room_checks;
+  const checkIds = legacyOnlyOne_(checks, c => c.identity_item_key), checkNames = legacyOnlyOne_(checks, c => legacyRoomName_(c.room));
+  const cards = legacyOnlyOne_(snap.roomCards, c => c.itemKey), titles = legacyOnlyOne_(snap.roomCards, c => legacyRoomName_(c.title));
+  const groups = entry.item_groups || {}, included = legacyOnlyOne_(groups.room || [], c => c.itemKey);
+  const blockedIds = new Set([...(groups.excluded || []), ...(groups.review || []),
+    ...(groups.room || []).filter(c => c.target_key && c.target_key !== entry.key)].map(c => c.itemKey));
+  const parkedNames = new Set(), parkedIds = new Set();
+  const blockedNames = new Set([...(entry.room_inventory || []).map(i => i.room), ...Object.keys(r.excluded_group_offers || {}),
+    ...Object.keys(r.group_offer_reviews || {}), ...Object.keys(r.duplicate_rate_plans || {})].map(legacyRoomName_));
+  for (const peer of peers.filter(p => p.key !== entry.key)) {
+    const bindings = (work.room_bindings || {})[peer.key] || {};
+    for (const room of peer.rooms || []) {
+      const name = legacyRoomName_(room);
+      (peer.archived ? parkedNames : blockedNames).add(name);
+    }
+    const excluded = peer.archived ? parkedIds : blockedIds;
+    for (const id of Object.values(bindings)) excluded.add(id);
+    for (const c of (peer.result || {}).room_checks || []) if (c.matched) excluded.add(c.identity_item_key);
+  }
+  const rows = [], merchants = new Set();
+  const receipts = (entry.catalog_match || {}).rooms || {};
+  const perEntryBinding = (work.room_bindings || {})[entry.key] || {};
+  for (const check of checks) {
+    const id = check.identity_item_key, name = legacyRoomName_(check.room), rule = included.get(id);
+    if (!check.matched || !names.get(name) || checkIds.get(id) !== check || checkNames.get(name) !== check || blockedIds.has(id)
+        || blockedNames.has(name) || legacyGroupedTitle_(check.room) || !datedRoomLink_(check.source_url, id, period.day, period.next)
+        || (perEntryBinding[name] && perEntryBinding[name] !== id)
+        || ((parkedIds.has(id) || parkedNames.has(name)) && !(perEntryBinding[name] === id && rule && rule.mode === 'include'))) continue;
+    let card = null;
+    if (sameCapture) {
+      card = cards.get(id);
+      if (!card || titles.get(legacyRoomName_(card.title)) !== card || blockedNames.has(legacyRoomName_(card.title)) ||
+          !rule || rule.mode === 'exclude' || !datedRoomLink_(card.itemUrl,id,period.day,period.next) ||
+          !legacyIndividualCard_(card,true)) continue;
+    } else {
+      const receipt = receipts[check.room], identityCard = cards.get(id);
+      // The sibling's copy can corroborate the product's physical identity, never
+      // its earlier price or availability. Those come only from the saved check.
+      if (!identityCard || !rule || rule.mode === 'exclude' || titles.get(legacyRoomName_(identityCard.title)) !== identityCard ||
+          !datedRoomLink_(identityCard.itemUrl,id,period.day,period.next) || !legacyIndividualCard_(identityCard,true) ||
+          !receipt || receipt.item_key !== id || receipt.checkin !== period.day || receipt.source_checked_at !== r.checked_at
+          || typeof check.reserved !== 'boolean' || check.reserved !== (check.availability_state === 'closed')
+          || check.detail_only_source || !Array.isArray(check.source_status_labels)) continue;
+    }
+    const state = legacyDatedState_(card,check);
+    if (!state) continue;
+    merchants.add(id.split('/items/')[0]);
+    rows.push(legacySalesRow_(entry,card,check,period,state));
+  }
+  if (merchants.size !== 1) return null;
+  if (sameCapture && !Object.prototype.hasOwnProperty.call(r,'group_offer_checks')) {
+    const offerChecks = [];
+    for (const room of Object.keys(raw.group_offer_reviews || {})) {
+      const name = legacyRoomName_(room), id = perEntryBinding[name], card = cards.get(id), rule = included.get(id);
+      if (!names.get(name) || !card || !rule || rule.mode === 'exclude' || blockedIds.has(id) ||
+          legacyRoomName_(card.title) !== name || titles.get(name) !== card || !merchants.has(id.split('/items/')[0])
+          || !datedRoomLink_(card.itemUrl,id,period.day,period.next) || card.schemaVersion !== 3 ||
+          card.overnightEvidence !== true || card.unitEvidence !== true || !legacyGroupedTitle_(room)) continue;
+      const state = legacyDatedState_(card,null);
+      if (!state) continue;
+      const price = legacySalesRow_(entry,card,null,period,state);
+      offerChecks.push({room:room, matched:true, identity_item_key:id, source_url:card.itemUrl,
+        availability_state:state, sale_confirmed:state === 'closed', source_status_labels:card.statusLabels || [],
+        observed_price_amount:price.observed_price_amount, observed_price_origin:price.observed_price_origin,
+        observed_price_issue:price.observed_price_issue, price_amount:price.price_amount, price_source:price.price_source});
+    }
+    if (offerChecks.length) r.group_offer_checks = offerChecks;
+  }
+  const proposal = entry.proposal || {};
+  if (sameCapture && peers.filter(p => !p.archived).length === 1 &&
+      (proposal.verified_change === true || proposal.manual_new === true) && proposal.checked_at >= period.start && proposal.checked_at <= r.checked_at) {
+    // Only an observed restoration/new-unit candidate from this collection.
+    const added = new Set((proposal.added || []).map(legacyRoomName_));
+    for (const [id, card] of cards) {
+      if (!card || parkedIds.has(id) || parkedNames.has(legacyRoomName_(card.title)) || !added.has(legacyRoomName_(card.title)) || checkIds.has(id) || names.has(legacyRoomName_(card.title))
+          || titles.get(legacyRoomName_(card.title)) !== card || blockedIds.has(id) || blockedNames.has(legacyRoomName_(card.title))
+          || !merchants.has(id.split('/items/')[0]) || !included.get(id) || included.get(id).mode === 'exclude'
+          || !datedRoomLink_(card.itemUrl,id,period.day,period.next) || !legacyIndividualCard_(card,false)) continue;
+      const state = legacyDatedState_(card,null);
+      if (state) rows.push(legacySalesRow_(entry,card,null,period,state));
+    }
+  }
+  if (!rows.length) return null;
+  const booked = rows.filter(x => x.sale_confirmed), priced = booked.filter(x => x.price_amount !== null);
+  if (!sameCapture && (rows.length !== fact.total || booked.length !== fact.reserved)) return null;
+  return {date:period.day, reserved:booked.length, available:rows.length-booked.length, total:rows.length,
+    registered:entry.rooms.length, added:rows.filter(x => !x.registered).length, priced_reserved:priced.length,
+    revenue:priced.length === booked.length ? priced.reduce((sum,row) => sum + row.price_amount,0) : null, rooms:rows};
+}
+
+function restoreLegacyBookingLabels_(state, workspaceId, outcome) {
   if (!workspaceId) return;
   const candidates = (state.entries || []).filter(e => {
     const r = e.result;
@@ -268,10 +492,35 @@ function restoreLegacyBookingLabels_(state, workspaceId) {
       && !Object.keys(r.excluded_group_offers || {}).length && Array.isArray(r.room_checks) && r.room_checks.some(c =>
         c && c.matched === true && c.availability_state === 'closed' && !Object.prototype.hasOwnProperty.call(c, 'source_status_labels'));
   });
-  if (!candidates.length) return;
-  let catalogs;
-  try { catalogs = json_(workspaceId).catalogs || {}; }
+  // The head may be a partial collection, a catalog refresh or an owner edit.
+  // Verify each booking against its own completed collection in this bundle.
+  const terminal = outcome && ['completed','issues'].includes(outcome.state);
+  const tracked = outcome && (outcome.id || outcome.kind);
+  const headMatches = terminal && (!tracked || state.job && ['id','kind','state','date','started_at','finished_at','total','completed'].every(k =>
+    (state.job[k] || null) === (outcome[k] || null)));
+  const project = outcome ? (state.entries || []).filter(e => e.result &&
+    !Object.prototype.hasOwnProperty.call(e.result, 'selected_day_sales')) : [];
+  for (const entry of project) entry.result.selected_day_sales = null;
+  const hasCollection = headMatches && (legacyDayJob_(state.job,outcome) ||
+    (state.jobs || []).some(job => legacyDayJob_(job,job)));
+  if (!candidates.length && !(hasCollection && project.length)) return;
+  let work;
+  try { work = json_(workspaceId); }
   catch (_) { return; } // The saved editor and its original uncertainty remain available during a Drive read failure.
+  const catalogs = work.catalogs || {};
+  if (headMatches && project.length) {
+    const jobs = legacyOnlyOne_(work.jobs || [], j => j.id);
+    const periods = (state.jobs || []).map(job => legacyDayJob_(job,jobs.get(job.id))).filter(Boolean);
+    const head = legacyDayJob_(state.job,outcome);
+    if (head && !periods.some(p => p.start === head.start && p.end === head.end && p.day === head.day)) periods.push(head);
+    for (const e of project) {
+      const r = e.result;
+      const periodsForRow = periods.filter(p => p.day === r.date && p.start <= r.checked_at && r.checked_at <= p.end);
+      if (periodsForRow.length !== 1) continue;
+      const peers = state.entries.filter(p => p.company_id === e.company_id);
+      r.selected_day_sales = legacySalesForEntry_(e,work,peers,periodsForRow[0]);
+    }
+  }
   const owners = new Map();
   for (const e of state.entries.filter(e => !e.archived)) {
     for (const c of (e.result || {}).room_checks || []) {
@@ -350,9 +599,10 @@ function state_(knownManifest, knownJobs) {
   // Immutable snapshot files and old job summaries do not need the worker lock.
   const manifest = manifest_(manifestId);
   const state = knownManifest === manifestId ? {not_modified: true} : compactState_(json_(manifest.files['state.json']));
-  if (!state.not_modified) restoreLegacyBookingLabels_(state, manifest.files['workspace.json']);
+  if (!state.not_modified) restoreLegacyBookingLabels_(state, manifest.files['workspace.json'], manifest.outcome);
   state.manifest = manifestId;
   state.ai_monitor = readAiMonitor_();
+  state.supports_catalog_booking_chain = true;
   state.display_order = snapshot.order.keys;
   state.order_revision = snapshot.order.revision;
   state.jobs_key = JSON.stringify(ids);
@@ -406,6 +656,10 @@ function deskHistory_(date) {
       if (record.business_adjustment) row.business_adjustment = pick(record.business_adjustment,
         ['policy_version', 'date', 'reason', 'assumed_closed', 'day_type', 'sufficient', 'weekday_rate', 'weekend_rate']);
       if (record.reservation_fact) row.reservation_fact = pick(record.reservation_fact, ['reserved', 'total', 'revenue']);
+      if (Object.prototype.hasOwnProperty.call(record, 'selected_day_sales')) {
+        row.selected_day_sales = record.selected_day_sales ? pick(record.selected_day_sales,
+          ['date', 'reserved', 'available', 'total', 'revenue', 'priced_reserved', 'registered', 'added']) : null;
+      }
       if (record.raw_observation) row.raw_observation = pick(record.raw_observation, ['closed', 'total', 'confirmed_sold']);
       days.set(record.date, row);
     }
@@ -470,6 +724,8 @@ function dispatch_(kind, payload, requestId, origin) {
     throw new Error('일괄 저장 요청이 올바르지 않습니다.');
   if (payload.ai_review === true && (!origin || !origin.ai_receipt || origin.ai_source_manifest !== setting_('CURRENT_MANIFEST_ID')))
     throw new Error('Codex 원본 점검 파일이 승인된 작업만 재수집할 수 있습니다.');
+  if (payload.collect_today_after_catalog === true && (kind !== 'catalog' || payload.ai_monitor !== true || payload.all !== true))
+    throw new Error('당일 예약 조회는 전체 AI 상품 원장 수집 후에만 연결할 수 있습니다.');
   const existing = findJob_(requestId);
   if (payload.today_only === true) {
     if (kind !== 'collect' || payload.all !== true || payload.review_all || payload.review_batch || payload.ai_monitor || payload.ai_review)
@@ -488,10 +744,12 @@ function dispatch_(kind, payload, requestId, origin) {
   if (existing) {
     if (existing.kind !== kind || JSON.stringify(existing.payload) !== JSON.stringify(payload)) throw new Error('중복 요청 내용이 다릅니다.');
     if (existing.state === 'failed') throw new Error(existing.message);
-    return {job_id: existing.id, queued: true, ...(payload.today_only ? {date:payload.date} : {})};
+    return {job_id: existing.id, queued: true, ...(payload.today_only ? {date:payload.date} : {}),
+      ...(payload.collect_today_after_catalog ? {booking_date:existing.started_at.slice(0,10)} : {})};
   }
   if (payload.ai_monitor === true && !origin) {
     const old = readAiMonitor_();
+    if (pendingBookingObservation_(old)) throw new Error('먼저 요청한 당일 예약 조회를 처리 중입니다.');
     if (pendingAiMonitor_(old)) {
       if (old.state === 'waiting' && old.schema_type !== 'catalog')
         saveAiMonitor_(old,'stale','날짜 지정 AI 점검을 마치고 날짜 없는 사이트·단가 수집으로 전환합니다.');
@@ -557,6 +815,16 @@ function dispatch_(kind, payload, requestId, origin) {
       job.logs.push({time: iso_(), text: job.message});
     }
   }
+  // A matching independent full or scheduled run can supply the observation on the published catalog.
+  const monitor = kind === 'collect' && payload.all === true && readAiMonitor_();
+  const booking = monitor && monitor.booking_observation;
+  if (booking && booking.date === payload.date && booking.date === job.started_at.slice(0,10) && !payload.review_all && !payload.review_batch && !payload.ai_monitor && !payload.ai_review &&
+      ((booking.state === 'waiting' && job.base_manifest === monitor.base_manifest) ||
+       (booking.state === 'running' && origin && origin.retry_of === booking.job_id))) {
+    job.catalog_source_job_id = monitor.source_job_id;
+  }
+  if (origin && origin.catalog_booking_source_id && job.catalog_source_job_id !== origin.catalog_booking_source_id)
+    throw new Error('요청 날짜 또는 상품 원장이 바뀌어 오늘 예약 조회를 시작하지 않았습니다.');
   props_().deleteProperty('STARTUP_RETRY_JOB_ID');
   saveJob_(job);
   if (payload.ai_monitor === true || payload.ai_review === true) props_().deleteProperty('AI_REVIEW_ACTIVE_CHECK_AFTER');
@@ -568,6 +836,7 @@ function dispatch_(kind, payload, requestId, origin) {
         {review_job_id:job.id, target_count:payload.keys.length, receipt_file:job.ai_receipt});
   }
   props_().setProperty('ACTIVE_JOB_ID', job.id);
+  if (job.catalog_source_job_id) saveBookingObservation_(monitor,'running','오늘 개별 사이트 예약 조회 중',{job_id:job.id});
   if (job.scheduled_date) props_().setProperty('LAST_DAILY_COLLECTION_JOB_ID', job.id);
   props_().setProperty('JOB_MONITOR_AFTER', String(Date.now() + 120000));
   const ids = JSON.parse(props_().getProperty('RECENT_JOB_IDS') || '[]');
@@ -600,7 +869,8 @@ function dispatch_(kind, payload, requestId, origin) {
       saveJob_(job);
     } else throw error;
   }
-  return {job_id: job.id, queued: true, ...(payload.today_only ? {date:payload.date} : {})};
+  return {job_id: job.id, queued: true, ...(payload.today_only ? {date:payload.date} : {}),
+    ...(payload.collect_today_after_catalog ? {booking_date:job.started_at.slice(0,10)} : {})};
 }
 
 function installDailyCollection() {
@@ -620,7 +890,7 @@ function scheduledDailyCollection_() {
   const needsDispatch = hour >= 22 && props_().getProperty('DAILY_COLLECTION_DATE') !== date;
   const needsMonitor = (props_().getProperty('ACTIVE_JOB_ID') || props_().getProperty('STARTUP_RETRY_JOB_ID'))
     && Date.now() >= Number(props_().getProperty('JOB_MONITOR_AFTER') || 0);
-  const needsAi = pendingAiMonitor_(readAiMonitor_());
+  const needsAi = pendingAiWork_(readAiMonitor_());
   if (!needsDispatch && !needsMonitor && !needsAi) return;
   const email = Session.getEffectiveUser().getEmail().toLowerCase();
   if (!email || email !== setting_('OWNER_EMAIL').toLowerCase()) throw new Error('자동 집계는 소유자 계정에서 설정해야 합니다.');
@@ -629,8 +899,7 @@ function scheduledDailyCollection_() {
   return locked_(() => {
     if (props_().getProperty('DAILY_COLLECTION_DATE') === date) return;
     // Stable job identity also prevents duplicates after a timeout or a partial write.
-    const hash = sha_(Utilities.newBlob('daily-collection:' + date).getBytes()).slice(0, 32);
-    const id = [hash.slice(0, 8), hash.slice(8, 12), hash.slice(12, 16), hash.slice(16, 20), hash.slice(20)].join('-');
+    const id = stableJobId_('daily-collection:' + date);
     let existing;
     try { existing = findJob_(id); }
     catch (error) {
@@ -731,8 +1000,7 @@ function retryUnstartedJob_(job, run) {
       || !['failure', 'timed_out'].includes(run.conclusion)
       || (job.startup_failure_code && !STARTUP_RETRY_CODES.includes(job.startup_failure_code))
       || job.base_manifest !== setting_('CURRENT_MANIFEST_ID') || props_().getProperty('ACTIVE_JOB_ID')) return;
-  const hash = sha_(Utilities.newBlob('startup-retry:' + job.id).getBytes()).slice(0, 32);
-  const id = [hash.slice(0, 8), hash.slice(8, 12), hash.slice(12, 16), hash.slice(16, 20), hash.slice(20)].join('-');
+  const id = stableJobId_('startup-retry:' + job.id);
   if (findJob_(id)) return;
   job.logs = (job.logs || []).concat([{time: iso_(), text: '객실 수집 전 실패 확인 · 자동복구 1/1 요청'}]).slice(-150);
   job.retry_job_id = id;
@@ -902,10 +1170,10 @@ function worker_(payload, nonce, context) {
   props_().setProperty('CURRENT_MANIFEST_ID', manifest.id);
   context.stage = 'publish_completion';
   progress_(job, payload.progress, true);
-  Object.assign(job, {state: payload.progress.state, response: payload.response || {}, finished_at: iso_()});
+  Object.assign(job, {state: payload.progress.state, response: payload.response || {}, finished_at: iso_(), published_manifest:manifest.id});
   saveJob_(job);
   props_().deleteProperty('ACTIVE_JOB_ID');
-  if (job.payload.ai_monitor === true || job.payload.ai_review === true) {
+  if (job.payload.ai_monitor === true || job.payload.ai_review === true || job.catalog_source_job_id) {
     // Publication is complete. The minute timer can recover this notification independently.
     try {
       const monitor = readAiMonitor_(), published = {job_id:job.id, outcome:payload.progress};
@@ -913,6 +1181,8 @@ function worker_(payload, nonce, context) {
         waitForAiReceipt_(monitor,job,manifest.id,published);
       else if (monitor && monitor.state === 'working' && monitor.review_job_id === job.id)
         aiOutcome_(monitor,job,published);
+      else if (job.catalog_source_job_id && monitor && job.catalog_source_job_id === monitor.source_job_id)
+        finishBookingObservation_(monitor,job,manifest.id,published);
     } catch (error) { console.error(JSON.stringify({event:'ai_review_publish_notification_deferred'})); }
   }
   return {saved: true};
@@ -1007,12 +1277,26 @@ function saveAiMonitor_(previous, state, message, detail) {
 function pendingAiMonitor_(monitor) {
   return !!monitor && ['collecting', 'waiting', 'working'].includes(monitor.state);
 }
+function pendingBookingObservation_(monitor) {
+  const booking = monitor && monitor.booking_observation;
+  return !!booking && ['awaiting_catalog','waiting','running'].includes(booking.state);
+}
+function pendingAiWork_(monitor) {
+  return pendingAiMonitor_(monitor) || pendingBookingObservation_(monitor);
+}
+function saveBookingObservation_(monitor, state, message, fields) {
+  return saveAiMonitor_(monitor,monitor.state,monitor.message,{
+    booking_observation:{...monitor.booking_observation,...fields,state,message}
+  });
+}
 function startAiMonitor_(job) {
   const previous = readAiMonitor_();
   const earlier = pendingAiMonitor_(previous) && previous.source_job_id !== job.id && previous.source_job_id !== job.retry_of
     ? {source_job_id:previous.source_job_id, date:previous.date, state:'stale', message:'새 정기 전체 수집이 이전 원본의 점검을 대체했습니다.'} : null;
   return saveAiMonitor_({}, 'collecting', job.kind === 'catalog' ? '날짜 없는 예약 사이트 목록과 표시 단가를 수집합니다.' : '전체 수집 결과를 기다리고 있습니다.', {
     schema_type:job.kind,
+    ...(job.payload.collect_today_after_catalog === true ? {booking_observation:{state:'awaiting_catalog',
+      date:job.started_at.slice(0,10),message:'상품 원장 저장 후 오늘의 사이트별 예약을 조회합니다.'}} : {}),
     superseded_review:earlier, source_job_id: job.id, review_job_id: null, base_manifest: null, date: job.payload.date || null,
     scheduled_date:job.scheduled_date || null,
     target_count: 0, expires_at: Date.now() + 26 * 3600000
@@ -1029,14 +1313,14 @@ function monitorAiReviewTimer_() {
   const monitor = readAiMonitor_();
   const email = Session.getEffectiveUser().getEmail().toLowerCase();
   if (!email || email !== setting_('OWNER_EMAIL').toLowerCase()) return;
-  if (pendingAiMonitor_(monitor)) {
+  if (pendingAiWork_(monitor)) {
     const tracked = props_().getProperty('ACTIVE_JOB_ID') || props_().getProperty('STARTUP_RETRY_JOB_ID');
-    if (tracked && [monitor.source_job_id,monitor.review_job_id].includes(tracked) &&
+    if (tracked && (pendingBookingObservation_(monitor) || [monitor.source_job_id,monitor.review_job_id].includes(tracked)) &&
         Date.now() >= Number(props_().getProperty('JOB_MONITOR_AFTER') || 0)) monitorActiveJob_();
     runAiMonitorTick_();
   } else {
     locked_(() => {
-      if (!pendingAiMonitor_(readAiMonitor_())) {
+      if (!pendingAiWork_(readAiMonitor_())) {
         ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'monitorAiReviewTimer_')
           .forEach(t => ScriptApp.deleteTrigger(t));
       }
@@ -1075,13 +1359,18 @@ function waitForAiReceipt_(monitor, job, manifestId, manifest) {
         : job.kind !== 'collect' || !['completed','issues'].includes(out.state) || !job.payload.date
         || job.payload.date !== out.date || out.completed !== out.total))
     return saveAiMonitor_(monitor, 'failed', '원본 작업과 저장 스냅샷의 처리 결과를 대조할 수 없습니다.');
+  const canObserve = out.state !== 'stopped' && !['access_limited','stopped','interrupted'].includes(catalog && catalog.defer_reason);
+  const booking = monitor.booking_observation ? {booking_observation:{...monitor.booking_observation,
+    state:canObserve ? 'waiting' : 'stopped', message:canObserve ? '원장 저장 완료 · 오늘 예약 조회 대기'
+      : '원장 조회가 제한되거나 중지되어 당일 예약 조회를 시작하지 않았습니다.'}} : {};
   if (catalog && (catalog.unprocessed || out.state === 'stopped'))
     return saveAiMonitor_(monitor, 'issues', incompleteCatalogMessage_(catalog, out.state === 'stopped'),
-      {base_manifest:manifestId, source_total:out.total, source_issues:out.issues, source_catalog:catalog});
+      {base_manifest:manifestId, source_total:out.total, source_issues:out.issues, source_catalog:catalog,...booking});
   const message = catalog ? '사이트 목록 확인 · 기준 단가 ' + catalog.prices_saved + '건 저장 · Codex 점검 대기'
     : '수집 결과가 저장됐습니다. Codex의 원본 점검 결과를 기다립니다.';
   return saveAiMonitor_(monitor, 'waiting', message, {
     base_manifest: manifestId, source_total: manifest.outcome.total, source_issues: manifest.outcome.issues,
+    ...booking,
     source_catalog: catalog, expires_at: Date.now() + 24 * 3600000
   });
 }
@@ -1111,7 +1400,10 @@ function aiReceipt_(monitor) {
   return {keys: receipt.keys, id: file.getId()};
 }
 function aiReviewId_(sourceId) {
-  const h = sha_(Utilities.newBlob('codex-source-review-v1:' + sourceId).getBytes()).slice(0, 32);
+  return stableJobId_('codex-source-review-v1:' + sourceId);
+}
+function stableJobId_(seed) {
+  const h = sha_(Utilities.newBlob(seed).getBytes()).slice(0,32);
   return [h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join('-');
 }
 function aiOutcome_(monitor, job, manifest) {
@@ -1142,9 +1434,81 @@ function aiOutcome_(monitor, job, manifest) {
     'Codex 점검 후 재수집 · 처리 ' + report.processed + '/' + report.total + ' · 정상 ' + report.normal
     + ' · 원장 수정 ' + report.changed_entries + (catalog ? ' · 기준 단가 저장 ' + summary.prices_saved + '건' : '') + ' · 확인 필요 ' + report.needs_review, {result:summary, result_manifest:setting_('CURRENT_MANIFEST_ID')});
 }
+// Booking observations have their own dated manifest. The Codex receipt always refers to the undated catalog.
+function finishBookingObservation_(monitor, job, id, manifest) {
+  const booking = monitor.booking_observation, out = manifest.outcome || {};
+  if (!booking || booking.state !== 'running' || booking.job_id !== job.id) return;
+  if (job.catalog_source_job_id !== monitor.source_job_id || job.base_manifest !== monitor.base_manifest ||
+      job.kind !== 'collect' || job.payload.all !== true || job.payload.date !== booking.date ||
+      manifest.job_id !== job.id || out.kind !== 'collect' || out.date !== booking.date || job.state !== out.state ||
+      !['completed','issues','stopped'].includes(out.state) || ![out.total,out.completed,out.normal,out.issues].every(n =>
+        Number.isSafeInteger(n) && n >= 0) || !out.total || out.completed > out.total || out.normal + out.issues !== out.completed)
+    return saveBookingObservation_(monitor,'failed','당일 예약 작업과 저장된 집계 결과를 대조할 수 없습니다.');
+  const state = out.state === 'completed' && (out.completed < out.total || out.issues) ? 'issues' : out.state;
+  return saveBookingObservation_(monitor,state,booking.date + ' 예약 조회 저장 · 처리 ' + out.completed + '/' + out.total +
+    ' · 정상 ' + out.normal + ' · 확인 필요 ' + out.issues,
+    {manifest:id,completed:out.completed,total:out.total,normal:out.normal,issues:out.issues,unprocessed:out.total-out.completed});
+}
+function advanceBookingObservation_(monitor) {
+  const booking = monitor.booking_observation, props = props_();
+  if (booking.state === 'awaiting_catalog') {
+    if (monitor.state !== 'collecting') saveBookingObservation_(monitor,'failed','상품 원장의 저장 결과를 확인할 수 없습니다.');
+    return;
+  }
+  if (booking.state === 'running') {
+    if (props.getProperty('STARTUP_RETRY_JOB_ID') === booking.job_id) return;
+    const job = recoverJob_(findJob_(booking.job_id));
+    if (job && !TERMINAL.includes(job.state)) return;
+    if (job && job.retry_job_id) {
+      const retry = findJob_(job.retry_job_id);
+      if (retry && retry.retry_of === job.id && retry.catalog_source_job_id === monitor.source_job_id)
+        return saveBookingObservation_(monitor,'running','오늘 예약 조회 시작 재시도 중',{job_id:retry.id});
+    }
+    if (!job || ['failed','interrupted'].includes(job.state))
+      return saveBookingObservation_(monitor,'failed',job ? job.message : '당일 예약 조회 작업기록을 찾지 못했습니다.');
+    if (job.state === 'stopped' && !job.published_manifest && current_().job_id !== job.id)
+      return saveBookingObservation_(monitor,'stopped','오늘 예약 조회를 중지했습니다. 마지막 저장 결과를 유지합니다.');
+    const id = job.published_manifest || setting_('CURRENT_MANIFEST_ID');
+    return finishBookingObservation_(monitor,job,id,manifest_(id));
+  }
+  if (iso_().slice(0,10) !== booking.date)
+    return saveBookingObservation_(monitor,'stale','요청한 한국 날짜가 지나 당일 예약 조회를 시작하지 않았습니다.');
+  if (props.getProperty('STARTUP_RETRY_JOB_ID')) return;
+  const active = active_();
+  if (active && !TERMINAL.includes(active.state)) {
+    if (active.catalog_source_job_id === monitor.source_job_id)
+      return saveBookingObservation_(monitor,'running','접수된 오늘 예약 조회를 확인 중',{job_id:active.id});
+    return;
+  }
+  if (setting_('CURRENT_MANIFEST_ID') !== monitor.base_manifest)
+    return saveBookingObservation_(monitor,'stale','상품 원장이 변경되어 이전 원장의 예약 조회를 종료했습니다.');
+  // Let the independent 22:00 job own its usual ID and change-review behavior when that slot is due.
+  if (iso_().slice(11,13) >= '22' && props.getProperty('DAILY_COLLECTION_DATE') !== booking.date &&
+      ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'scheduledDailyCollection_')) return;
+  const state = json_(current_().files['state.json']);
+  const id = stableJobId_('catalog-today-bookings:' + monitor.source_job_id);
+  const existing = findJob_(id);
+  if (existing) {
+    if (existing.catalog_source_job_id !== monitor.source_job_id || existing.base_manifest !== monitor.base_manifest)
+      return saveBookingObservation_(monitor,'failed','기존 예약 조회 작업과 요청한 원장이 일치하지 않습니다.');
+    return saveBookingObservation_(monitor,'running','접수된 오늘 예약 조회를 확인 중',{job_id:id});
+  }
+  dispatch_('collect',{kind:'collect',all:true,today_only:true,revision:state.revision},id,
+    {catalog_booking_source_id:monitor.source_job_id});
+}
 function runAiMonitorTick_() {
   // A transient review-inbox/Drive fault cannot stop the regular collection or its startup recovery.
-  try { return locked_(() => aiMonitorTick_()); }
+  try { return locked_(() => {
+    const monitor = readAiMonitor_();
+    if (pendingBookingObservation_(monitor)) {
+      try { advanceBookingObservation_(monitor); }
+      catch (error) {
+        if (!error.jobRecordUnavailable || error.retryable) throw error;
+        saveBookingObservation_(monitor,'failed',error.message);
+      }
+    }
+    return aiMonitorTick_();
+  }); }
   catch (error) { console.error(JSON.stringify({event:'ai_review_monitor_deferred', code:error.bridgeCode || 'SERVICE_TEMPORARY'})); }
 }
 // A daily booking observation can be published while Codex reviews a catalog.
@@ -1163,6 +1527,7 @@ function sameCatalogLedger_(now, original) {
 function aiMonitorTick_() {
   const monitor = readAiMonitor_();
   if (!pendingAiMonitor_(monitor)) return;
+  if (monitor.state === 'waiting' && pendingBookingObservation_(monitor)) return;
   if (monitor.state === 'waiting' && monitor.schema_type !== 'catalog')
     return saveAiMonitor_(monitor,'stale','이전 버전의 날짜 지정 검토가 종료됐습니다. AI 자동 수집으로 사이트·단가를 점검하세요.');
   if (monitor.expires_at <= Date.now())
@@ -1185,12 +1550,13 @@ function aiMonitorTick_() {
       const reason = job && job.message || '작업기록을 확인할 수 없습니다.';
       return saveAiMonitor_(monitor, 'failed', String(reason).slice(0,400));
     }
-    const manifest = manifest_(manifestId);
+    const publishedId = (monitor.state === 'collecting' && job.published_manifest) || manifestId;
+    const manifest = manifest_(publishedId);
     if (manifest.job_id !== id) {
       if (stoppedCatalog) return saveAiMonitor_(monitor,'failed','수집이 중지됐습니다. 현재 Drive 스냅샷에서 이 작업의 저장 결과를 확인할 수 없습니다.');
       return saveAiMonitor_(monitor, 'stale', '더 최근 원장이 저장되어 이전 원본의 점검을 종료했습니다.');
     }
-    return monitor.state === 'collecting' ? waitForAiReceipt_(monitor,job,manifestId,manifest) : aiOutcome_(monitor,job,manifest);
+    return monitor.state === 'collecting' ? waitForAiReceipt_(monitor,job,publishedId,manifest) : aiOutcome_(monitor,job,manifest);
   }
   if (monitor.base_manifest !== manifestId) {
     const manifest = manifest_(manifestId);

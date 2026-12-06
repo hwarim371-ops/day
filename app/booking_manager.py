@@ -47,10 +47,11 @@ from booking_detail import dated_item_url
 from room_stays import booking_closed_label
 from booking_group_matches import annotate_group_matches, ingest_group_catalogs
 from booking_pricing import apply_catalog_rates, nightly_price_check, PRICE_ISSUE_LABELS, only_price_changed, pending_detail_reads
-from booking_schedule import zone_offers
-from booking_business import POLICY, assess, desk_history, expected_room_count, valid_counts, valid_day, history_review_marker, recover_history_reviews, reviewed_histories
+from booking_schedule import dated_zone_offers
+from booking_selected_sales import selected_day_sales
+from booking_business import POLICY, assess, desk_history, expected_room_count, valid_counts, valid_day, history_review_marker, recover_history_reviews, reviewed_histories, unique_dated_entries
 
-VERSION = "2.20.1"
+VERSION = "2.21.0"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -431,6 +432,7 @@ class Manager:
                 rows[-1]["business_adjustment"] = assess(histories.get(key, []), {
                     **result, "revenue": result.get("revenue")
                 }) if valid else None
+            rows = unique_dated_entries(rows)
             annotate_room_matches(rows)
             catalog_links = {entry_key(e): self.catalog_bindings(e) for e in entries}
             rules, inactive = self.store.meta.get("room_rules", {}), self.store.meta.get("auto_inactive_rooms", {})
@@ -1045,7 +1047,8 @@ class Manager:
                             if isinstance(current, Exception):
                                 raise current
                             url, snapshot = current
-                            if snapshot.get("listingStable") is not True and not snapshot.get("detailIdentityCount"):
+                            if (snapshot.get("listingStable") is not True and not snapshot.get("detailIdentityCount")
+                                    and not snapshot.get("partialListingStates")):
                                 raise RuntimeError("예약 목록이 끝까지 확인되지 않음")
                             if self.stop.is_set():
                                 break
@@ -1095,7 +1098,7 @@ class Manager:
                         filtered, _ = filtered_snapshot(snapshot, snapshot["roomRules"])
                         room_keys = core.normalized_room_list(counted.rooms)
                         matches = [core.choose_best_room_card(k, filtered["roomCards"], words, room_keys, snapshot.get("roomAliases"))[0] for k in room_keys]
-                        excluded_offers, zone_reviews = zone_offers(snapshot, checkin, counted.rooms, matches)
+                        excluded_offers, zone_reviews, zone_cards = dated_zone_offers(snapshot, checkin, counted.rooms, matches)
                         if excluded_offers or zone_reviews:
                             units = [(room, card) for room, card in zip(counted.rooms, matches)
                                      if room not in excluded_offers and room not in zone_reviews]
@@ -1132,8 +1135,19 @@ class Manager:
                             result.status = f"신규 객실 {len(proposal['added'])}개 확인 필요"
                         if result.status == "정상" and proposal["review"]:
                             result.status = f"상품 판별 필요 {len(proposal['review'])}개: 객실/제외 선택 필요"
-                        group = [v for v in self.store.entries()[0] if v.company_id == e.company_id and v.excel_row != e.excel_row
-                                 and entry_key(v) not in self.store.meta["archived"]]
+                        siblings = [v for v in self.store.entries()[0] if v.company_id == e.company_id and v.excel_row != e.excel_row]
+                        group = [v for v in siblings if entry_key(v) not in self.store.meta["archived"]]
+                        sibling_names = {room for other in group for room in other.rooms}
+                        archived_names, archived_ids, sibling_ids = set(), set(), set()
+                        for other in siblings:
+                            other_key = entry_key(other)
+                            archived = other_key in self.store.meta["archived"]
+                            if archived:
+                                archived_names.update(other.rooms)
+                            owner_ids = archived_ids if archived else sibling_ids
+                            owner_ids.update(self.data["room_bindings"].get(other_key, {}).values())
+                            owner_ids.update(check.get("identity_item_key") for check in
+                                (self.data["results"].get(other_key) or {}).get("room_checks") or [])
                         if any(set(core.normalized_room_list(e.rooms)) & set(core.normalized_room_list(v.rooms)) for v in group):
                             result.status = "분류 간 객실 중복: 가동률 중복 집계 주의"
                         for other in group:
@@ -1142,7 +1156,9 @@ class Manager:
                             other_keys = core.normalized_room_list(other.rooms)
                             other_cards = [core.choose_best_room_card(k, other_filtered["roomCards"], words,
                                 other_keys, other_snapshot.get("roomAliases"))[0] for k in other_keys]
-                            if set(matched_ids) & {item_key(c) for c in other_cards if c is not None}:
+                            other_ids = {item_key(c) for c in other_cards if c is not None}
+                            sibling_ids.update(other_ids)
+                            if set(matched_ids) & other_ids:
                                 result.status = "분류 간 동일 상품 중복: 객실 배정 확인 필요"
                         duplicate_stays = [item for item in changes.get("excluded_db", [])
                             if "연박특가 · 중복 제외" in str(item.get("reason", ""))]
@@ -1179,6 +1195,12 @@ class Manager:
                             result.occupancy_evidence = evidence = "unknown"
                         room_checks = self._room_checks(counted, matches, result, snapshot.get("missingDetailChecks"), checkin)
                         record_room_identities(room_checks, matches, snapshot)
+                        group_offer_checks = []
+                        if kind == "collect" and zone_cards:
+                            offer_cards = list(zone_cards.values())
+                            group_offer_checks = self._room_checks(replace(e, rooms=list(zone_cards)), offer_cards, result,
+                                                                   checkin=checkin)
+                            record_room_identities(group_offer_checks, offer_cards, snapshot)
                         apply_catalog_rates(room_checks, self.store.meta.get("catalog_prices", {}).get(key, {}), checkin)
                         reservation_fact = None
                         if kind == "collect" and ok and not catalog_failed and evidence == "verified" and not zone_reviews:
@@ -1203,13 +1225,23 @@ class Manager:
                             for row in range(2, ws.max_row + 1):
                                 if core.same_day(ws.cell(row, 1).value, checkin):
                                     ws.cell(row, 6).value = revenue
+                        selected_sales = None
+                        if (kind == "collect" and key not in self.store.meta["archived"]
+                                and e.company_id not in self.store.meta.get("held_companies", ())):
+                            selected_sales = selected_day_sales(e.rooms, {"checkin_date": checkin.isoformat(), **snapshot},
+                                room_checks, checkin, company_id=e.company_id, rules=self.rules(e.company_id), allow_new=not group,
+                                excluded_ids=sibling_ids, excluded_names=sibling_names,
+                                excluded_new_ids=archived_ids, excluded_new_names=archived_names,
+                                catalog_prices=self.store.meta.get("catalog_prices", {}).get(key, {}))
+                        checked_at = now()
                         with self.lock:
                             if not catalog_failed:
                                 self.data["catalogs"][e.company_id] = {"snapshot": {
                                     "roomCards": snapshot["roomCards"], "strictRoomCards": True,
+                                    "selectedSaleSource": snapshot.get("selectedSaleSource"),
                                     "listingStable": snapshot.get("listingStable"), "occupancy_evidence": snapshot.get("occupancy_evidence"),
                                     "checkin_date": checkin.isoformat() if snapshot.get("occupancy_evidence") == "verified" else None
-                                }, "checked_at": now()}
+                                }, "checked_at": checked_at}
                             self.data["proposals"][key] = proposal
                             if kind == "collect":
                                 identity_inventory_verified = (snapshot.get("occupancy_evidence") == "verified" and snapshot.get("listingStable") is True
@@ -1223,7 +1255,7 @@ class Manager:
                                     "occupancy_scope": getattr(result, "occupancy_scope", None),
                                     "inventory_verified": inventory_verified,
                                     "identity_inventory_verified": identity_inventory_verified,
-                                    "room_checks": room_checks, "pricing_verified": pricing_verified,
+                                    "room_checks": room_checks, "selected_day_sales": selected_sales, "pricing_verified": pricing_verified,
                                     "priced_rooms": priced_rooms, "revenue": revenue, "counting_eligible": counting_eligible,
                                     "manual_source": manual_source, "collection_review": bool(proposal.get("collection_review")),
                                     "db_count": len(e.rooms), "missing": result.missing_count,
@@ -1231,7 +1263,7 @@ class Manager:
                                     "duplicate_rate_plans": rate_plans,
                                     "excluded_group_offers": excluded_offers, "group_offer_reviews": zone_reviews,
                                     "reserved_rooms": result.reserved_rooms, "missing_rooms": result.missing_rooms,
-                                    "checked_at": now(), "date": checkin.isoformat(), "fingerprint": fingerprint(e),
+                                    "checked_at": checked_at, "date": checkin.isoformat(), "fingerprint": fingerprint(e),
                                     "parser_version": PARSER_VERSION, "rules_revision": self.rules_revision(e.company_id),
                                     "excluded_items": proposal.get("excluded", []), "review_items": proposal.get("review", []),
                                     "diagnosis": changes,
@@ -1239,6 +1271,8 @@ class Manager:
                                         evidence=c["stayEvidence"]) for c in matches if c and c.get("stayEvidence")]}
                                 if reservation_fact is not None:
                                     observation["reservation_fact"] = reservation_fact
+                                if group_offer_checks:
+                                    observation["group_offer_checks"] = group_offer_checks
                                 if key in selected_review:
                                     observation["review_recollection_token"] = selected_review[key]
                                 self._record_observation(key, observation)
@@ -1300,7 +1334,7 @@ class Manager:
                                 observation = {"status": failed.status, "reserved": None, "total": None,
                                     "occupancy_evidence": "unknown", "matched": 0, "missing": len(e.rooms), "db_count": len(e.rooms),
                                     "inventory_verified": False, "collection_review": self.manual_rooms(e),
-                                    "room_checks": failed_checks,
+                                    "room_checks": failed_checks, "selected_day_sales": None,
                                     "pricing_verified": bool(failed_checks) and failed_priced == len(e.rooms),
                                     "priced_rooms": failed_priced, "revenue": None, "counting_eligible": False,
                                     "checked_at": now(), "date": checkin.isoformat(), "fingerprint": fingerprint(e),
@@ -1441,11 +1475,24 @@ class Manager:
         days = self.data["history_reviews"].get(key, {})
         # Keep a prior day's failed or pending check when the current result moves
         # on. A verified retry may clear only the same entry and check-in date.
-        pending = key in self.store.meta.get("review_recollection_pending", {})
-        old_marker = history_review_marker({"result": old, "review_recollection_pending": pending,
-                                            "changed": old.get("superseded")})
+        pending_token = self.store.meta.get("review_recollection_pending", {}).get(key)
+        old_attempted = bool(pending_token and old.get("review_recollection_token") == pending_token
+                             and old.get("fingerprint") == observation.get("fingerprint")
+                             and old.get("rules_revision") == observation.get("rules_revision")
+                             and old.get("parser_version") == PARSER_VERSION)
+        old_marker = history_review_marker({"result": old, "review_recollection_pending": bool(pending_token),
+                                           "review_recollection_attempted": old_attempted,
+                                           "changed": old.get("superseded")})
         if old_marker:
+            saved = days.get(old_marker["date"], {})
+            # Publication can remove a product also claimed by another property.
+            # Keep that day's checked summary when advancing to a different date.
+            if (old_marker["date"] != observation.get("date") and old_marker.get("selected_day_sales")
+                    and "selected_day_sales" in saved):
+                old_marker["selected_day_sales"] = saved["selected_day_sales"]
             days[old_marker["date"]] = old_marker
+        if pending_token and observation.get("review_recollection_token") != pending_token and "selected_day_sales" in observation:
+            observation["selected_day_sales"] = None
         marker = history_review_marker({"result": observation})
         if marker:
             days[marker["date"]] = marker

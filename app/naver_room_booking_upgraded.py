@@ -23,7 +23,7 @@ from booking_business import percent_number_format
 from booking_detail import DetailReader
 from booking_pricing import nightly_exact
 from room_classifier import filtered_snapshot, grouped_room_inventory, item_key, non_booking_card, partition
-from room_stays import BOOKING_CLOSED_LABELS, BOOKING_ITEM, CONFIRMED_SALE_LABELS, MAX_NIGHTS, apply_detail_availability, combine_stays, confirmed_sale, required_stays, snapshot_occupancy_evidence, unit_title, verified_dates
+from room_stays import BOOKING_CLOSED_LABELS, BOOKING_ITEM, CONFIRMED_SALE_LABELS, MAX_NIGHTS, apply_detail_availability, combine_stays, confirmed_sale, dated_item_url, required_stays, snapshot_occupancy_evidence, unit_title, verified_dates
 
 
 APP_TITLE = "네이버 객실 예약현황 자동화 Upgrade"
@@ -1132,7 +1132,13 @@ EXTRACT_SCRIPT = r"""
         .flatMap(n => n.textContent.split('\n')).map(t => t.trim());
       statuses.push(...directLabels.filter(t => roomStatusKeys.has(normalize(t))));
       const restriction = /^(?:휴장|휴무|미운영|운영중단|운영중지|판매중지|예약불가|예약접수종료|예약접수마감|판매종료)$/;
-      const notOperating = directLabels.some(t => restriction.test(normalize(t))) || leaves.some(n => restriction.test(normalize(textOf(n)))
+      const weatherStop = /^(?:오늘|당일)?(?:우천|폭우|호우|강풍|폭설|태풍|기상악화|악천후)(?:(?:으)?로(?:인한|인해)?|때문에)?(?:임시)?(?:휴장|휴무|미운영|운영중단|운영중지|예약중단)$/;
+      const bookingDisabled = [el, ...el.querySelectorAll('button[disabled], [aria-disabled="true"], input[disabled]')].some(n =>
+        (n.disabled === true || n.getAttribute('aria-disabled') === 'true') && isVisible(n) &&
+        /^(?:예약하기|예약가능|즉시예약|지금예약|예약신청)$/.test(normalize(n.getAttribute('aria-label') || n.value || textOf(n))));
+      const notOperating = bookingDisabled || directLabels.some(t => weatherStop.test(normalize(t)))
+        || badgeNodes.some(n => weatherStop.test(normalize(textOf(n))))
+        || directLabels.some(t => restriction.test(normalize(t))) || leaves.some(n => restriction.test(normalize(textOf(n)))
         || (n.parentElement !== el && restriction.test(normalize(textOf(n.parentElement)))));
       const explicitlyOpen = directLabels.some(t => normalize(t) === "예약가능") || badgeNodes.some(n => normalize(textOf(n)) === "예약가능");
       const priceTexts = [...visibleLabels, ...text.split('\n').map(t => t.trim())];
@@ -1151,6 +1157,8 @@ EXTRACT_SCRIPT = r"""
           statusLabels: [...new Set(statuses)],
           availabilityState: notOperating ? "not_operating" : explicitlyOpen && statuses.length ? "unknown" : undefined,
           availabilityEvidence: !notOperating && !statuses.length && (explicitlyOpen || hasPrice),
+          explicitBookingOpen: explicitlyOpen,
+          bookingDisabled,
           title,
           titleKey,
           text,
@@ -1308,6 +1316,24 @@ def dated_sale_listing(snapshot, company_id, merchants, checkin, nights, bound_i
     return len(businesses) == 1 and (not registered or businesses <= registered)
 
 
+def selected_sale_source(snapshot, company_id, checkin, bindings, shared):
+    if snapshot.get("roomEvidenceFiltered") is not True or snapshot.get("availabilityNotice"):
+        return None
+    merchant_paths = {m[1] for c in snapshot.get("roomCards") or [] if (m := BOOKING_ITEM.fullmatch(item_key(c)))}
+    if len(merchant_paths) != 1 or merchant_paths & shared:
+        return None
+    merchant = next(iter(merchant_paths))
+    route = source_route(snapshot.get("url", ""), company_id, merchant_paths)
+    published = set(snapshot.get("publishedBookingMerchants") or [])
+    # Direct Place room/booking links are the owner's list. A standalone
+    # storefront must be linked from that Place and link back to the same Place.
+    if (route not in {"room", "booking", "storefront"} or linked_place_ids(snapshot) - {company_id}
+            or route == "storefront" and (merchant not in published or linked_place_ids(snapshot) != {company_id})
+            or not dated_sale_listing(snapshot, company_id, merchant_paths, checkin, 1, bindings, published)):
+        return None
+    return {"company_id": company_id, "merchant_path": merchant, "date": checkin.isoformat(), "url": snapshot["url"]}
+
+
 def booking_listing_issue(snapshot, requested_url):
     if snapshot.get("roomEvidenceFiltered"):
         expected = urlsplit(requested_url)
@@ -1367,6 +1393,39 @@ class BrowserCollector:
                     owners.setdefault(merchant[1], set()).add(company)
         self._shared_businesses = {merchant for merchant, companies in owners.items() if len(companies) > 1}
 
+    def _partial_listing_states(self, company_id, snapshot, records):
+        """A known unit's visible booking control can survive an unfinished listing."""
+        if (snapshot.get("occupancy_issue") != "예약 목록 미확인" or snapshot.get("listingStable") is not False
+                or not snapshot.get("roomEvidenceFiltered") or snapshot.get("availabilityNotice")
+                or not verified_dates(snapshot, self.checkin, 1)):
+            return {}
+        merchants = {match[1] for key in records if (match := BOOKING_ITEM.fullmatch(key))}
+        if len(merchants) != 1 or merchants & self._shared_businesses:
+            return {}
+        route = source_route(snapshot.get("url", ""), company_id, merchants)
+        if (route not in {"room", "booking", "storefront"} or linked_place_ids(snapshot) - {company_id}
+                or route == "storefront" and linked_place_ids(snapshot) != {company_id}):
+            return {}
+        states = {}
+        for card in snapshot.get("roomCards") or []:
+            key = item_key(card)
+            member = BOOKING_ITEM.fullmatch(key)
+            if member and member[1] not in merchants:
+                return {}
+            names = records.get(key) or []
+            if (len(names) != 1 or normalize_name(names[0]) != normalize_name(card.get("title"))
+                    or not dated_item_url(card.get("itemUrl"), key, self.checkin)
+                    or card.get("availabilityState") in {"unknown", "not_operating"}
+                    or self._room_rules.get(company_id, {}).get(key, {}).get("mode") == "exclude"):
+                continue
+            labels = {normalize_name(label) for label in card.get("statusLabels") or []}
+            if card.get("explicitBookingOpen") is True and card.get("availabilityEvidence") is True and not labels:
+                states[key] = "available"
+            elif (labels and labels <= CONFIRMED_SALE_LABELS | BOOKING_CLOSED_LABELS
+                    and not card.get("explicitBookingOpen") and not card.get("availabilityEvidence")):
+                states[key] = "closed"
+        return states
+
     def _recover_bound_rooms(self, company_id, snapshot):
         records = self._bound_items.get(company_id)
         if not isinstance(records, dict) or self._detail_reader.blocked:
@@ -1374,13 +1433,16 @@ class BrowserCollector:
         cards = snapshot.get("roomCards", [])
         current_ids = {item_key(c) for c in cards}
         listing_verified = snapshot.get("listingStable") is True and snapshot.get("occupancy_evidence") == "verified"
+        if not listing_verified and any(BOOKING_ITEM.fullmatch(key) for key in current_ids):
+            states = self._partial_listing_states(company_id, snapshot, records)
+            return {**snapshot, "partialListingStates": states} if states else snapshot
         if listing_verified:
             known_businesses = {m[1] for key in current_ids & records.keys() if (m := BOOKING_ITEM.fullmatch(key))}
         else:
             # An unavailable listing can lead us back to a previously identified item, but
             # cannot establish a complete inventory. Never follow a redirect to another Place.
             if (snapshot.get("occupancy_evidence") != "unknown" or not snapshot.get("roomEvidenceFiltered")
-                    or snapshot.get("availabilityNotice") or any(BOOKING_ITEM.fullmatch(key) for key in current_ids)):
+                    or snapshot.get("availabilityNotice")):
                 return snapshot
             known_businesses = {m[1] for key, choices in records.items() if choices and (m := BOOKING_ITEM.fullmatch(key))}
             if len(known_businesses) != 1:
@@ -1418,18 +1480,20 @@ class BrowserCollector:
         unresolved = {}
         for candidate in candidates:
             proof = details.get(candidate["itemKey"], {})
+            labels = set(proof.get("detailStatusLabels", []))
+            sold = bool(labels & (CONFIRMED_SALE_LABELS | BOOKING_CLOSED_LABELS))
+            verified_unit = proof.get("detailCheck") == "verified" and proof.get("detailOvernightUnit") is True
+            verified_state = verified_unit and (labels == {"예약가능"} or sold and labels <= CONFIRMED_SALE_LABELS | BOOKING_CLOSED_LABELS)
             if not listing_verified:
                 receipt = {"source_url": candidate["itemUrl"], "detail_check": proof.get("detailCheck"),
                            "issue": "등록 상품 상세에서 선택 날짜 객실명·숙박 근거 미확인"}
-                if proof.get("detailCheck") == "verified" and proof.get("detailOvernightUnit") is True:
+                if verified_unit:
                     receipt.update(identity_item_key=candidate["itemKey"], detail_overnight_unit=True, identity_only=True,
                                    issue="날짜 지정 상세에서 등록 객실 확인 · 업체 예약 목록 미확인")
                 unresolved[candidate["title"]] = receipt
-                continue
-            labels = set(proof.get("detailStatusLabels", []))
-            sold = bool(labels & (CONFIRMED_SALE_LABELS | BOOKING_CLOSED_LABELS))
-            if (proof.get("detailCheck") != "verified" or proof.get("detailOvernightUnit") is not True
-                    or not (labels == {"예약가능"} or sold and labels <= CONFIRMED_SALE_LABELS | BOOKING_CLOSED_LABELS)):
+                if not verified_state:
+                    continue
+            elif not verified_state:
                 unresolved[candidate["title"]] = {"source_url": candidate["itemUrl"],
                         "detail_check": proof.get("detailCheck"), "issue": "등록 상품 상세에서 선택 날짜의 숙박 객실·판매 상태 미확인"}
                 if (proof.get("detailCheck") == "verified" and proof.get("detailOvernightUnit") is True
@@ -1445,7 +1509,7 @@ class BrowserCollector:
             verified = sum(bool(check.get("identity_only")) for check in unresolved.values())
             self.progress(f"{company_id}: 예약 목록 미확인 · 등록 상품 상세에서 객실명 {verified}/{len(candidates)}개 확인")
             return {**snapshot, "roomCards": [], "missingDetailChecks": unresolved,
-                    "detailIdentityCount": verified, "listingStable": False}
+                    "datedDetailSaleCards": recovered, "detailIdentityCount": verified, "listingStable": False}
         if recovered:
             self.progress(f"{company_id}: 목록 미노출 객실 {len(recovered)}개 · 선택 날짜 예약 상세에서 이름·숙박·판매 상태 확인")
         return {**snapshot, "roomCards": [*cards, *recovered], "missingDetailChecks": unresolved}
@@ -1513,7 +1577,7 @@ class BrowserCollector:
                 published.add(dest.path.rstrip("/"))
         merchants = known_merchants | published
         if dated_sale_listing(snapshot, company_id, merchants, self.checkin, nights, bound_items, published):
-            return final_url, snapshot
+            return final_url, {**snapshot, "publishedBookingMerchants": sorted(published)}
         if route:
             links = ([final_url] if route != "home" else []) + advertised
             if len(known_merchants) == 1:
@@ -1539,7 +1603,7 @@ class BrowserCollector:
                 if not dated_sale_listing(alternate, company_id, merchants, self.checkin, nights, bound_items, published):
                     continue
                 self.progress(f"{company_id}: 연결된 예약 탭에서 조회 날짜·판매 상품 확인")
-                return alternate["url"], alternate
+                return alternate["url"], {**alternate, "publishedBookingMerchants": sorted(published)}
         return primary, {**snapshot, "occupancy_evidence": "unknown", "occupancy_issue": issue}
 
     def get_base_catalog(self, company_id: str) -> dict:
@@ -1617,6 +1681,12 @@ class BrowserCollector:
                 snapshot = self._recover_bound_rooms(company_id, snapshot)
             self._snapshots[company_id] = snapshot
             return url, snapshot
+        # An entirely replaced room list may have no matching registered item.
+        # Preserve independent evidence of who sells these new dated products.
+        source = selected_sale_source(snapshot, company_id, self.checkin,
+                                      self._bound_items.get(company_id, {}), self._shared_businesses)
+        if source:
+            snapshot["selectedSaleSource"] = source
         snapshot = self._recover_bound_rooms(company_id, snapshot)
         known = self._known_catalogs.get(company_id, {}).get("snapshot", {}).get("roomCards", [])
         durations = required_stays(snapshot.get("roomCards", []) + known, self._room_rules.get(company_id))

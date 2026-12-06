@@ -42,7 +42,7 @@ test('portfolio weights physical units, groups entries by operator and preserves
   assert.equal(totals.revenueCompanies,2);
 });
 
-test('held category masks only the incomplete company, price does not erase a distinct reservation proof', () => {
+test('missing category leaves other verified sites in the denominator, price does not erase reservation evidence', () => {
   const a = make('71',['sold','available']), b = make('71',['available']), c = make('82',['available']);
   b.result.status = '금액 미확인'; b.result.counting_eligible = b.result.pricing_verified = false;
   let result = metrics([a,b,c]);
@@ -52,8 +52,9 @@ test('held category masks only the incomplete company, price does not erase a di
   assert.equal(result.totals.occupancyRate,.25); assert.equal(result.totals.occupancyCompanies,2);
   b.result.room_checks[0].availability_state = 'unknown';
   result = metrics([a,b,c]);
-  assert.equal(result.groups[0].reservationRate,null);
-  assert.equal(result.totals.reservationCompanies,1);
+  assert.equal(result.groups[0].reservationRate,.5);
+  assert.equal(result.groups[0].capacity,2);
+  assert.equal(result.totals.reservationCompanies,2);
 });
 
 test('no sales or financial estimates from ambiguous close, inventory mix, stale, conflicts, untrusted identity, or another night', () => {
@@ -179,4 +180,61 @@ test("업체 예약 확인은 전 분류의 예약 근거가 있을 때만 완�
   assert.equal(env.stateOf(complete)[1],"저장됨 · 재수집 대기");
   e.conflict = true;
   assert.equal(env.stateOf(complete)[1],"원장 변경 · 비교 필요");
+});
+
+function project(entry) {
+  const rooms = entry.result.room_checks.map(c => ({room:c.room, item_key:c.identity_item_key, source_url:c.source_url,
+    availability_state:c.availability_state, sale_confirmed:c.sale_confirmed, registered:true,
+    price_amount:c.sale_confirmed ? 50000 : null, price_source:c.sale_confirmed ? "manual" : null}));
+  const reserved = rooms.filter(room => room.sale_confirmed).length;
+  entry.result.selected_day_sales = {date:day, total:rooms.length, reserved, available:rooms.length-reserved,
+    revenue:50000*reserved, priced_reserved:reserved, registered:rooms.length, added:0, rooms};
+  return rooms;
+}
+
+test("선택일에 확인된 여섯 자리만 집계하고 미노출 통대관과 평일 휴장 추정은 반영하지 않는다", () => {
+  const e = make("83", ["available","available","available","available","available","sold"]);
+  project(e);
+  e.rooms.push("우리끼리 A 평일 통대관");
+  Object.assign(e,{pending_collection:true, review_recollection_pending:true, review_recollection_attempted:true,
+    business_adjustment:{date:day, policy_version:"weekday-off-v2",assumed_closed:true,day_type:"weekday",
+      reason:"weekday_average_full",sufficient:true,weekday_rate:1,weekend_rate:.5}});
+  Object.assign(e.result,{inventory_verified:false, stale:true});
+  const g = metrics([e]).groups[0];
+  assert.equal(g.capacity,6); assert.equal(g.reserved,1); assert.equal(g.reservationRate,1/6);
+  assert.equal(g.occupancyRate,1/6); assert.equal(g.revenue,50000); assert.equal(g.partial,true);
+  e.review_recollection_attempted = false;
+  assert.equal(metrics([e]).totals.capacity,null);
+});
+
+test("신규 개별 자리도 합산하고 겹치는 상품·자리만 빼며 가격 누락은 예약 상태와 독립적이다", () => {
+  const a = make("85",["sold","available"]), b = make("86",["available","available"]);
+  const left = project(a), right = project(b);
+  right[0].item_key = left[1].item_key; right[0].source_url = left[1].source_url;
+  left[0].price_amount = null;
+  right[1].registered = false; b.rooms.pop();
+  const {groups,totals} = metrics([a,b]);
+  assert.equal(groups[0].reserved,1); assert.equal(groups[0].capacity,1);
+  assert.equal(groups[0].missingPrices,1); assert.equal(groups[0].revenue,null);
+  assert.equal(groups[1].capacity,1); assert.equal(groups[1].categories[0].confirmedRooms[0].registered,false);
+  assert.equal(totals.capacity,2); assert.equal(totals.reservationRate,.5);
+  right[1].source_url = right[1].source_url.replace(day,"2026-12-02");
+  assert.equal(metrics([a,b]).groups[1].capacity,null);
+});
+
+test("선택일 요약은 날짜·분모·단가 확인 수를 검증하고 저장한 매출만 복원한다", () => {
+  const e = make("84",["sold","available"]); project(e);
+  const {rooms,...sales} = e.result.selected_day_sales;
+  const selected = "2026-12-03", row = {date:selected,selected_day_sales:{...sales,date:selected}};
+  const read = () => metrics([e],selected,{historyByKey:{[e.key]:[row]}}).groups[0];
+  assert.equal(read().capacity,2); assert.equal(read().revenue,50000);
+  row.selected_day_sales.priced_reserved=0;
+  assert.equal(read().revenue,null); assert.equal(read().missingPrices,1); assert.equal(read().reservationRate,.5);
+  row.selected_day_sales.date=day; assert.equal(read().capacity,null);
+});
+
+test("개별 자리를 검증했으나 근거가 없는 최신 결과는 이전의 업체 합계로 복구하지 않는다", () => {
+  const e = make("85",["sold"]);
+  e.result.selected_day_sales=null;
+  assert.equal(metrics([e]).groups[0].capacity,null);
 });

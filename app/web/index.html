@@ -52,7 +52,7 @@
             <input id="checkin" type="date" aria-label="체크인 날짜" /></label>
           <button id="stop" class="danger hidden"><i data-lucide="square"></i>중지</button>
           <button id="collectAll" title="한국시간 오늘의 예약 현황을 전체 수집합니다"><i data-lucide="refresh-cw"></i><span class="desk-collect-caption">전체 수집<small>오늘 예약</small></span></button>
-          <button id="deskAiCollect" class="primary" hidden title="예약 사이트에서 날짜 지정 없이 전체 판매상품과 최고단가를 확인하고 원장에 반영합니다"><i data-lucide="scan-eye"></i><span class="desk-collect-caption">AI 자동 수집<small>상품·기준가</small></span></button>
+          <button id="deskAiCollect" class="primary" hidden title="사이트별 기준단가를 확인한 뒤 오늘 예약 가능·예약마감이 확인된 자리를 집계합니다"><i data-lucide="scan-eye"></i><span class="desk-collect-caption">AI 자동 수집<small>단가·오늘 예약</small></span></button>
         </div>
       </header>
       <span id="changeCount" hidden></span>
@@ -107,7 +107,8 @@
               <div class="desk-toolbar">
                 <h2 id="deskRosterTitle">업체별 운영 현황</h2>
                 <div id="deskFilters" class="desk-filters" role="group" aria-label="업체 상태 필터">
-                  <button data-desk-filter="all" aria-pressed="true">전체 <span data-desk-filter-count="all"></span></button>
+                  <button data-desk-filter="all" aria-pressed="true">예약 확인 <span data-desk-filter-count="all"></span></button>
+                  <button data-desk-filter="ledger" aria-pressed="false">원장 전체 <span data-desk-filter-count="ledger"></span></button>
                   <button data-desk-filter="issue" aria-pressed="false">점검 필요 <span data-desk-filter-count="issue"></span></button>
                   <button data-desk-filter="draft" aria-pressed="false">수정 중 <span data-desk-filter-count="draft"></span></button>
                   <button data-desk-filter="held" aria-pressed="false">보류 <span data-desk-filter-count="held"></span></button>
@@ -126,7 +127,7 @@
             </div>
             <div class="desk-table-wrap">
               <table class="desk-table" aria-labelledby="deskRosterTitle">
-                <thead><tr><th scope="col">업체명</th><th scope="col">등록 객실</th><th scope="col">예약률</th><th scope="col">추정 가동률</th><th scope="col">예상 매출</th><th scope="col">원장 상태</th><th scope="col" class="desk-choice"><label title="현재 표시된 업체 전체 선택"><input id="deskSelectAll" type="checkbox" aria-label="현재 표시된 업체 전체 선택" disabled><span class="desk-small-select-label">전체 선택</span></label></th></tr></thead>
+                <thead><tr><th scope="col">업체명</th><th scope="col">확인된 자리</th><th scope="col">예약률</th><th scope="col">추정 가동률</th><th scope="col">예상 매출</th><th scope="col">예약 수집 상태</th><th scope="col" class="desk-choice"><label title="현재 표시된 업체 전체 선택"><input id="deskSelectAll" type="checkbox" aria-label="현재 표시된 업체 전체 선택" disabled><span class="desk-small-select-label">전체 선택</span></label></th></tr></thead>
                 <tbody id="deskRows"><tr><td colspan="7" class="desk-empty">등록 업체를 불러오는 중입니다.</td></tr></tbody>
               </table>
             </div>

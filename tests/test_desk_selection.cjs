@@ -4,7 +4,7 @@ const fs = require("node:fs"), vm = require("node:vm");
 const desk = fs.readFileSync("app/web/desk.js","utf8");
 
 function fixture() {
-  const group = (id, keys, held=false) => ({id,label:id,entries:keys.map(key=>({key,held,rooms:[key]}))});
+  const group = (id, keys, held=false) => ({id,label:id,capacity:1,entries:keys.map(key=>({key,held,rooms:[key]}))});
   const groups = [group("가",["a1","a2"]),group("나",["b"]),group("다",["c"],true)];
   const elements = new Map(), rowNodes = [], actionNodes = [], calls = [];
   const el = id => {
@@ -68,4 +68,12 @@ test("삭제 확인은 선택 범위를 고정하고, 요청 중 중복 실행�
   const pending=ctx.selectedAction("hold"); assert.equal(ctx.selectionAction,"hold");
   await ctx.selectedAction("delete"); assert.equal(ctx.selectionAction,"hold");
   release(); await pending; assert.equal(ctx.selectionAction,"");
+});
+
+test("기본 운영표는 선택일 확인 자리가 있는 업체만 남기고 원장 전체에서는 모두 편집할 수 있다", () => {
+  const {ctx,groups}=fixture();
+  groups[0].capacity=null;
+  assert.deepEqual(groups.filter(ctx.matches).map(g=>g.id),["나"]);
+  ctx.filterName="ledger";
+  assert.deepEqual(groups.filter(ctx.matches).map(g=>g.id),["가","나"]);
 });

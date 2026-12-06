@@ -378,7 +378,7 @@ body {
   .desk-trend > summary span { font-size: 11px; }
   .desk-toolbar { display: grid; grid-template-columns: 1fr; gap: 6px; padding-bottom: 9px; }
   .desk-search { width: 100%; }
-  .desk-filters { justify-self: start; }
+  .desk-filters { justify-self: start; max-width: 100%; flex-wrap: wrap; }
   .desk-filters button { min-height: 35px; padding: 5px 9px; }
   .desk-roster { margin-top: 14px; }
 
@@ -401,7 +401,7 @@ body {
   .desk-table .desk-company > td { display: block; padding: 0; height: auto; min-width: 0; border: 0; background: transparent; font-size: 13px; }
   .desk-table .desk-company > td:first-child { grid-column: 1 / 3; grid-row: 1; }
   .desk-table .desk-company > td:nth-child(2) { grid-column: 1 / 3; grid-row: 2; color: var(--desk-muted); font-size: 11px; padding-left: 23px; }
-  .desk-table .desk-company > td:nth-child(2)::before { content: "등록 객실 "; }
+  .desk-table .desk-company > td:nth-child(2)::before { content: "확인된 자리 "; }
   .desk-table .desk-company > td:nth-child(3)::before { content: "예약률"; }
   .desk-table .desk-company > td:nth-child(4)::before { content: "추정 가동률"; }
   .desk-table .desk-company > td:nth-child(5)::before { content: "예상 매출"; }
@@ -482,7 +482,8 @@ body {
 .desk-latest[hidden] { display: none; }
 .desk-tools:has(#connection[data-status="error"]) .desk-connection-dot { background: #f8a896; }
 
-.desk-catalog-alert { display: block; margin-top: 2px; color: #79500c; font-size: 11px; }
+.desk-table button.desk-catalog-alert { display: block; min-height: 0; margin-top: 3px; padding: 2px 0; border: 0; background: transparent; color: #79500c; font-size: 12px; text-decoration: underline; text-underline-offset: 3px; }
+.desk-observed-time { display: block; color: var(--desk-muted); font-size: 11px; }
 
 .desk-collect-caption { display: grid; justify-items: start; gap: 1px; line-height: 1.15; }
 .desk-collect-caption small { font-size: 10px; font-weight: 500; line-height: 1.15; }

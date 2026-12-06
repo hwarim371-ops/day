@@ -10,7 +10,7 @@ from openpyxl import load_workbook
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 import naver_room_booking_upgraded as core
 from booking_manager import Manager
-from booking_schedule import zone_offers
+from booking_schedule import dated_zone_offers, zone_offers
 from cloud.runner import execute
 from test_cloud import FakeBridge
 from test_manager import FakeCollector, fixture
@@ -64,6 +64,13 @@ class ProjectedOffersTest(unittest.TestCase):
         self.assertIn(OFFER, pending)
         self.assertEqual(zone_offers({**listing([base]), "listingStable": False}, SATURDAY, [OFFER], [base]), ({}, {}))
 
+    def test_zone_sale_card_requires_its_own_unique_dated_product(self):
+        offer = card(OFFER, SATURDAY, closed=False)
+        renamed = dict(offer, title="다른 대관 상품")
+        for item, cards in ((offer, [offer, offer]), (renamed, [renamed])):
+            self.assertFalse(dated_zone_offers(listing(cards), SATURDAY, [OFFER], [item])[2])
+        self.assertFalse(dated_zone_offers(listing([offer]), SATURDAY + timedelta(days=1), [OFFER], [offer])[2])
+
     def test_manager_preserves_database_and_projects_room_counts_separately_from_rates(self):
         class ZoneCollector(FakeCollector):
             def __init__(self, checkin, *args):
@@ -71,7 +78,8 @@ class ProjectedOffersTest(unittest.TestCase):
 
             def get_snapshot(self, company):
                 return "https://m.place.naver.com", listing([
-                    card("B-1", self.checkin, index=1, closed=False), card(OFFER, self.checkin, index=2)])
+                    card("B-1", self.checkin, index=1, closed=False),
+                    card(OFFER, self.checkin, index=2, closed=self.checkin == SATURDAY)])
 
         with TemporaryDirectory() as temp:
             folder = Path(temp)
@@ -93,13 +101,20 @@ class ProjectedOffersTest(unittest.TestCase):
                 self.assertEqual(row["rooms"], ["B-1", OFFER])
                 self.assertEqual((r["db_count"], r["physical_room_count"], r["matched"], r["priced_rooms"]), (2, 1, 1, 1))
                 self.assertEqual([c["room"] for c in r["room_checks"]], ["B-1"])
+                self.assertEqual((r["selected_day_sales"]["total"], r["selected_day_sales"]["reserved"]), (1, 0))
                 if day == SATURDAY:
                     self.assertTrue(r["counting_eligible"], r["status"])
                     self.assertEqual((r["total"], r["reserved"], r["revenue"]), (1, 0, 0))
                     self.assertIn(OFFER, r["excluded_group_offers"])
+                    self.assertNotIn("group_offer_checks", r)
                 else:
                     self.assertFalse(r["counting_eligible"])
                     self.assertIsNone(r["total"])
                     self.assertIn(OFFER, r["group_offer_reviews"])
+                    receipt, = r["group_offer_checks"]
+                    self.assertEqual((receipt["room"], receipt["availability_state"], receipt["observed_price_amount"]),
+                                     (OFFER, "available", 70000))
+                    self.assertIn("/items/2?", receipt["source_url"])
+                    self.assertEqual(receipt["identity_item_key"], "product:/booking/3/bizes/123/items/2")
                     self.assertEqual(row["review_reason_type"], "inventory")
             self.assertEqual(source.read_bytes(), before)
