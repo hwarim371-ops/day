@@ -8,7 +8,7 @@ const helpers = app.slice(app.indexOf("function ledgerUnitPrice"),app.indexOf("f
   + app.slice(app.indexOf("function historyStamp"), app.indexOf("function cleanHistory"));
 const metrics = fs.readFileSync("app/web/desk-metrics.js","utf8");
 Object.assign(global,vm.runInNewContext(helpers + metrics + "\n({ledgerUnitPrice,deskCheckedItem,deskReservationClearsReview,deskSelectedRooms})", {URL}));
-const {render, selectedChecks, observation} = require("../app/web/desk-editor.js");
+const {render, selectedChecks, observation, catalogAction} = require("../app/web/desk-editor.js");
 
 const day = "2026-12-06";
 const available = {room:"A", matched:true, identity_item_key:"product:/booking/3/bizes/123/items/456",
@@ -130,6 +130,62 @@ test("날짜 미지정 원장 상품과 최고단가를 선택일 표시가·직
   assert.match(cleared,/AI 기준가 미확인/); assert.doesNotMatch(cleared,/<strong>AI 기준가 95,000원/);
   const failed=render({...entry, catalog_review:{...review,verified:false,reason:"상품 목록 미확인",needs_review:true}},null,{day});
   assert.match(failed,/판매상품 원본 미확인/); assert.doesNotMatch(failed,/판매상품 2개|AI 기준가 95,000원/);
+});
+
+const reviewRetry = {verified:false,source_count:null,unresolved_count:null,matched_count:0,priced_count:0,rooms:[],
+  registered_count:2,reason:"예약 사이트가 날짜가 지정된 주소로 이동함",needs_review:true};
+const matchedCatalog = {status:"matched",matched:2,expected:2,rooms:Object.fromEntries(["A","B"].map((name,i) => [name,{
+  item_key:"product:/booking/3/bizes/123/items/" + (456+i), source_checked_at:day+"T03:25:00Z"
+}]))};
+const manualRoster = {...entry, catalog_review:reviewRetry,catalog_match:matchedCatalog,unit_prices:{A:250000,B:250000}};
+
+test("입력 완료된 객실별·공통 단가는 AI 재시도만으로 사용자 점검에 올리지 않는다", () => {
+  for (const sample of [manualRoster, {...manualRoster,unit_prices:{},price_policy:{mode:"manual"},price_amount:120000},
+      {...manualRoster,room_authority:"manual",catalog_match:{}},
+      {...manualRoster,review_recollection_pending:true,review_recollection_attempted:true}]) {
+    assert.equal(catalogAction(sample),null);
+    assert.doesNotMatch(render(sample,null,{day}), /data-desk-catalog-summary|판매상품 원본 미확인|원장 점검 사유/);
+  }
+  assert.equal(catalogAction({...entry,catalog_review:{...reviewRetry,user_action_required:false}}),null);
+  assert.ok(catalogAction({...manualRoster,catalog_review:{...reviewRetry,user_action_required:true}}));
+});
+
+test("실제 객실 변경과 비어 있는 단가는 원장 편집에서 조치를 안내한다", () => {
+  const shared={...manualRoster,price_policy:{mode:"auto_max"},price_amount:250000,unit_prices:{A:250000}};
+  assert.equal(catalogAction(shared).label,"객실 단가 1개 확인");
+  assert.match(render(shared,null,{day}),/객실별 단가를 확인해 입력/);
+  assert.ok(catalogAction({...manualRoster,catalog_review:{...reviewRetry,reason:"판매 업체 번호 충돌"}}));
+  assert.ok(catalogAction({...manualRoster,proposal:{added:["C"]}}));
+  assert.ok(catalogAction({...manualRoster,room_inventory:[{room:"A",units:["A1"]}]}));
+  assert.ok(catalogAction({...manualRoster,result:{...entry.result,group_offer_reviews:{A:"수량 미확인"}}}));
+  assert.ok(catalogAction({...manualRoster,catalog_match:{...matchedCatalog,rooms:{A:matchedCatalog.rooms.A,B:matchedCatalog.rooms.A}}}));
+  assert.equal(catalogAction({...manualRoster,review_recollection_pending:true}).label,"저장한 객실 재수집");
+});
+test("같은 업체의 현재 전 객실을 확인하고 원본 가격만 미표시인 경우에는 직접 단가를 쓴다", () => {
+  const products=["A","B"].map(name=>({title:name,room_name:name,item_key:matchedCatalog.rooms[name].item_key}));
+  const review={...reviewRetry,verified:true,source_count:2,source_inventory_complete:true,inventory_verified:true,
+    source_url:"https://m.booking.naver.com/booking/3/bizes/123",unresolved_count:0,matched_count:2,reason:"이번 원본 표시 단가 미확인 2개",rooms:products};
+  assert.equal(catalogAction({...manualRoster,catalog_review:review}),null);
+  for (const changes of [{source_url:review.source_url+"4"}, {source_url:review.source_url+"?startDate=2026-12-06"},
+      {rooms:[products[0],products[0]]},{unresolved_count:1},{reason:"새 상품 1개"}]) {
+    assert.ok(catalogAction({...manualRoster,catalog_review:{...review,...changes}}));
+  }
+});
+
+test("이름과 상품 ID가 일치할 때만 저장된 공식 최고 단가를 적용하고 식별 충돌은 수동 원장에도 알린다", () => {
+  const a=matchedCatalog.rooms.A.item_key, b=matchedCatalog.rooms.B.item_key, merchant="/booking/3/bizes/123";
+  const price={basis:"catalog_high",amount:95000,min_amount:85000,max_amount:95000,
+    title:"B",source_url:"https://booking.naver.com"+merchant,merchant_path:merchant,checked_at:"2020-11-01T23:00:00+09:00"};
+  const sample={...manualRoster,unit_prices:{A:110000},catalog_prices:{[b]:price}};
+  assert.equal(catalogAction(sample),null);
+  for (const changes of [{amount:60000}, {source_url:price.source_url+"9"}, {source_url:price.source_url+"?startDate=2026-12-06"},
+      {merchant_path:merchant+"9"}, {checked_at:"2090-01-01T00:00:00+09:00"}, {checked_at:"2020-11-01T23:00:00"}, {basis:"selected_date"}]) {
+    assert.equal(catalogAction({...sample,catalog_prices:{[b]:{...price,...changes}}}).label,"객실 단가 1개 확인");
+  }
+  const collision={...manualRoster,room_authority:"manual",result:{room_checks:[{room:"B",identity_item_key:a}]}};
+  assert.equal(catalogAction(collision).label,"객실 상품 연결 확인");
+  assert.ok(catalogAction({...sample,catalog_match:null,room_authority:"manual",
+    result:{room_checks:[{room:"B",identity_item_key:b}]}}));
 });
 
 test("수정 후 같은 원장을 재수집한 날에는 확인된 개별 자리만 먼저 보이고 편집에는 모든 객실이 남는다", () => {

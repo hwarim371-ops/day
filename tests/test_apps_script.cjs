@@ -1305,7 +1305,7 @@ test('partial Codex follow-up publication keeps the saved manifest and the unans
 test('Codex receipt can verify zero changes without a write job or changing manifest; no extra daily trigger is installed',() => {
   const {h,base,monitor,receipt}=publishedAiSource();
   receipt([]); h.context.monitorAiReviewTimer_();
-  assert.equal(monitor().state,'completed'); assert.match(monitor().message,/원본 수집 당시 확인 필요 1개/);
+  assert.equal(monitor().state,'completed'); assert.match(monitor().message,/원본 수집 당시 AI 재점검 대상 1개/);
   assert.equal(h.props.get('CURRENT_MANIFEST_ID'),base);assert.equal(h.dispatchCount(),1);
   h.context.monitorAiReviewTimer_(); assert.equal(h.context.ScriptApp.getProjectTriggers().length,0);
   h.context.installDailyCollection();h.context.scheduledDailyCollection_();assert.equal(h.dispatchCount(),1);
@@ -1411,6 +1411,35 @@ test('catalog rejects dated, mixed or unsigned scopes; review cannot overwrite a
   st.entries[0].unit_prices={A:80000};data['state.json']=[...Buffer.from(JSON.stringify(st))];
   x.h.props.set('CURRENT_MANIFEST_ID',x.h.context.storeBundle_([...Buffer.from(JSON.stringify(data))],requestId(),{kind:'collect',state:'completed'},{}).id);
   x.receipt();x.h.context.monitorAiReviewTimer_();assert.equal(x.monitor().state,'stale');
+});
+test('a dated change to the owner action flag retains the original AI receipt and never repeats a review',() => {
+  const original={needs_review:true,verified:false,reason:'catalog page unavailable',checked_at:'2026-12-06T14:00:00',
+    source_url:'https://m.booking.naver.com/booking/3/bizes/1024'};
+  const projected={...original,needs_review:false,source_needs_review:true,user_action_required:false};
+  function withReceipt(bundle,receipt) {
+    const data=JSON.parse(bundle), state=JSON.parse(Buffer.from(data['state.json']));
+    state.entries[0].catalog_review=receipt;
+    data['state.json']=[...Buffer.from(JSON.stringify(state))];
+    return Buffer.from(JSON.stringify(data));
+  }
+  for (const [current,accepted] of [
+    [projected,true], [{...projected,user_action_required:true,needs_review:true},true],
+    [{...projected,source_needs_review:false},false], [{...projected,reason:'new source failure'},false],
+    [{...projected,checked_at:'2026-12-06T15:00:00'},false], [{...projected,source_url:''},false]
+  ]) {
+    const x=publishedAiSource({bundle:h=>withReceipt(h.bundle,original)}), h=x.h;
+    const head=h.context.storeBundle_([...withReceipt(h.bundle,current)],requestId(),{kind:'collect',state:'completed'},{});
+    h.props.set('CURRENT_MANIFEST_ID',head.id);
+    x.receipt(); h.context.monitorAiReviewTimer_();
+    assert.equal(x.monitor().state,accepted?'working':'stale');
+    assert.equal(h.dispatchCount(),accepted?2:1);
+    if (accepted) {
+      const job=h.context.findJob_(x.monitor().review_job_id);
+      assert.equal(job.base_manifest,head.id); assert.equal(job.ai_receipt_manifest,x.base);
+      assert.equal(job.payload.source_job_id,x.id);
+      h.context.monitorAiReviewTimer_(); assert.equal(h.dispatchCount(),2);
+    }
+  }
 });
 test('AI requests from both the current and old UI save only site details and prices',() => {
   for (const flag of [undefined,true]) {

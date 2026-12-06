@@ -46,6 +46,7 @@ test("날짜 없는 원장 작업과 기존 AI 예약 작업의 기록을 구별
   const job={kind:"catalog",state:"completed",ai_monitor_requested:true,catalog_review:{total:3,processed:3,prices_saved:2}};
   assert.equal(ctx.jobTitle(job),"AI 상품·기준가 수집");
   assert.match(ctx.changeReviewText(job),/상품 기준가 저장 2개/);
+  assert.match(ctx.changeReviewText({...job,catalog_review:{...job.catalog_review,needs_review:1}}),/AI 원본 재점검 대상 1개 분류/);
   assert.doesNotMatch(ctx.changeReviewText(job),/확인 필요 0|체크인/);
   assert.equal(ctx.changeReviewText({...job,state:"failed"}),"원장 저장 완료 미확인");
   assert.equal(ctx.jobTitle({kind:"collect",ai_monitor_requested:true}),"예약현황 수집 · AI 검토");

@@ -6,6 +6,8 @@ from booking_catalog_source import catalog_merchant
 
 import naver_room_booking_upgraded as core
 from booking_store import entry_key
+from booking_matches import observed_at
+from booking_pricing import KST, catalog_ledger_amount
 from room_classifier import normalize
 
 
@@ -13,6 +15,128 @@ CATALOG_JOB_SECONDS = 18 * 60 + 30
 DEFERRED = {"time_budget": "기준정보 수집 시간 한도 도달 · 이번 작업 미처리",
             "access_limited": "예약 원본 접근 제한으로 후속 조회 중단",
             "stopped": "사용자가 수집을 중지해 미처리", "interrupted": "기준정보 수집 실행 중단"}
+
+
+# These failures establish only how much of the merchant page was readable.
+# An unrecognized error or a positive identity/quantity discrepancy stays actionable.
+SOURCE_RETRY_REASONS = (
+    "달력 또는 예약 날짜 입력에 실제 선택 날짜가 표시됨", "예약 사이트가 날짜가 지정된 주소로 이동함",
+    "공식 예약 목록에서 상품 번호가 연결된 카드를 찾지 못함", "상품 번호가 연결된 객실 카드를 찾지 못함",
+    "예약 상품 목록의 날짜·재고 필터 미확인", "기본 목록에 선택 날짜·예약 재고 또는 객실 필터가 적용됨",
+    "예약 화면에 체크인·체크아웃 기간이 선택됨", "선택 날짜의 운영·예약 접수 안내가 표시됨",
+    "전체 상품 이외의 분류 필터가 선택됨", "상품 카드에 예약 가능·마감·잔여 수량이 표시됨",
+    "날짜를 바꾸자 업체 소개의 상품 목록이 달라짐", "표시된 공식 예약 상품 링크가 없음",
+    "상품 목록의 로딩 또는 펼치기가 끝나지 않음", "스크롤 후 상품 목록의 끝을 확인하지 못함",
+    "목록을 스크롤하는 중 이전 상품이 사라져 전체 상품 번호 대조 불가", "스크롤 조회 한도 내에 상품 목록의 끝이 안정되지 않음",
+    "전체 객실 페이지 끝을 확인할 수 없음", "전체 객실 목록 또는 다음 페이지 확인 필요",
+    "소개 상품 확인 시간 한도에 도달함", "다른 날짜의 소개 상품을 대조할 시간 한도에 도달함",
+    "업체 소개의 독립된 상품 목록과 조회 주소를 확인하지 못함", "상품 카드가 전체 숙박 상품 목록인지 확인할 수 없음",
+    "화면에 나온 상품이 업체의 전체 객실 목록인지 확인 필요", "네이버 접근 제한: 기본 목록 확인을 중단합니다.",
+)
+
+
+def _source_retry_only(receipt, rooms):
+    reason = receipt.get("reason") or ""
+    if receipt.get("verified") is False:
+        return (reason in SOURCE_RETRY_REASONS and receipt.get("source_count") is None
+                and receipt.get("unresolved_count") is None and receipt.get("matched_count") == 0
+                and receipt.get("priced_count") == 0 and receipt.get("rooms") == [])
+    if not (receipt.get("verified") is True and receipt.get("source_inventory_complete") is True
+            and receipt.get("inventory_verified") is True and receipt.get("unresolved_count") == 0
+            and receipt.get("matched_count") == len(rooms) and type(receipt.get("priced_count")) is int
+            and 0 <= receipt["priced_count"] < len(rooms)
+            and reason == f"이번 원본 표시 단가 미확인 {len(rooms) - receipt['priced_count']}개"):
+        return False
+    products = receipt.get("rooms") or []
+    if (not isinstance(products, list) or len(products) != len(rooms)
+            or not all(isinstance(row, dict) and isinstance(row.get("room_name"), str) for row in products)):
+        return False
+    merchant = catalog_merchant(receipt.get("source_url"))
+    ids = [row.get("item_key") for row in products]
+    return (all(isinstance(i, str) and (m := core.BOOKING_ITEM.fullmatch(i)) and m[1] == merchant for i in ids)
+            and len(set(ids)) == len(rooms) and {row.get("room_name") for row in products} == set(rooms))
+
+
+def _catalog_room_ids(entry, receipt, rooms):
+    # The same name can occur under a new SKU. Never inherit the old rate or
+    # dismiss a conflict between the stored link, sale receipt and catalogue.
+    proofs = (entry.get("catalog_match") or {}).get("rooms") or {}
+    if not isinstance(proofs, dict):
+        return None
+    ids = {room: [] for room in rooms}
+    witnessed = {}
+    for name, proof in proofs.items():
+        if name in ids and isinstance(proof, dict) and observed_at(proof.get("source_checked_at")):
+            ids[name].append(proof.get("item_key"))
+            witnessed[name] = proof.get("item_key")
+    if receipt.get("verified") is True:
+        for row in receipt.get("rooms") or []:
+            name = row.get("room_name")
+            if name in ids:
+                ids[name].append(row.get("item_key"))
+                witnessed[name] = row.get("item_key")
+    for check in (entry.get("result") or {}).get("room_checks") or []:
+        if not isinstance(check, dict):
+            return None
+        name = check.get("room")
+        if isinstance(name, str) and name in ids:
+            price = check.get("catalog_price") or {}
+            if not isinstance(price, dict):
+                return None
+            ids[name].extend(i for i in (check.get("identity_item_key"), price.get("item_key")) if i is not None)
+    if not all(isinstance(i, str) and core.BOOKING_ITEM.fullmatch(i) for values in ids.values() for i in values):
+        return None
+    if any(len(set(values)) > 1 for values in ids.values()):
+        return None
+    claimed = [values[0] for values in ids.values() if values]
+    if len(set(claimed)) != len(claimed) or len({i.rsplit("/items/", 1)[0] for i in claimed}) > 1:
+        return None
+    return witnessed
+
+
+def catalog_user_action(entry, receipt):
+    """A failed AI source retry requires input only when the operating roster is unsettled."""
+    rooms = entry.get("rooms") or []
+    if (entry.get("archived") or entry.get("held") or not rooms or receipt.get("registered_count") != len(rooms)
+            or not all(isinstance(room, str) and normalize(room) for room in rooms)
+            or len(set(map(normalize, rooms))) != len(rooms) or not _source_retry_only(receipt, rooms)):
+        return True
+    result, proposal = entry.get("result") or {}, entry.get("proposal") or {}
+    pending = entry.get("changed") or entry.get("review_recollection_pending") or entry.get("pending_collection")
+    attempted = entry.get("review_recollection_attempted") or entry.get("review_identity_attempted")
+    if (result.get("superseded") or pending and not attempted
+            or entry.get("room_inventory") or result.get("group_offer_reviews") or result.get("occupancy_scope") == "room_type"
+            or "중복" in str(result.get("status", "")) or "중복" in str(result.get("source_status", ""))
+            or any(proposal.get(field) for field in ("changed", "added", "removed", "review", "manual_new", "manual_new_review", "verified_change"))):
+        return True
+    identities = _catalog_room_ids(entry, receipt, rooms)
+    if identities is None:
+        return True
+    matched = entry.get("catalog_match") or {}
+    all_observed = (matched.get("status") == "matched" and matched.get("expected") == matched.get("matched") == len(rooms)
+                    or receipt.get("verified") is True and receipt.get("inventory_verified") is True)
+    if entry.get("room_authority") != "manual" and not (all_observed and len(identities) == len(rooms)):
+        return True
+    common = entry.get("price_amount") if (entry.get("price_policy") or {}).get("mode") == "manual" else None
+    direct, catalog = entry.get("unit_prices") or {}, entry.get("catalog_prices") or {}
+    today = datetime.now(KST).date()
+    for room in rooms:
+        amount = direct.get(room, common)
+        if type(amount) is int and 0 < amount <= 100000000:
+            continue
+        iid = identities.get(room)
+        if catalog_ledger_amount(catalog.get(iid), iid, today) is None:
+            return True
+    return False
+
+
+def project_catalog_review(entry):
+    receipt = entry.get("catalog_review")
+    if not isinstance(receipt, dict) or "needs_review" not in receipt:
+        return receipt
+    source_needs_review = receipt.get("source_needs_review", receipt["needs_review"]) is True
+    action = source_needs_review and catalog_user_action(entry, receipt)
+    return {**receipt, "source_needs_review": source_needs_review, "needs_review": action, "user_action_required": action}
 
 
 def read_catalog(collector, company):

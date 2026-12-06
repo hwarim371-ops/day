@@ -28,6 +28,24 @@ def ledger_rate(room):
     return None
 
 
+def catalog_ledger_amount(record, identity, as_of):
+    """Validate the official merchant's saved maximum for this exact product."""
+    if not isinstance(record, dict) or not isinstance(as_of, date) or not isinstance(identity, str):
+        return None
+    key = BOOKING_ITEM.fullmatch(identity)
+    low, high = record.get("min_amount"), record.get("max_amount")
+    if (not key or record.get("basis") != "catalog_high" or type(low) is not int or type(high) is not int
+            or not 0 < low <= high <= 100_000_000 or type(record.get("amount")) is not int or record["amount"] != high
+            or not isinstance(record.get("title"), str) or not record["title"].strip()
+            or catalog_merchant(record.get("source_url")) != key[1] or record.get("merchant_path", key[1]) != key[1]):
+        return None
+    try:
+        stamp = datetime.fromisoformat(record["checked_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return high if stamp.tzinfo is not None and stamp.astimezone(KST).date() <= as_of else None
+
+
 def apply_catalog_rates(checks, records, checkin):
     """Attach the room's saved estimate basis to its newly verified dated receipt."""
     for check in checks:
@@ -43,19 +61,8 @@ def apply_catalog_rates(checks, records, checkin):
         if (not isinstance(record, dict) or check.get("matched") is not True or identities[identity] != 1
                 or not dated_item_url(check.get("source_url"), identity, checkin)):
             continue
-        low, high = record.get("min_amount"), record.get("max_amount")
-        if (record.get("basis") != "catalog_high" or type(low) is not int or type(high) is not int
-                or not 0 < low <= high <= 100_000_000 or type(record.get("amount")) is not int or record["amount"] != high
-                or not isinstance(record.get("title"), str) or not record["title"].strip()):
-            continue
-        merchant = BOOKING_ITEM.fullmatch(identity).group(1)
-        if catalog_merchant(record.get("source_url")) != merchant or record.get("merchant_path", merchant) != merchant:
-            continue
-        try:
-            stamp = datetime.fromisoformat(record["checked_at"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if stamp.tzinfo is None or stamp.astimezone(KST).date() > checkin:
+        high = catalog_ledger_amount(record, identity, checkin)
+        if high is None:
             continue
         check["catalog_price"] = {**record, "item_key": identity}
         if check.get("price_source") != "manual":

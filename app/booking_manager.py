@@ -41,7 +41,7 @@ from room_classifier import (PARSER_VERSION, MANUAL_SCOPE_REASON, USER_EXCLUSION
 from room_reconcile import exact_bindings, plan_changes, catalog_signature
 from booking_matches import (annotate_room_matches, record_room_identities, annotate_catalog_matches,
                              exact_catalog_products, merge_catalog_proofs, confirmed_reservation_fact)
-from booking_catalog_review import collect_catalog
+from booking_catalog_review import collect_catalog, project_catalog_review
 from booking_catalog_source import catalog_merchant
 from booking_detail import dated_item_url
 from room_stays import booking_closed_label
@@ -51,7 +51,7 @@ from booking_schedule import dated_zone_offers
 from booking_selected_sales import replay_registered_sales, selected_day_sales
 from booking_business import POLICY, assess, desk_history, expected_room_count, valid_counts, valid_day, history_review_marker, observed_day_sales, recover_history_reviews, reviewed_histories, unique_dated_entries
 
-VERSION = "2.23.1"
+VERSION = "2.23.2"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -450,6 +450,8 @@ class Manager:
             rules, inactive = self.store.meta.get("room_rules", {}), self.store.meta.get("auto_inactive_rooms", {})
             annotate_catalog_matches(rows, catalog_links, self.data["catalog_evidence"], rules, inactive)
             annotate_group_matches(rows, self.data["catalog_group_evidence"], catalog_links, rules, inactive)
+            for row in rows:
+                row["catalog_review"] = project_catalog_review(row)
             order = read_json(self.order_path, {"keys": [], "revision": ""})
             return copy.deepcopy({"version": VERSION, "parser_version": PARSER_VERSION, "folder": str(self.store.folder), "today": date.today().isoformat(),
                 "display_order": order["keys"], "order_revision": order["revision"],
@@ -599,6 +601,8 @@ class Manager:
                                 f" · 객실명·상품 ID 당일 전부 일치 {report['complete']}분류, "
                                 f"일부 일치 {report['partial']}, 원본 미확인 {report['unverified']}"
                                 f" · 예약 상태 확인 완료 {self.job['normal']}, 점검 {self.job['issues']}")
+                elif kind == "catalog":
+                    message += f" · 상품 원본 확인 {self.job['normal']}, AI 원본 재점검 대상 {self.job['issues']}"
                 else:
                     message += f", 정상 {self.job['normal']}, 확인 필요 {self.job['issues']}"
                 if deferred_catalog:

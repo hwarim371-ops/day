@@ -13,6 +13,7 @@ from zipfile import ZipFile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 from test_manager import fixture
 from booking_manager import Manager, core
+from booking_catalog_review import project_catalog_review
 from booking_store import entry_key
 from cloud.runner import execute
 from cloud.snapshot import pack, unpack
@@ -61,6 +62,97 @@ class UndatedCatalog(unittest.TestCase):
             _, job = execute(Bridge(), self.manager, {"kind": "catalog", "payload": payload})
         self.assertIsNone(job["date"])
         return job
+
+    def test_manual_roster_retry_is_an_ai_issue_but_requires_no_repeat_user_edits(self):
+        rooms = self.entries[2].rooms
+        reason = "달력 또는 예약 날짜 입력에 실제 선택 날짜가 표시됨"
+        self.manager.store.meta["manual_rooms"] = {self.key: {"rooms": list(rooms)}}
+        self.manager.store.meta["unit_prices"] = {self.key: {name: 250000 for name in rooms}}
+        job = self.run_job([ValueError(reason)])
+        row = self.manager.state()["entries"][2]
+        projected = row["catalog_review"]
+        stored = copy.deepcopy(self.manager.data["catalog_reviews"][self.key])
+        self.assertEqual((job["issues"], job["catalog_review"]["needs_review"], job["normal"]), (1, 1, 0))
+        self.assertTrue(stored["needs_review"])
+        self.assertNotIn("user_action_required", stored)
+        self.assertEqual((projected["source_needs_review"], projected["user_action_required"], projected["needs_review"]),
+                         (True, False, False))
+        self.assertEqual(projected["reason"], reason)
+        self.assertEqual(project_catalog_review(row), projected)
+        with ZipFile(io.BytesIO(pack(self.manager))) as z:
+            raw = json.loads(z.read("workspace.json"))
+            viewed = json.loads(z.read("state.json"))
+            self.assertEqual(raw["catalog_reviews"][self.key], stored)
+            self.assertEqual(viewed["entries"][2]["catalog_review"], projected)
+
+        for delta in ({"unit_prices": {rooms[0]: 250000}}, {"room_inventory": [{"room": rooms[0]}]},
+                      {"proposal": {"added": ["new"]}}, {"result": {"group_offer_reviews": {"평일 전체 대관": 1}}},
+                      {"room_authority": "auto"}, {"result": {"status": "분류 간 객실 중복: 객실 배정 확인 필요"}},
+                      {"changed": True, "review_recollection_attempted": False, "review_identity_attempted": False}):
+            with self.subTest(delta=delta):
+                self.assertTrue(project_catalog_review({**row, **delta})["user_action_required"])
+        for reason in ("등록된 상품의 업체 번호와 현재 플레이스의 예약 업체 번호가 다름", "개별 숙박 객실 미확인",
+                       "동일 객실명·상품 식별자 중복 또는 페이지 간 금액 불일치 · B-1"):
+            self.assertTrue(project_catalog_review({**row, "catalog_review": {**stored, "reason": reason}})["needs_review"])
+
+    def test_bound_auto_roster_can_use_each_direct_price_or_manually_set_common_price(self):
+        reason = "예약 사이트가 날짜가 지정된 주소로 이동함"
+        self.run_job([ValueError(reason)])
+        row = self.manager.state()["entries"][2]
+        rooms = row["rooms"]
+        proof = {name: {"item_key": f"product:/booking/3/bizes/200/items/{i}",
+                        "source_checked_at": "2026-12-06T21:08:15"} for i, name in enumerate(rooms, 1)}
+        total = len(rooms)
+        match = {"status": "matched", "expected": total, "matched": total, "rooms": proof}
+        for prices in ({"unit_prices": {r: 250000 for r in rooms}, "price_policy": {"mode": "auto_max"}, "price_amount": 280000},
+                       {"unit_prices": {}, "price_policy": {"mode": "manual"}, "price_amount": 120000}):
+            active = {**row, **prices, "room_authority": "auto", "catalog_match": match}
+            self.assertFalse(project_catalog_review(active)["needs_review"])
+            for invalid in ({**match, "status": "registered"}, {**match, "expected": total + 1},
+                            {**match, "rooms": dict.fromkeys(rooms, proof[rooms[0]])},
+                            {**match, "rooms": {**proof, rooms[0]: {**proof[rooms[0]], "source_checked_at": None}}}):
+                self.assertTrue(project_catalog_review({**active, "catalog_match": invalid})["needs_review"])
+
+    def test_stored_catalog_high_can_complete_missing_rates_only_for_identical_official_rooms(self):
+        rooms = self.entries[2].rooms
+        self.run_job([ValueError("달력 또는 예약 날짜 입력에 실제 선택 날짜가 표시됨")])
+        row = self.manager.state()["entries"][2]
+        ids = {name: "product:/booking/3/bizes/200/items/" + str(i) for i, name in enumerate(rooms, 1)}
+        proof = {name: {"item_key": iid, "source_checked_at": "2024-12-06T12:08:15"} for name, iid in ids.items()}
+        match = {"status": "matched", "matched": len(rooms), "expected": len(rooms), "rooms": proof}
+        record = {"amount": 80000, "max_amount": 80000, "min_amount": 60000, "basis": "catalog_high",
+                  "title": rooms[-1], "source_url": "https://m.booking.naver.com/booking/3/bizes/200",
+                  "merchant_path": "/booking/3/bizes/200", "checked_at": "2024-12-06T12:08:15+09:00"}
+        sku = ids[rooms[-1]]
+        entry = {**row, "room_authority": "auto", "catalog_match": match, "price_policy": {"mode": "auto_max"},
+                 "price_amount": 280000, "unit_prices": {name: 250000 for name in rooms[:-1]}, "catalog_prices": {sku: record}}
+        self.assertFalse(project_catalog_review(entry)["user_action_required"])
+        for bad in ({"amount": 90000}, {"basis": "selected_date"}, {"min_amount": 99999}, {"checked_at": "2099-01-01T00:00:00+09:00"},
+                    {"checked_at": "2024-01-01T00:00:00"}, {"merchant_path": "/booking/3/bizes/210"},
+                    {"source_url": "https://m.booking.naver.com/booking/3/bizes/201"},
+                    {"source_url": record["source_url"] + "?startDate=2024-12-06"}, {"title": ""}):
+            with self.subTest(bad=bad):
+                self.assertTrue(project_catalog_review({**entry, "catalog_prices": {sku: {**record, **bad}}})["needs_review"])
+        for authority in ("manual", "auto"):
+            conflict = {"room": rooms[-1], "identity_item_key": sku + "8"}
+            self.assertTrue(project_catalog_review({**entry, "result": {"room_checks": [conflict]},
+                "unit_prices": {r: 250000 for r in rooms}, "room_authority": authority})["needs_review"])
+        self.assertTrue(project_catalog_review({**entry, "catalog_prices": {}})["user_action_required"])
+
+    def test_missing_online_price_of_linked_complete_catalog_stays_ai_only_with_manual_rates(self):
+        rooms = self.entries[2].rooms
+        src = self.catalog(rooms)
+        src["rooms"][0].update(min_price=None, max_price=None, price_evidence="")
+        self.manager.store.meta["manual_rooms"] = {self.key: {"rooms": list(rooms)}}
+        self.manager.store.meta["unit_prices"] = {self.key: {r: 120000 for r in rooms}}
+        self.run_job([src])
+        row = self.manager.state()["entries"][2]
+        receipt = row["catalog_review"]
+        self.assertTrue(receipt["source_needs_review"])
+        self.assertFalse(receipt["user_action_required"])
+        for delta in ({"inventory_verified": False}, {"unresolved_count": 1}, {"matched_count": 1},
+                      {"reason": "등록 객실 1개 상품 ID 또는 분류 대조 필요"}, {"rooms": receipt["rooms"][:1]}):
+            self.assertTrue(project_catalog_review({**row, "catalog_review": {**receipt, **delta}})["needs_review"])
 
     def test_initial_set_base_prices_without_touching_daily_results_and_history_bytes(self):
         day = "2026-12-02"

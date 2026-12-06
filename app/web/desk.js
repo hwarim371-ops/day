@@ -98,7 +98,7 @@ const CampingDesk = (() => {
   function attention(group) {
     return group.entries.some(e => drafts.conflict(e)) || group.partial && group.capacity > 0 || reasons(group).length > 0;
   }
-  const catalogAttention = group => group.entries.some(entry => entry.catalog_review?.needs_review === true);
+  const catalogAttention = group => group.entries.some(entry => BookingDeskEditor.catalogAction(entry));
   function setMessage(text, isError = false) {
     message = text;
     errorMessage = isError;
@@ -364,11 +364,9 @@ const CampingDesk = (() => {
     const source = deskVenueUrl(group.entries, day());
     const companyName = source ? `<a class="desk-place-link" data-desk-company-link="${esc(group.id)}" href="${esc(source)}" target="_blank" rel="noopener noreferrer" aria-label="${esc(group.label)} 예약 사이트 열기 (새 탭)">${esc(group.label)}${icon("external-link")}</a>` : `<strong>${esc(group.label)}</strong>`;
     const toggle = `<button type="button" data-desk-company="${esc(group.id)}" class="desk-expand" aria-label="${esc(group.label)} 객실 편집 ${isOpen ? "접기" : "펼치기"}" title="객실 편집 ${isOpen ? "접기" : "펼치기"}" aria-expanded="${isOpen}" aria-controls="desk-detail-${esc(group.id)}">${icon(isOpen ? "chevron-down" : "chevron-right")}</button>`;
-    const catalog = group.entries.filter(e => e.catalog_review?.needs_review === true);
+    const catalog = group.entries.map(e => ({entry:e, action:BookingDeskEditor.catalogAction(e)})).filter(row => row.action);
     const first = catalog[0];
-    const reviewTime = first?.catalog_review.checked_at;
-    const catalogTitle = first ? [reviewTime ? "AI 원장 확인 " + formatTime(reviewTime) : "", first.catalog_review.reason].filter(Boolean).join(" · ") : "";
-    const catalogStatus = first ? `<button class="desk-catalog-alert" type="button" data-desk-catalog="${esc(first.key)}" aria-controls="desk-detail-${esc(group.id)}" title="${esc(catalogTitle || "날짜 없는 상품 목록과 원장 확인")}">객실·기준가 원장 점검${catalog.length > 1 ? " · " + catalog.length + "개 분류" : ""}</button>` : "";
+    const catalogStatus = first ? `<button class="desk-catalog-alert" type="button" data-desk-catalog="${esc(first.entry.key)}" aria-controls="desk-detail-${esc(group.id)}" title="${esc(first.action.detail)}">${esc(first.action.label)}${catalog.length > 1 ? " · " + catalog.length + "개 분류" : ""}</button>` : "";
     const dates = group.categories.filter(c => c.entry.result?.date === day())
       .map(c => c.entry.result.checked_at).filter(Boolean).sort();
     const checked = dates.length ? `<small class="desk-observed-time">예약 조회 ${esc(formatTime(dates.at(-1)))}</small>` : "";
@@ -382,7 +380,7 @@ const CampingDesk = (() => {
   function editorFor(group) {
     const e = group.entries.find(item => item.key === openedCategory.get(group.id)) || group.entries[0];
     const category = group.categories.find(c => c.key === e.key);
-    const tabs = group.entries.length > 1 ? `<div class="desk-category-switch" role="group" aria-label="편집할 분류">${group.entries.map(item => `<button data-desk-category="${esc(item.key)}" aria-pressed="${item.key === e.key}">${esc(item.sheet_title)}${drafts.has(item.key) ? " · 수정 중" : ""}${item.catalog_review?.needs_review ? " · 원장 점검" : ""}</button>`).join("")}</div>` : "";
+    const tabs = group.entries.length > 1 ? `<div class="desk-category-switch" role="group" aria-label="편집할 분류">${group.entries.map(item => `<button data-desk-category="${esc(item.key)}" aria-pressed="${item.key === e.key}">${esc(item.sheet_title)}${drafts.has(item.key) ? " · 수정 중" : ""}${BookingDeskEditor.catalogAction(item) ? " · 확인 필요" : ""}</button>`).join("")}</div>` : "";
     const draft = drafts.get(e.key);
     const toolbar = `<div class="desk-category-head"><div>${tabs}</div><div class="desk-row-tools"><button data-desk-graph="${esc(group.id)}">${icon("chart-no-axes-combined")}업체 추이</button><button data-desk-archive="${esc(e.key)}" aria-label="${esc(e.sheet_title)} 보관">${icon("archive")}보관</button></div></div>`;
     const conflict = drafts.conflict(e) ? `<p class="desk-warning" role="status">편집 중 원장이 변경됐습니다. <button data-desk-compare="${esc(e.key)}">변경 내용 비교</button></p>` : "";

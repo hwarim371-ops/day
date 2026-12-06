@@ -574,7 +574,7 @@ async function refresh(force = false) {
     );
     $("#connection").dataset.status = data.preview ? "preview" : "ok";
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.23.1" + (data.version && !data.preview ? " · 수집기 " + data.version : "");
+    $("#version").textContent = "화면 2.23.2" + (data.version && !data.preview ? " · 수집기 " + data.version : "");
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -2332,7 +2332,7 @@ function changeReviewText(job) {
     if (!["completed","issues"].includes(job.state)) return "원장 저장 완료 미확인";
     const r = job.catalog_review;
     if (!r) return "저장된 원장 점검 집계 없음";
-    const fields = [["processed","원장 점검"],["changed_entries","분류 수정"],["needs_review","확인 필요"],["unprocessed","미처리"],["prices_saved","상품 기준가 저장"]];
+    const fields = [["processed","상품 원본 조회"],["changed_entries","분류 수정"],["needs_review","AI 원본 재점검 대상"],["unprocessed","미처리"],["prices_saved","상품 기준가 저장"]];
     return fields.filter(([key]) => Number.isSafeInteger(r[key]) && r[key] >= 0)
       .map(([key,label]) => `${label} ${r[key]}${key === "prices_saved" ? "개" : "개 분류"}`).join(" · ");
   }

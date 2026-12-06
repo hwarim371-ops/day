@@ -1566,7 +1566,7 @@ function incompleteCatalogMessage_(summary, stopped) {
     stopped:'사용자가 수집을 중지함', interrupted:'수집 실행 중단'};
   const reason = stopped ? reasons.stopped : reasons[summary.defer_reason] || '미처리 사유 미확인';
   return 'Drive에 수집 기록 저장 · 처리 ' + summary.processed + '/' + summary.total + '개 분류 · 정상 '
-    + summary.normal + '개 · 확인 필요 ' + summary.needs_review + '개 · 미처리 ' + summary.unprocessed
+    + summary.normal + '개 · AI 원본 재점검 대상 ' + summary.needs_review + '개 · 미처리 ' + summary.unprocessed
     + '개 · 기준 단가 ' + summary.prices_saved + '건 저장 · ' + reason;
 }
 function waitForAiReceipt_(monitor, job, manifestId, manifest) {
@@ -1652,7 +1652,9 @@ function aiOutcome_(monitor, job, manifest) {
   }
   return saveAiMonitor_(monitor, report.needs_review || report.unprocessed || out.state === 'issues' ? 'issues' : 'completed',
     'Codex 점검 후 재수집 · 처리 ' + report.processed + '/' + report.total + ' · 정상 ' + report.normal
-    + ' · 원장 수정 ' + report.changed_entries + (catalog ? ' · 기준 단가 저장 ' + summary.prices_saved + '건' : '') + ' · 확인 필요 ' + report.needs_review, {result:summary, result_manifest:setting_('CURRENT_MANIFEST_ID')});
+    + ' · 원장 수정 ' + report.changed_entries
+    + (catalog ? ' · 기준 단가 저장 ' + summary.prices_saved + '건 · AI 원본 재점검 대상 ' : ' · 확인 필요 ')
+    + report.needs_review, {result:summary, result_manifest:setting_('CURRENT_MANIFEST_ID')});
 }
 // Booking observations have their own dated manifest. The Codex receipt always refers to the undated catalog.
 function finishBookingObservation_(monitor, job, id, manifest) {
@@ -1737,11 +1739,20 @@ function sameCatalogLedger_(now, original) {
   if (!original.revision || now.revision !== original.revision || !Array.isArray(now.entries)
       || !Array.isArray(original.entries) || now.entries.length !== original.entries.length) return false;
   const fields = ['company_id','sheet_title','rooms','archived','held','room_authority','rules_revision',
-    'unit_prices','price_amount','price_policy','catalog_review','catalog_prices'];
+    'unit_prices','price_amount','price_policy','catalog_prices'];
+  // The editor's action flag can change when dated room evidence is refreshed.
+  // Authenticate the original catalog result across old and new state projections.
+  const sourceReview = receipt => {
+    if (!receipt) return receipt;
+    const {source_needs_review, user_action_required, ...source} = receipt;
+    if (typeof source_needs_review === 'boolean') source.needs_review = source_needs_review;
+    return source;
+  };
   const previous = new Map(original.entries.map(e => [e.key,e]));
   return now.entries.every(e => {
     const old = previous.get(e.key);
-    return old && fields.every(k => JSON.stringify(e[k]) === JSON.stringify(old[k]));
+    return old && fields.every(k => JSON.stringify(e[k]) === JSON.stringify(old[k])) &&
+      JSON.stringify(sourceReview(e.catalog_review)) === JSON.stringify(sourceReview(old.catalog_review));
   });
 }
 function aiMonitorTick_() {
@@ -1810,7 +1821,7 @@ function aiMonitorTick_() {
     return saveAiMonitor_(monitor,'stale','사이트 목록이나 단가 원장이 변경되어 이전 검토를 종료했습니다.');
   if (!receipt.keys.length) return saveAiMonitor_(monitor, 'completed', 'Codex 검토 완료 · 추가 수정 대상 0개' +
     (monitor.source_catalog ? ' · 기준 단가 ' + monitor.source_catalog.prices_saved + '건 저장' : '') +
-    (monitor.source_issues == null ? '' : ' · 원본 수집 당시 확인 필요 ' + monitor.source_issues + '개 분류'),
+    (monitor.source_issues == null ? '' : (monitor.source_catalog ? ' · 원본 수집 당시 AI 재점검 대상 ' : ' · 원본 수집 당시 확인 필요 ') + monitor.source_issues + '개 분류'),
     {target_count:0, receipt_file:receipt.id});
   const activeKeys = new Set(state.entries.filter(e => !e.archived && !e.held).map(e => e.key));
   if (receipt.keys.some(key => !activeKeys.has(key)))
