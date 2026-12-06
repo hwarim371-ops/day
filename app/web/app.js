@@ -543,7 +543,7 @@ async function refresh(force = false) {
     );
     $("#connection").dataset.status = data.preview ? "preview" : "ok";
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.21.0 · 수집기 " + data.version;
+    $("#version").textContent = "화면 2.22.0 · 수집기 " + data.version;
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -600,7 +600,7 @@ function renderAiMonitor() {
   strip.hidden = !supported || !monitor?.message;
   if (!strip.hidden) {
     const catalog = monitor.schema_type === "catalog";
-    $("#deskAiTitle").textContent = observation ? "AI 자동 수집" : catalog ? "AI 상품·기준가 수집" : "예약 수집 검토";
+    $("#deskAiTitle").textContent = observation ? "AI 자동 수집" : catalog ? "AI 정보 수집" : "예약 수집 검토";
     const cadence = monitor.state === "waiting" && !monitor.scheduled_date ? "요청 확인은 시간당 1회" : "";
     const bookingStatus = observation ? [observation.date, (observation.message || "예약 수집 대기")
       .replace(/^\d{4}-\d{2}-\d{2}\s+/, "")].filter(Boolean).join(" ") : "";
@@ -1349,13 +1349,9 @@ async function startTopCollection(catalog) {
   renderAiMonitor();
   try {
     if (catalog) {
-      if (data.supports_catalog_booking_chain !== true) throw new Error("오늘 예약까지 자동 수집하려면 운영 Apps Script의 Code.gs를 2.21.0으로 배포해 주세요.");
-      const receipt = await api("/api/start", {kind:"catalog",all:true,ai_monitor:true,collect_today_after_catalog:true,revision:data.revision});
-      const input = $("#checkin");
-      input.value = receipt?.booking_date && historyStamp(receipt.booking_date) !== null ? receipt.booking_date : koreaToday();
-      tableSignature = "";
+      await api("/api/start", {kind:"catalog",all:true,ai_monitor:true,revision:data.revision});
       await refresh(true);
-      toast("기준단가 확인 후 오늘 예약을 수집합니다.");
+      toast("상품 소개에서 사이트명·개수·최고가 수집을 시작했습니다.");
     } else {
       const today = koreaToday(), input = $("#checkin");
       if (input.value !== today) {input.value = today; tableSignature = ""; render();}
@@ -1986,7 +1982,7 @@ function reviewSourceUrl(e, day = $("#checkin").value) {
   const checkout = new Date(day + "T00:00:00Z");
   if (!Number.isFinite(checkout.getTime())) return base;
   checkout.setUTCDate(checkout.getUTCDate() + 1);
-  const params = new URLSearchParams({entry: "pll", businessCategory: "camping", level: "top", guest: "1",
+  const params = new URLSearchParams({entry: "pll", businessCategory: "camping", level: "top", guest: "2",
     checkin: day.replaceAll("-", ""), checkout: checkout.toISOString().slice(0, 10).replaceAll("-", "")});
   return `${base}?${params}`;
 }

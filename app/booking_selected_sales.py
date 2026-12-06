@@ -3,20 +3,14 @@ import re
 from collections import Counter
 from datetime import date
 
-from booking_catalog_source import NUMBERED_ALIAS, RATE_PLAN_TITLE, TYPE, UNIT
+from booking_catalog_source import RATE_PLAN_TITLE, TYPE, individually_named
 from booking_pricing import apply_catalog_rates, nightly_price_check
 from booking_schedule import is_whole_zone
 from room_classifier import grouped_room_inventory, item_key, normalize, partition
 from room_stays import (BOOKING_ITEM, BOOKING_CLOSED_LABELS, CONFIRMED_SALE_LABELS, DETAIL_NON_OPERATING,
-                        DETAIL_UNAVAILABLE, NUMBERED_UNIT, WEATHER_CLOSURE, confirmed_sale, dated_item_url, stay_length)
+                        DETAIL_UNAVAILABLE, WEATHER_CLOSURE, confirmed_sale, dated_item_url, stay_length)
 
 
-# Campground cards also use e.g. "*D구역/호수뷰 101*데크", with the pitch number
-# between the named zone and its amenities. A capacity (2인) is not a pitch number.
-ZONE_NUMBER = re.compile(r"[A-Z가-힣]+\s*(?:구역|존)\s*/[^*/\n]*?(?<!\d)\d{1,3}\s*\*", re.I)
-ASSIGNED_UNIT = re.compile(r"(?:^|[\s(\[])[A-Z]\s*[-_]?\d{1,3}\s*(?:카라반|글램핑|사이트|객실|캐빈|캠핑하우스)|"
-                           r"(?:^|[\s(\[])\d{1,3}봉\s*(?=$|[\[(])|"
-                           r"^(?:[A-Z]|[가-힣]{1,8})동(?=\s*(?:$|[\[(]))", re.I)
 PRIVATE_HOUSE = re.compile(r"(?m)^\s*독채\s*[,，]\s*기준\s*\d+\s*인")
 PITCH_SIZE = re.compile(r"\d+(?:\.\d+)?\s*m\s*[x×]\s*\d+(?:\.\d+)?\s*m", re.I)
 # Cards that sell a choice of pitches/units cannot identify which one is booked.
@@ -38,8 +32,7 @@ def individual_unit(card, registered):
         return False
     if normalize(title) not in {normalize(line) for line in text.splitlines()}:
         return False
-    if (card.get("singleUnit") is True or NUMBERED_UNIT.search(title) or UNIT.search(title)
-            or NUMBERED_ALIAS.search(title) or ZONE_NUMBER.search(title) or ASSIGNED_UNIT.search(title)):
+    if card.get("singleUnit") is True or individually_named(title):
         return True
     # A registered named pitch can have a unique product and physical footprint
     # without a numbered name. Don't infer unseen inventory from generic room types.

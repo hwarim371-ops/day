@@ -1,4 +1,4 @@
-"""Collect the undated room catalogue independently of daily sales observations."""
+"""Save room identities and reference rates from the official merchant catalogue."""
 from time import monotonic
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -18,7 +18,7 @@ DEFERRED = {"time_budget": "기준정보 수집 시간 한도 도달 · 이번 �
 def read_catalog(collector, company):
     source = collector.get_base_catalog(company)
     if source.get("verified") is not True:
-        raise ValueError(source.get("reason") or "날짜 없는 예약 상품 목록 미확인")
+        raise ValueError(source.get("reason") or "공식 상품 소개에서 사이트 목록을 확인하지 못함")
     rooms = source["rooms"]
     merchant = source.get("merchant_path")
     unresolved = source.get("unresolved_count", 0)
@@ -28,7 +28,7 @@ def read_catalog(collector, company):
     valid_counts = type(unresolved) is int and unresolved >= 0 and complete == (unresolved == 0)
     if (not (incomplete_list or valid_counts) or not merchant or catalog_merchant(source.get("source_url")) != merchant
             or not (rooms or unresolved)):
-        raise ValueError("날짜 없는 예약 원본 주소 또는 객실 목록 미확인")
+        raise ValueError("상품 소개의 업체 주소 또는 사이트 목록 미확인")
     names = set()
     products = {}
     for raw in rooms:
@@ -43,6 +43,7 @@ def read_catalog(collector, company):
         products[key] = {"item_key": key, "title": title, "min_price": low, "max_price": high, "price_evidence": evidence}
         names.add(normalize(title))
     return {"source_url": source["source_url"], "merchant_path": merchant, "products": products,
+            "showcase_urls": source.get("showcase_urls") or [],
             "inventory_complete": complete, "unresolved_count": unresolved,
             "source_count": None if incomplete_list else len(rooms) + unresolved,
             "reason": source.get("reason") or ""}
@@ -209,7 +210,7 @@ def inspect_category(manager, entry, source, products, matches, extras, patch, c
         reasons.append("등록 객실 없음")
     return {"verified": True, "inventory_verified": inventory_ok, "needs_review": not inventory_ok or bool(reasons),
             "reason": " · ".join(reasons) or "객실 목록 및 1실 기준단가 확인",
-            "checked_at": checked_at, "source_url": source["source_url"],
+            "checked_at": checked_at, "source_url": source["source_url"], "showcase_urls": source["showcase_urls"],
             "source_count": source["source_count"], "source_inventory_complete": complete,
             "unresolved_count": source["unresolved_count"], "registered_count": len(entry.rooms), "matched_count": len(matches),
             "priced_count": priced, "rooms": rooms}, changed, saved

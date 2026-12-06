@@ -1,21 +1,59 @@
 "use strict";
-function deskVenueUrl(entries, checkin) {
-  const place = entries[0]?.company_id;
-  if (!/^\d+$/.test(String(place)) || entries.some(entry => entry.company_id !== place)) return "";
-  const merchants = new Set();
+const deskVenueMerchants = new WeakMap();
+function deskMerchantByPlace(entries) {
+  if (deskVenueMerchants.has(entries)) return deskVenueMerchants.get(entries);
+  const paths = new Map(), owners = new Map();
   for (const entry of entries) {
+    if (entry.archived || !/^\d+$/.test(String(entry.company_id))) continue;
+    const merchants = paths.get(entry.company_id) || new Set();
+    paths.set(entry.company_id,merchants);
+    const review = entry.catalog_review;
+    if (review?.verified === true) {
+      const source = /^https:\/\/(?:m\.)?booking\.naver\.com(\/booking\/\d+\/bizes\/\d+)(?:\/items)?\/?(?:\?[^#]*)?$/.exec(review.source_url || "");
+      if (source) merchants.add(source[1]);
+    }
     for (const proof of Object.values(entry.catalog_match?.rooms || {})) {
       if (!proof?.source_checked_at || historyStamp(proof.checkin) === null) continue;
       const path = /^product:(\/booking\/\d+\/bizes\/\d+)\/items\/\d+$/.exec(proof.item_key);
       if (path) merchants.add(path[1]);
     }
+    const result = entry.result, sales = result?.selected_day_sales;
+    if (Array.isArray(sales?.rooms) && result.date === sales.date && result.checked_at && !result.superseded && !result.stale
+        && !result.parser_stale_only && !entry.changed && !entry.pending_collection) {
+      const start = historyStamp(sales.date);
+      if (start !== null) {
+        const next = new Date(start + 86400000).toISOString().slice(0,10);
+        for (const room of sales.rooms) {
+          if (datedBookingItem(room.source_url,sales.date,next) !== room.item_key) continue;
+          const path = /^product:(\/booking\/\d+\/bizes\/\d+)\/items\/\d+$/.exec(room.item_key);
+          if (path) merchants.add(path[1]);
+        }
+      }
+    }
   }
-  if (merchants.size !== 1) return reviewSourceUrl(entries[0], checkin);
-  const url = new URL("https:\x2f\x2fm.booking.naver.com" + [...merchants][0]);
+  for (const [place, merchants] of paths) {
+    for (const path of merchants) owners.set(path,owners.has(path) ? null : place);
+  }
+  const unique = new Map();
+  for (const [path,place] of owners) {
+    if (place && paths.get(place).size === 1) unique.set(place,path);
+  }
+  deskVenueMerchants.set(entries,unique);
+  return unique;
+}
+
+function deskVenueUrl(entries, checkin, catalog = false) {
+  const place = entries[0]?.company_id;
+  if (!/^\d+$/.test(String(place)) || entries.some(entry => entry.company_id !== place)) return "";
+  const ledger = typeof data !== "undefined" && Array.isArray(data?.entries) ? data.entries : entries;
+  const merchant = deskMerchantByPlace(ledger).get(place);
+  if (!merchant) return catalog ? "" : reviewSourceUrl(entries[0], checkin);
+  const url = new URL("https:\x2f\x2fm.booking.naver.com" + merchant + (catalog ? "" : "/items"));
   const start = historyStamp(checkin);
   if (start !== null) {
     url.searchParams.set("startDate", checkin);
     url.searchParams.set("endDate", new Date(start + 86400000).toISOString().slice(0, 10));
+    if (!catalog) url.searchParams.set("guests", "2");
   }
   return url.href;
 }

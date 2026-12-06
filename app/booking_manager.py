@@ -51,7 +51,7 @@ from booking_schedule import dated_zone_offers
 from booking_selected_sales import selected_day_sales
 from booking_business import POLICY, assess, desk_history, expected_room_count, valid_counts, valid_day, history_review_marker, recover_history_reviews, reviewed_histories, unique_dated_entries
 
-VERSION = "2.21.0"
+VERSION = "2.22.0"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -1010,6 +1010,7 @@ class Manager:
                 configure = getattr(collector, "configure_stays", None)
                 if configure:
                     bindings = {}
+                    catalog_item_sources = {}
                     for entry in self.store.entries()[0]:
                         if entry_key(entry) in self.store.meta["archived"]:
                             continue
@@ -1017,6 +1018,10 @@ class Manager:
                         records = bindings.setdefault(entry.company_id, {})
                         for identity in existing.values():
                             records.setdefault(identity, [])
+                        source_ids = catalog_item_sources.setdefault(entry.company_id, set())
+                        for proof in self.data["catalog_unit_bindings"].get(entry_key(entry), {}).values():
+                            if proof.get("checked_at") and proof.get("item_key"):
+                                source_ids.add(proof["item_key"])
                         aliases = self.matching_aliases(entry)
                         for name in entry.rooms:
                             identity = aliases.get(normalize(name))
@@ -1024,7 +1029,8 @@ class Manager:
                                 identity = identity.get("itemKey")
                             if identity:
                                 records.setdefault(identity, []).append(name)
-                    configure(previous_catalogs, {e.company_id: self.rules(e.company_id) for e in entries}, bindings)
+                    configure(previous_catalogs, {e.company_id: self.rules(e.company_id) for e in entries}, bindings,
+                              catalog_item_sources=catalog_item_sources)
                 for e, reviewing in self._review_queue(entries, processed, reviews is not None):
                     if self.stop.is_set():
                         break

@@ -51,8 +51,8 @@
           <label class="date-field"><i data-lucide="calendar-days"></i>
             <input id="checkin" type="date" aria-label="체크인 날짜" /></label>
           <button id="stop" class="danger hidden"><i data-lucide="square"></i>중지</button>
-          <button id="collectAll" title="한국시간 오늘의 예약 현황을 전체 수집합니다"><i data-lucide="refresh-cw"></i><span class="desk-collect-caption">전체 수집<small>오늘 예약</small></span></button>
-          <button id="deskAiCollect" class="primary" hidden title="사이트별 기준단가를 확인한 뒤 오늘 예약 가능·예약마감이 확인된 자리를 집계합니다"><i data-lucide="scan-eye"></i><span class="desk-collect-caption">AI 자동 수집<small>단가·오늘 예약</small></span></button>
+          <button id="collectAll" title="당일 예약 목록의 사이트명과 마감 상태를 원장과 대조합니다"><i data-lucide="refresh-cw"></i><span class="desk-collect-caption">전체 수집<small>오늘 예약</small></span></button>
+          <button id="deskAiCollect" class="primary" hidden title="상품 소개에서 사이트명·개수·사이트별 최고가를 수집합니다"><i data-lucide="scan-eye"></i><span class="desk-collect-caption">AI 정보 수집<small>사이트·최고가</small></span></button>
         </div>
       </header>
       <span id="changeCount" hidden></span>
@@ -85,7 +85,7 @@
         <div id="jobAlert" class="job-alert hidden" role="alert"><p id="jobAlertMessage"></p><div id="jobStartupRecovery" class="hidden"><p>객실 수집 전에 실행이 중단됐습니다. 마지막 저장 자료를 유지하고 있습니다.</p><button id="reviewStartupRetry">점검 대상 보기</button><small>대상과 날짜를 확인한 뒤 다시 수집하세요.</small></div></div>
         <section id="deskView" class="view" aria-label="예약 운영 현황">
           <div id="deskAiStatus" class="desk-ai-status" role="status" hidden>
-            <i data-lucide="scan-eye"></i><strong id="deskAiTitle">AI 자동 수집</strong><span id="deskAiMessage"></span>
+            <i data-lucide="scan-eye"></i><strong id="deskAiTitle">AI 정보 수집</strong><span id="deskAiMessage"></span>
             <a id="deskAiReceipt" class="text-link" target="_blank" rel="noopener noreferrer" hidden>저장 기록 열기</a>
             <button type="button" id="deskAiHistory" class="text-button">수집 기록</button>
           </div>

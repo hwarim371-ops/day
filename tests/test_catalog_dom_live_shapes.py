@@ -66,6 +66,19 @@ class MerchantCatalogCards(unittest.TestCase):
         with_stock = self.snapshot(pitch.replace("별점", "<span>예약마감</span>별점"))
         self.assertIn("마감", with_stock["catalogDateReason"])
 
+    def test_separate_booking_panel_can_show_dates_on_the_merchant_introduction(self):
+        pitch = item(101, "*A구역/강자갈 2*울타리/애견O", "60,000 ~ 70,000원", "기준4인(최대 5인), 사이트(9m x 10m, 데크)")
+        dates = '<button>12.06 ~ 12.07 1박</button>'
+        target = f'<a href="{ORIGIN}/items?guests=2&startDate=2026-12-06&endDate=2026-12-07">예약하기</a>'
+        panel = '<header>'+dates+target+'</header>'
+        data = self.snapshot(pitch, panel)
+        self.assertFalse(data["catalogUndated"])
+        self.assertTrue(data["catalogShowcase"])
+        for rooms, controls in [(pitch,dates), (pitch,'<header>'+dates+'</header>'),
+                                (pitch.replace("별점", "<span>마감</span>별점"),panel),
+                                (pitch,panel+'<button role="tab" aria-selected="true">재고 있음</button>')]:
+            self.assertFalse(self.snapshot(rooms,controls)["catalogShowcase"])
+
     def test_unrelated_more_button_and_loading_are_distinct_from_an_inventory_page(self):
         glamping = item(103, "클라우드_가온3", "79,000원", "글램핑, 기준 2인 (최대 3인)<br>최소 1박")
         regular = self.snapshot(glamping, '<section><h2>이용안내</h2><button>더보기</button></section>')

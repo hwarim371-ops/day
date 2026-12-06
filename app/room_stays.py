@@ -10,6 +10,7 @@ from room_classifier import classify, grouped_room_inventory, item_key, normaliz
 STAY_TAG = re.compile(r"[\[(]\s*(\d+)\s*박(?:\s*전용)?\s*[\])]")
 NUMBERED_UNIT = re.compile(r"(?:사이트|객실|글램핑|카라반|캐빈)\s*[-_]?\s*\d+|[a-z가-힣]+[-_]\d+|\d+\s*(?:번|호|동)", re.I)
 MAX_NIGHTS = 7
+BOOKING_LIST = re.compile(r"(/booking/\d+/bizes/\d+)(/items)?/?")
 BOOKING_ITEM = re.compile(r"product:(/booking/\d+/bizes/\d+)/items/\d+")
 BOOKING_CLOSED_LABELS = {"마감", "예약마감"}
 CONFIRMED_SALE_LABELS = {"예매완료", "예약완료", "판매완료", "매진"}
@@ -106,12 +107,17 @@ def required_stays(cards, rules=None):
 def verified_dates(snapshot, checkin, nights):
     checkout = checkin + timedelta(days=nights)
     parsed = urlparse(snapshot.get("url", ""))
-    query = parse_qs(parsed.query)
-    if (parsed.scheme == "https" and parsed.netloc in {"m.booking.naver.com", "booking.naver.com"}
-            and re.fullmatch(r"/booking/\d+/bizes/\d+/?", parsed.path)):
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    if parsed.scheme == "https" and parsed.netloc in {"m.booking.naver.com", "booking.naver.com"}:
+        listing = BOOKING_LIST.fullmatch(parsed.path)
+        if (not listing or not listing[2] or query.get("guests") != ["2"]
+                or query.keys() - {"startDate", "endDate", "guests", "area", "lang", "theme", "entry"}):
+            return False
         start, end = query.get("startDate"), query.get("endDate")
         expected = [checkin.isoformat()], [checkout.isoformat()]
     else:
+        if query.get("guest", ["2"]) != ["2"]:
+            return False
         start, end = query.get("checkin"), query.get("checkout")
         expected = [checkin.strftime("%Y%m%d")], [checkout.strftime("%Y%m%d")]
     if (start, end) != expected:

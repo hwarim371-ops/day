@@ -305,18 +305,22 @@ class StayUnits(unittest.TestCase):
                  "itemKey": "product:/accommodation/1038800159/room/0", "itemUrl": intro_url,
                  "availabilityEvidence": True}
         cases = [
-            (view([intro], roomEvidenceFiltered=True), "네이버 소개·후기 화면 · 예약 상품 미확인"),
-            (view([], roomEvidenceFiltered=True), "네이버 판매 상품 목록 미확인"),
+            (view([intro], roomEvidenceFiltered=True), "네이버 소개·후기 화면 · 예약 상품 미확인", True),
+            (view([], roomEvidenceFiltered=True), "네이버 판매 상품 목록 미확인", True),
             (view([product()], roomEvidenceFiltered=True, url="https://example.invalid/booking"),
-             "네이버 예약 목록 대신 외부 페이지 연결 · 예약 재고 미확인"),
+             "네이버 예약 목록 대신 외부 페이지 연결 · 예약 재고 미확인", False),
         ]
         entry = core.DbEntry(2, "1038800159", "camp", "camp", "80000", [intro["title"]])
-        for snapshot, reason in cases:
+        for snapshot, reason, visit_own_booking_tab in cases:
             with self.subTest(reason=reason):
                 collector = core.BrowserCollector(DAY, WORDS, False, 25, lambda _: None)
                 with patch.object(collector, "_read_snapshot", return_value=snapshot) as read:
                     url, checked = collector.get_snapshot(entry.company_id)
-                read.assert_called_once()
+                expected = [core.build_naver_room_url(entry.company_id, DAY)]
+                if visit_own_booking_tab:
+                    expected.append("https://m.place.naver.com/accommodation/1038800159/booking"
+                                    "?guest=2&businessCategory=camping&checkin=20261117&checkout=20261118")
+                self.assertEqual([call.args[0] for call in read.call_args_list], expected)
                 result = core.analyze_entry_snapshot(entry, checked, WORDS, "matched", url)
                 self.assertEqual((result.occupancy_evidence, result.matched_count, result.status), ("unknown", 0, reason))
                 self.assertEqual(result.missing_rooms, entry.rooms)

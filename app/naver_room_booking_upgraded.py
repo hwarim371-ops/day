@@ -23,7 +23,7 @@ from booking_business import percent_number_format
 from booking_detail import DetailReader
 from booking_pricing import nightly_exact
 from room_classifier import filtered_snapshot, grouped_room_inventory, item_key, non_booking_card, partition
-from room_stays import BOOKING_CLOSED_LABELS, BOOKING_ITEM, CONFIRMED_SALE_LABELS, MAX_NIGHTS, apply_detail_availability, combine_stays, confirmed_sale, dated_item_url, required_stays, snapshot_occupancy_evidence, unit_title, verified_dates
+from room_stays import BOOKING_CLOSED_LABELS, BOOKING_ITEM, BOOKING_LIST, CONFIRMED_SALE_LABELS, MAX_NIGHTS, apply_detail_availability, combine_stays, confirmed_sale, dated_item_url, required_stays, snapshot_occupancy_evidence, unit_title, verified_dates
 
 
 APP_TITLE = "네이버 객실 예약현황 자동화 Upgrade"
@@ -878,7 +878,7 @@ def build_naver_room_url(company_id: str, checkin: date, nights: int = 1) -> str
     checkout = checkin + timedelta(days=nights)
     return (
         f"https://m.place.naver.com/accommodation/{company_id}/room"
-        f"?entry=pll&businessCategory=camping&level=top&guest=1"
+        f"?entry=pll&businessCategory=camping&level=top&guest=2"
         f"&checkin={checkin.strftime('%Y%m%d')}"
         f"&checkout={checkout.strftime('%Y%m%d')}"
     )
@@ -1057,9 +1057,17 @@ EXTRACT_SCRIPT = r"""
   const hasStatus = (key) => statusKeys.some((status) => key.includes(status));
   const pickTitle = (el, fallbackText, productLinks) => {
     const productImage = productLinks.map(link => link.querySelector("img[alt]")).find(img => img?.alt.trim());
-    if (productImage && productImage.alt.trim()) return productImage.alt.trim();
+    if (productImage && !/^(?:(?:대표|객실|사이트|상품)\s*)?(?:이미지|사진)(?:\s*\d+)?$/i.test(productImage.alt.trim())) return productImage.alt.trim();
     const named = el.querySelector('span.fjSjb');
     if (named && textOf(named).trim()) return textOf(named).trim();
+    if (merchantItems) {
+      const heading = el.querySelector("[data-product-title],[class*='productname' i],[class*='item_title' i],h2,h3");
+      if (heading && isVisible(heading) && textOf(heading)) return textOf(heading).split("\n")[0].trim();
+      const lines = productLinks.map(textOf).concat(fallbackText).flatMap(t => t.split("\n")).map(t => t.trim());
+      const name = lines.find(t => t && !roomStatusKeys.has(normalize(t)) &&
+        !/^(?:예약가능|예약하기|판매중지|예약불가|휴무|휴장|네이버페이|Npay|별점|리뷰|기준\s*\d+인|\d[\d,.\s~～–원-]*원|\d\.\d+)$/.test(normalize(t)));
+      if (name) return name;
+    }
     const selectors = [
       "span.fjSjb",
       "strong",
@@ -1095,7 +1103,23 @@ EXTRACT_SCRIPT = r"""
     return !!roomLink || capacity || (!!roomTitle && hasStatus(normalize(text)));
   };
 
-  const elements = Array.from(document.querySelectorAll("li, article, [role='listitem']"));
+  const elements = new Set(document.querySelectorAll("li, article, [role='listitem']"));
+  const merchantItems = /^\/booking\/\d+\/bizes\/\d+\/items\/?$/.test(location.pathname);
+  const itemSelector = 'a[href*="/bizes/"][href*="/items/"]';
+  if (merchantItems) {
+    // Some mobile inventory cards use a block link or div instead of a list item.
+    for (const a of document.querySelectorAll(itemSelector)) {
+      if (a.closest("li,article,[role=listitem]") || !isVisible(a) || unrelated(a)) continue;
+      let card = a;
+      for (let p = a.parentElement; p && !p.matches("main,body,html,section,ul,ol,[role=list]"); p = p.parentElement) {
+        if (unrelated(p) || textOf(p).length > 1800 ||
+            Array.from(p.querySelectorAll(itemSelector)).some(link => new URL(link.href).pathname !== new URL(a.href).pathname)) break;
+        card = p;
+        if (p.matches("[data-item-id],[data-product-id],[class*='item_card' i],[class*='productcard' i]")) break;
+      }
+      elements.add(card);
+    }
+  }
 
   for (const el of elements) {
     if (!isVisible(el)) continue;
@@ -1107,10 +1131,10 @@ EXTRACT_SCRIPT = r"""
     if (seen.has(key)) continue;
     seen.add(key);
 
-    if (el.matches("div.place_section_content > div > ul > li, li, article, [role='listitem']") && roomEvidence(el, text)) {
+    if (roomEvidence(el, text) || (merchantItems && el.matches(itemSelector))) {
       const nested = Array.from(el.querySelectorAll("li,article,[role='listitem']"));
       if (nested.some(child => child.querySelector("strong,b,h2,h3,span.fjSjb") && roomEvidence(child,textOf(child)))) continue;
-      const links = Array.from(el.querySelectorAll("a[href*='/bizes/'][href*='/items/'],a[href*='/room/']"));
+      const links = el.matches(itemSelector) ? [el] : Array.from(el.querySelectorAll("a[href*='/bizes/'][href*='/items/'],a[href*='/room/']"));
       const bookingLinks = links.filter(link => {
         const url = new URL(link.href);
         return /^(?:(?:m\.)?booking|(?:m\.)?place)\.naver\.com$/.test(url.hostname)
@@ -1152,11 +1176,13 @@ EXTRACT_SCRIPT = r"""
           itemKey: productKey,
           itemUrl: productLinks[0] ? productLinks[0].href : '',
           unitEvidence: true,
-          overnightEvidence: /최소\s*\d+\s*박|\d+\s*박|침실|침대|캠핑사이트|파쇄석|일반노지|글램핑|카라반|일반객실|독채|온돌룸/.test(text),
+          overnightEvidence: /최소\s*\d+\s*박|\d+\s*박|침실|침대|캠핑사이트|파쇄석|일반노지|글램핑|카라반|일반객실|독채|온돌룸/.test(text) ||
+            (merchantItems && /^\/booking\/3\//.test(location.pathname) && /기준\s*\d+\s*인/.test(text) &&
+             /사이트\s*\([^)]*\d+(?:\.\d+)?\s*m\s*[x×]\s*\d+(?:\.\d+)?\s*m/i.test(text)),
           priceAmount: prices.length === 1 ? prices[0] : null,
           statusLabels: [...new Set(statuses)],
           availabilityState: notOperating ? "not_operating" : explicitlyOpen && statuses.length ? "unknown" : undefined,
-          availabilityEvidence: !notOperating && !statuses.length && (explicitlyOpen || hasPrice),
+          availabilityEvidence: !notOperating && !statuses.length && (explicitlyOpen || (merchantItems ? prices.length === 1 : hasPrice)),
           explicitBookingOpen: explicitlyOpen,
           bookingDisabled,
           title,
@@ -1260,8 +1286,10 @@ def source_route(url, company_id, merchants):
         match = PLACE_TAB.fullmatch(path)
         if match and match[1] == company_id:
             return match[2] or "home"
-    if parsed.netloc in {"m.booking.naver.com", "booking.naver.com"} and path in merchants:
-        return "storefront"
+    if parsed.netloc in {"m.booking.naver.com", "booking.naver.com"}:
+        listing = BOOKING_LIST.fullmatch(path)
+        if listing and listing[1] in merchants:
+            return "storefront"
     return None
 
 
@@ -1269,9 +1297,11 @@ def dated_listing_url(url, route, checkin, nights):
     parsed = urlsplit(url)
     checkout = checkin + timedelta(days=nights)
     if route == "storefront":
-        dates = {"startDate": checkin.isoformat(), "endDate": checkout.isoformat()}
+        merchant = BOOKING_LIST.fullmatch(parsed.path)[1]
+        parsed = parsed._replace(path=merchant + "/items")
+        dates = {"endDate": checkout.isoformat(), "guests": 2, "startDate": checkin.isoformat()}
     else:
-        dates = {"guest": 1, "businessCategory": "camping",
+        dates = {"guest": 2, "businessCategory": "camping",
                  "checkin": checkin.strftime("%Y%m%d"), "checkout": checkout.strftime("%Y%m%d")}
     return parsed._replace(query=urlencode(dates), fragment="").geturl()
 
@@ -1286,7 +1316,7 @@ def linked_place_ids(snapshot):
     return places
 
 
-def dated_sale_listing(snapshot, company_id, merchants, checkin, nights, bound_items, published):
+def dated_sale_listing(snapshot, company_id, merchants, checkin, nights, bound_items, published, shared=()):
     route = source_route(snapshot.get("url", ""), company_id, merchants)
     if route not in {"room", "booking", "storefront"} or snapshot_occupancy_evidence(snapshot, checkin, nights)[0] != "verified":
         return False
@@ -1300,11 +1330,14 @@ def dated_sale_listing(snapshot, company_id, merchants, checkin, nights, bound_i
         params = parse_qs(link.query)
         if (not match or link.scheme != "https" or link.netloc not in {"m.booking.naver.com", "booking.naver.com",
                 "m.place.naver.com", "place.naver.com"} or "product:" + link.path != item_key(card)
-                or params.get("startDate") != [checkin.isoformat()] or params.get("endDate") != [checkout.isoformat()]):
+                or params.get("startDate") != [checkin.isoformat()] or params.get("endDate") != [checkout.isoformat()]
+                or params.get("guests", ["2"]) != ["2"]):
             return False
         businesses.add(match[1])
+    if businesses.intersection(shared):
+        return False
     if route == "storefront":
-        path = urlsplit(snapshot["url"]).path.rstrip("/")
+        path = BOOKING_LIST.fullmatch(urlsplit(snapshot["url"]).path)[1]
         place_ids = linked_place_ids(snapshot)
         same_place = place_ids == {company_id}
         if place_ids and not same_place:
@@ -1377,14 +1410,16 @@ class BrowserCollector:
         self._known_catalogs = {}
         self._bound_items = {}
         self._shared_businesses = set()
+        self._catalog_item_sources = {}
         self._alternate_seconds = 150.0
         self._room_rules = {}
         self._reviewing = False
 
-    def configure_stays(self, catalogs, rules, bindings=None):
+    def configure_stays(self, catalogs, rules, bindings=None, catalog_item_sources=None):
         self._known_catalogs = catalogs
         self._room_rules = rules
         self._bound_items = bindings or {}
+        self._catalog_item_sources = catalog_item_sources or {}
         owners = {}
         for company, records in self._bound_items.items():
             for identity in records:
@@ -1551,59 +1586,177 @@ class BrowserCollector:
             if self._playwright:
                 self._playwright.stop()
 
-    def _read_dated_listing(self, company_id, nights):
-        primary = build_naver_room_url(company_id, self.checkin, nights)
-        snapshot = self._read_snapshot(primary)
-        issue = booking_listing_issue(snapshot, primary)
-        bound_items = self._bound_items.get(company_id, set())
-        known_merchants = {match[1] for key in bound_items if (match := BOOKING_ITEM.fullmatch(key))}
-        if not issue and snapshot.get("roomEvidenceFiltered"):
-            evidence, reason = snapshot_occupancy_evidence(snapshot, self.checkin, nights)
-            if evidence == "unknown" and reason != "예약 접수기간 미확인":
-                issue = reason
-            elif evidence == "verified" and not dated_sale_listing(snapshot, company_id, known_merchants, self.checkin, nights, bound_items, set()):
-                issue = "조회일·업체와 일치하는 예약 상품 미확인"
-        if not issue:
-            return primary, snapshot
+    def _read_sale_page(self, url, nights, **kwargs):
+        page = self._read_snapshot(url, **kwargs)
+        listing = BOOKING_LIST.fullmatch(urlsplit(page.get("url", "")).path)
+        if not listing or not listing[2] or not verified_dates(page, self.checkin, nights):
+            return page
+        # A relative product link may omit the selection visible above the card.
+        # Preserve the actual link and only carry the verified stay to an
+        # otherwise unfiltered product link belonging to this very merchant.
+        for card in page.get("roomCards", []):
+            link = urlsplit(card.get("itemUrl") or "")
+            item = BOOKING_ITEM.fullmatch(item_key(card))
+            params = parse_qs(link.query, keep_blank_values=True)
+            if (item and item[1] == listing[1] and link.scheme == "https" and link.netloc in {"booking.naver.com", "m.booking.naver.com"}
+                    and "product:" + link.path == item_key(card) and params.keys() <= {"lang","area","theme","tab"}
+                    and not link.fragment):
+                card["listingItemUrl"] = card["itemUrl"]
+                params.update(startDate=[self.checkin.isoformat()], endDate=[(self.checkin + timedelta(days=nights)).isoformat()],
+                              guests=["2"])
+                card["itemUrl"] = link._replace(query=urlencode(params, doseq=True)).geturl()
+        return page
 
+    def _place_sale_fallback(self, page):
+        # If the merchant list was unavailable, a price on a Place preview
+        # alone cannot establish that an individual site is open.
+        for card in page.get("roomCards", []):
+            if (card.get("availabilityEvidence") and not card.get("explicitBookingOpen")
+                    and not any(normalize_name(label) == "예약가능" for label in card.get("statusLabels", []))):
+                card.update(availabilityEvidence=False, availabilityState="unknown")
+        return page
+
+    def _read_alternate_listing(self, url, nights, attempted):
+        if url in attempted or len(attempted) >= 4 or self._alternate_seconds < 4:
+            return None
+        attempted.add(url)
+        started = time.monotonic()
+        try:
+            return self._read_sale_page(url, nights, deadline=started + min(18, self._alternate_seconds))
+        except (TimeoutError, self._timeout_error):
+            return None
+        finally:
+            self._alternate_seconds -= time.monotonic() - started
+
+    def _read_dated_listing(self, company_id, nights):
+        bound_items = self._bound_items.get(company_id, {})
+        known_merchants = {m[1] for key in bound_items if (m := BOOKING_ITEM.fullmatch(key))}
+        saved = self._known_catalogs.get(company_id, {}).get("snapshot", {})
+        trusted_ids = set(self._catalog_item_sources.get(company_id, ())).intersection(bound_items)
+        if saved.get("strictRoomCards") is True and saved.get("listingStable") is True and saved.get("occupancy_evidence") == "verified":
+            for card in saved.get("roomCards") or []:
+                key = item_key(card)
+                item_url = urlsplit(card.get("itemUrl") or "")
+                if (key in bound_items and item_url.scheme == "https" and item_url.netloc in {"booking.naver.com", "m.booking.naver.com"}
+                        and "product:" + item_url.path == key):
+                    trusted_ids.add(key)
+
+        # Prefer the merchant's sales list. Previously proven product IDs bind
+        # the company only if the same items are still present on this dated page.
+        attempted = set()
+        direct_page = None
+        if len(known_merchants) == 1 and trusted_ids and not known_merchants & self._shared_businesses:
+            merchant = next(iter(known_merchants))
+            direct = dated_listing_url("https://m.booking.naver.com" + merchant, "storefront", self.checkin, nights)
+            attempted.add(direct)
+            try:
+                direct_page = self._read_sale_page(direct, nights)
+            except (TimeoutError, self._timeout_error):
+                pass
+            if (direct_page and source_route(direct_page.get("url", ""), company_id, known_merchants) == "storefront"
+                    and verified_dates(direct_page, self.checkin, nights) and not linked_place_ids(direct_page) - {company_id}):
+                if direct_page.get("availabilityNotice") in {"closed", "cutoff"}:
+                    return direct_page["url"], direct_page
+                if (dated_sale_listing(direct_page, company_id, known_merchants, self.checkin, nights, trusted_ids, known_merchants, self._shared_businesses)
+                        and any(item_key(card) in trusted_ids for card in direct_page["roomCards"])):
+                    return direct_page["url"], direct_page
+
+        tried_merchant = bool(attempted)
+        primary = build_naver_room_url(company_id, self.checkin, nights)
+        snapshot = self._read_sale_page(primary, nights)
+        issue = booking_listing_issue(snapshot, primary)
         final_url = snapshot.get("url", "")
         route = source_route(final_url, company_id, known_merchants)
         advertised = snapshot.get("bookingListingLinks", []) if route in {"room", "booking", "home"} else []
         published = set()
         for link in advertised:
             dest = urlsplit(link)
-            if (dest.scheme == "https" and dest.netloc in {"m.booking.naver.com", "booking.naver.com"}
-                    and re.fullmatch(r"/booking/\d+/bizes/\d+/?", dest.path)):
-                published.add(dest.path.rstrip("/"))
-        merchants = known_merchants | published
-        if dated_sale_listing(snapshot, company_id, merchants, self.checkin, nights, bound_items, published):
+            listing = BOOKING_LIST.fullmatch(dest.path)
+            if dest.scheme == "https" and dest.netloc in {"m.booking.naver.com", "booking.naver.com"} and listing:
+                published.add(listing[1])
+        merchants = (known_merchants | published) - self._shared_businesses
+        if not issue and snapshot.get("roomEvidenceFiltered"):
+            evidence, reason = snapshot_occupancy_evidence(snapshot, self.checkin, nights)
+            if evidence == "unknown" and reason != "예약 접수기간 미확인":
+                issue = reason
+            elif evidence == "verified" and not dated_sale_listing(snapshot, company_id, known_merchants, self.checkin, nights, bound_items, set(), self._shared_businesses):
+                issue = "조회일·업체와 일치하는 예약 상품 미확인"
+            elif evidence != "verified":
+                return primary, snapshot
+        if not issue and not advertised:
+            return primary, self._place_sale_fallback(snapshot) if tried_merchant else snapshot
+
+        if issue and dated_sale_listing(snapshot, company_id, merchants, self.checkin, nights, bound_items, published, self._shared_businesses):
+            if tried_merchant and route in {"room", "booking"}:
+                snapshot = self._place_sale_fallback(snapshot)
             return final_url, {**snapshot, "publishedBookingMerchants": sorted(published)}
         if route:
-            links = ([final_url] if route != "home" else []) + advertised
-            if len(known_merchants) == 1:
+            attempted.add(primary)
+            no_product = not any(BOOKING_ITEM.fullmatch(item_key(card)) for card in snapshot.get("roomCards", []))
+            if (issue and route in {"room", "home", "booking"} and not advertised and no_product
+                    and not snapshot.get("availabilityNotice") and not linked_place_ids(snapshot) - {company_id}):
+                # A Place home/room page can omit all booking links. Only ask the
+                # same Place's official booking tab for its current sales link.
+                from booking_catalog_source import _place_merchants
+                own_tab = dated_listing_url("https://m.place.naver.com/accommodation/" + company_id + "/booking",
+                                            "booking", self.checkin, nights)
+                tab = self._read_alternate_listing(own_tab, nights, attempted)
+                if tab is not None:
+                    dest = urlsplit(tab.get("url", ""))
+                    listing = BOOKING_LIST.fullmatch(dest.path)
+                    linked = linked_place_ids(tab)
+                    if linked - {company_id}:
+                        return primary, {**snapshot, "occupancy_evidence": "unknown", "occupancy_issue": "다른 플레이스의 예약 탭 연결"}
+                    if source_route(tab.get("url",""), company_id, set()) in {"room", "booking", "home"}:
+                        discovered = _place_merchants(tab, company_id)
+                    elif (dest.scheme == "https" and dest.netloc in {"m.booking.naver.com", "booking.naver.com"}
+                            and listing and (listing[1] in known_merchants or linked == {company_id})):
+                        discovered = {listing[1]}
+                    else:
+                        return primary, {**snapshot, "occupancy_evidence": "unknown", "occupancy_issue": "공식 예약 탭의 업체 연결 미확인"}
+                    if len(discovered) == 1 and not discovered & self._shared_businesses:
+                        published = discovered
+                        merchants = discovered
+                        if (source_route(tab["url"], company_id, merchants) == "storefront"
+                                and dated_sale_listing(tab, company_id, merchants, self.checkin, nights, bound_items, published, self._shared_businesses)):
+                            return tab["url"], {**tab, "publishedBookingMerchants": sorted(published)}
+                        advertised = ["https://m.booking.naver.com" + next(iter(discovered))]
+                        # A redirect already served this exact selection. Never
+                        # re-read the same rejected page under another alias.
+                        if tab["url"] == dated_listing_url(advertised[0], "storefront", self.checkin, nights):
+                            attempted.add(tab["url"])
+                    elif discovered:
+                        return primary, {**snapshot, "occupancy_evidence": "unknown", "occupancy_issue": "여러 업체에 걸친 예약 목록"}
+
+            # A fresh Place link can confirm a listing we already read when
+            # all the historical product IDs have changed.
+            if (published and direct_page and source_route(direct_page.get("url", ""), company_id, published) == "storefront"
+                    and dated_sale_listing(direct_page, company_id, merchants, self.checkin, nights, bound_items, published, self._shared_businesses)):
+                return direct_page["url"], {**direct_page, "publishedBookingMerchants": sorted(published)}
+
+            # The dedicated booking inventory precedes other Place tabs.
+            links = sorted(advertised, key=lambda link: source_route(link, company_id, merchants) != "storefront")
+            if route != "home":
+                links.append(final_url)
+            if len(known_merchants) == 1 and (not published or known_merchants == published):
                 links.append("https://m.booking.naver.com" + next(iter(known_merchants)))
-            seen = {(urlsplit(primary).netloc, urlsplit(primary).path.rstrip("/"))}
             for link in links:
                 candidate_type = source_route(link, company_id, merchants)
-                candidate = urlsplit(link)
-                identity = candidate.netloc, candidate.path.rstrip("/")
-                if candidate_type not in {"room", "booking", "storefront"} or identity in seen:
+                if candidate_type not in {"room", "booking", "storefront"}:
                     continue
-                if len(seen) >= 4 or self._alternate_seconds < 4:
-                    break
-                seen.add(identity)
                 requested = dated_listing_url(link, candidate_type, self.checkin, nights)
-                started = time.monotonic()
-                try:
-                    alternate = self._read_snapshot(requested, deadline=started + min(18, self._alternate_seconds))
-                except (TimeoutError, self._timeout_error):
+                if candidate_type != "storefront" and urlsplit(requested).path == urlsplit(primary).path:
                     continue
-                finally:
-                    self._alternate_seconds -= time.monotonic() - started
-                if not dated_sale_listing(alternate, company_id, merchants, self.checkin, nights, bound_items, published):
+                tried_merchant |= candidate_type == "storefront"
+                alternate = self._read_alternate_listing(requested, nights, attempted)
+                if alternate is None or not dated_sale_listing(alternate, company_id, merchants, self.checkin, nights, bound_items, published, self._shared_businesses):
                     continue
-                self.progress(f"{company_id}: 연결된 예약 탭에서 조회 날짜·판매 상품 확인")
+                self.progress(f"{company_id}: 연결된 예약 목록에서 조회 날짜·판매 상품 확인")
+                if tried_merchant and candidate_type != "storefront":
+                    alternate = self._place_sale_fallback(alternate)
                 return alternate["url"], {**alternate, "publishedBookingMerchants": sorted(published)}
+        if not issue:
+            return primary, self._place_sale_fallback(snapshot) if tried_merchant else snapshot
         return primary, {**snapshot, "occupancy_evidence": "unknown", "occupancy_issue": issue}
 
     def get_base_catalog(self, company_id: str) -> dict:
@@ -1887,7 +2040,7 @@ class BrowserCollector:
         origin = urlsplit(self._page.url)
         room_tab = (origin.scheme == "https" and origin.netloc in {"m.place.naver.com", "place.naver.com",
                     "m.booking.naver.com", "booking.naver.com"} and re.fullmatch(
-                        r"/(?:(?:accommodation|place|camping)/\d+/(?:booking|room)|booking/\d+/bizes/\d+)/?", origin.path))
+                        r"/(?:(?:accommodation|place|camping)/\d+/(?:booking|room)|booking/\d+/bizes/\d+(?:/items)?)/?", origin.path))
         for _ in range(12):
             if deadline is not None and time.monotonic() + pause_ms / 1000 >= deadline:
                 return False

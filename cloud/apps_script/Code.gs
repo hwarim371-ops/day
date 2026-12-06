@@ -727,6 +727,12 @@ function dispatch_(kind, payload, requestId, origin) {
   if (payload.collect_today_after_catalog === true && (kind !== 'catalog' || payload.ai_monitor !== true || payload.all !== true))
     throw new Error('당일 예약 조회는 전체 AI 상품 원장 수집 후에만 연결할 수 있습니다.');
   const existing = findJob_(requestId);
+  // Old open tabs send a combined request. Only a previously admitted job or
+  // its official startup recovery can retain the original booking follow-up.
+  if (payload.collect_today_after_catalog === true && !existing?.payload.collect_today_after_catalog && !origin?.retry_of) {
+    payload = {...payload};
+    delete payload.collect_today_after_catalog;
+  }
   if (payload.today_only === true) {
     if (kind !== 'collect' || payload.all !== true || payload.review_all || payload.review_batch || payload.ai_monitor || payload.ai_review)
       throw new Error('오늘 전체 수집 범위를 다시 확인해 주세요.');
@@ -1293,7 +1299,7 @@ function startAiMonitor_(job) {
   const previous = readAiMonitor_();
   const earlier = pendingAiMonitor_(previous) && previous.source_job_id !== job.id && previous.source_job_id !== job.retry_of
     ? {source_job_id:previous.source_job_id, date:previous.date, state:'stale', message:'새 정기 전체 수집이 이전 원본의 점검을 대체했습니다.'} : null;
-  return saveAiMonitor_({}, 'collecting', job.kind === 'catalog' ? '날짜 없는 예약 사이트 목록과 표시 단가를 수집합니다.' : '전체 수집 결과를 기다리고 있습니다.', {
+  return saveAiMonitor_({}, 'collecting', job.kind === 'catalog' ? '상품 소개에서 사이트명·개수·사이트별 최고가를 수집합니다.' : '전체 수집 결과를 기다리고 있습니다.', {
     schema_type:job.kind,
     ...(job.payload.collect_today_after_catalog === true ? {booking_observation:{state:'awaiting_catalog',
       date:job.started_at.slice(0,10),message:'상품 원장 저장 후 오늘의 사이트별 예약을 조회합니다.'}} : {}),

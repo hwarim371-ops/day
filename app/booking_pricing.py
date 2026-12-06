@@ -14,7 +14,7 @@ PRICE_LINE = re.compile(
 
 PRICE_SOURCE_LABELS = {
     "manual": "DB 직접 입력",
-    "catalog_high": "날짜 없는 해당 객실 상품 최고 기준단가",
+    "catalog_high": "상품 소개에 표시된 해당 사이트의 최고 기준단가",
     "selected_date": "선택 날짜 예약 원본",
 }
 KST = timezone(timedelta(hours=9))

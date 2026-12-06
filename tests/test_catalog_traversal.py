@@ -1,7 +1,8 @@
 import shutil
 import unittest
 from importlib.util import find_spec
-from unittest.mock import Mock
+from datetime import datetime, timezone
+from unittest.mock import Mock, patch
 
 from test_catalog_source import COMPANY, PATH, PLACE, STORE, BrowserCollector, card, page
 from booking_catalog_source import parse_catalog
@@ -23,9 +24,62 @@ class CatalogTraversalTests(unittest.TestCase):
         self.assertTrue(result["inventory_complete"], result)
         self.assertEqual([c.args[0] for c in collector._read_base_catalog_page.call_args_list], [STORE,STORE+"/items"])
         self.assertEqual(result["source_url"], STORE+"/items")
-        collector = self.collector([current], {"url":PLACE,"bookingListingLinks":[STORE+"/items?endDate=2026-12-07"]})
-        self.assertTrue(collector.get_base_catalog(COMPANY)["verified"])
-        self.assertEqual(collector._read_base_catalog_page.call_args.args[0], STORE+"/items")
+        stay = "?startDate=2026-12-06&endDate=2026-12-07"
+        collector = self.collector([page([]), page([],url=STORE+stay), current],
+                                   {"url":PLACE,"bookingListingLinks":[STORE+"/items"+stay]})
+        with patch("booking_catalog_source.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026,12,6,9,tzinfo=timezone.utc)
+            self.assertTrue(collector.get_base_catalog(COMPANY)["verified"])
+        self.assertEqual([c.args[0] for c in collector._read_base_catalog_page.call_args_list],
+                         [STORE, STORE+stay, STORE+"/items"])
+
+    def test_only_booking_link_retries_empty_or_redirected_home_on_korean_today_once(self):
+        now = datetime(2026,12,5,15,5,tzinfo=timezone.utc)
+        day = "?startDate=2026-12-06&endDate=2026-12-07"
+        alt = "?startDate=2026-12-09&endDate=2026-12-10"
+        stale_booking = STORE+"/items?guests=2&startDate=2026-12-01&endDate=2026-12-02"
+        owner = {"url":PLACE, "bookingListingLinks":[stale_booking]}
+        valid = [page([card()],url=STORE+q,catalogShowcase=True) for q in (day,alt)]
+        with patch("booking_catalog_source.datetime", wraps=datetime) as clock:
+            clock.now.side_effect = lambda tz:now.astimezone(tz)
+            for first in (page([],catalogUndated=False),page([],url=STORE+"/items"),page([],url=stale_booking)):
+                collector = self.collector([first, *valid],owner)
+                proof = collector.get_base_catalog(COMPANY)
+                self.assertTrue(proof["verified"],proof)
+                self.assertEqual(proof["showcase_urls"],[STORE+day,STORE+alt])
+                self.assertEqual([c.args[0] for c in collector._read_base_catalog_page.call_args_list],
+                                 [STORE,STORE+day,STORE+alt])
+            collector = self.collector([page([],url=STORE.replace("9876500","7777777"))],owner)
+            self.assertFalse(collector.get_base_catalog(COMPANY)["verified"])
+            self.assertEqual(collector._read_base_catalog_page.call_count,1)
+            collector = self.collector([page([])],owner)
+            collector.base_catalog_deadline=0
+            self.assertFalse(collector.get_base_catalog(COMPANY)["verified"])
+            self.assertEqual(collector._read_base_catalog_page.call_count,1)
+
+    def test_merchant_home_dates_are_crosschecked_without_treating_daily_inventory_as_a_rate(self):
+        day1 = "?startDate=2026-12-06&endDate=2026-12-07"
+        day2 = "?startDate=2026-12-09&endDate=2026-12-10"
+        def home(query, *rooms, **changes):
+            items = [{**r, "itemUrl": r["itemUrl"] + query} for r in rooms]
+            return page(items, url=STORE+query, catalogShowcase=True, catalogDateReason="", **changes)
+        room = card(title="*D구역/호수뷰 101*데크")
+        other = card(2, "A-2", "1박 90,000원")
+        pages = [home(day1,room,other), home(day2,room,dict(other,basePriceBlocks=[{"text":"1박 100,000원"}]))]
+        owner = {"url":PLACE,"bookingListingLinks":[STORE+day1, STORE+"/items"+day1]}
+        collector = self.collector(pages, owner)
+        result = collector.get_base_catalog(COMPANY)
+        self.assertTrue(result["inventory_complete"], result)
+        self.assertEqual(result["source_url"], STORE)
+        self.assertEqual(result["showcase_urls"], [STORE+day1, STORE+day2])
+        self.assertEqual([(r["min_price"],r["max_price"]) for r in result["rooms"]], [(60000,80000),(None,None)])
+        self.assertEqual([c.args[0] for c in collector._read_base_catalog_page.call_args_list], [STORE+day1, STORE+day2])
+        for replacement in (home(day1,room,other), home(day2,room), home(day2,room,other,pendingListing=True),
+                            dict(home(day2,room,other),url=STORE+"/items"+day2),
+                            dict(home(day2,room,other),url=STORE+day2+"&guests=2"), dict(home(day2,room,other),catalogShowcase=False),
+                            dict(home(day2,room,other),catalogCards=home(day1,room,other)["catalogCards"])):
+            with self.subTest(url=replacement["url"]):
+                self.assertFalse(self.collector([pages[0],replacement],owner).get_base_catalog(COMPANY)["verified"])
 
     def test_only_individual_cards_survive_an_unproven_boundary(self):
         for kwargs in ({"catalogScope":False}, {"listingStable":False}, {"pendingListing":True}, {"catalogTotal":3}):

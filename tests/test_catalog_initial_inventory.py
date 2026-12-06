@@ -89,6 +89,19 @@ class InitialCatalogInventory(unittest.TestCase):
             self.assertEqual(rate["source_url"], merchant_url)
             self.assertEqual(rate["listing_url"], source["source_url"])
 
+    def test_storefront_observations_preserve_the_compared_urls_on_the_catalog_receipt(self):
+        source = self.fixture.catalog(["B-1", "B-2"])
+        root = source["source_url"]
+        source["showcase_urls"] = [
+            root + "?startDate=2026-12-06&endDate=2026-12-07",
+            root + "?startDate=2026-12-09&endDate=2026-12-10",
+        ]
+        self.collect(source)
+        entry = self.manager.state()["entries"][2]
+        self.assertEqual(entry["catalog_review"]["showcase_urls"], source["showcase_urls"])
+        self.assertEqual(entry["catalog_review"]["source_url"], root)
+        self.assertEqual({rate["source_url"] for rate in entry["catalog_prices"].values()}, {root})
+
     def test_missing_unit_or_archived_sibling_cannot_be_auto_reassigned(self):
         source = self.fixture.catalog(["B-1", "B-2"])
         self.collect(source)

@@ -1100,6 +1100,13 @@ function publishedAiSource(options = {}) {
   const id = requestId(), key = 'a'.repeat(20);
   const start = h.context.uiRequest('/api/start',{kind:'catalog',all:true,revision:h.state.revision,ai_monitor:true,...options.payload},id);
   assert.equal(start.ok,true);
+  if (options.previouslyAdmittedChain) {
+    // Reproduce the stored pre-upgrade job, before its source snapshot is published.
+    const previous=h.context.findJob_(id);
+    previous.payload.collect_today_after_catalog=true;
+    h.context.saveJob_(previous);
+    h.context.startAiMonitor_(previous);
+  }
   assert.equal(h.context.uiRequest('/api/state').value.ai_monitor.state,'collecting');
   const bundle = options.bundle ? options.bundle(h) : h.bundle;
   const catalog_review = {total:1,processed:1,normal:0,needs_review:1,unprocessed:0,changed_entries:0,verified_after_fix:0,prices_saved:2};
@@ -1282,8 +1289,24 @@ test('catalog rejects dated, mixed or unsigned scopes; review cannot overwrite a
   x.h.props.set('CURRENT_MANIFEST_ID',x.h.context.storeBundle_([...Buffer.from(JSON.stringify(data))],requestId(),{kind:'collect',state:'completed'},{}).id);
   x.receipt();x.h.context.monitorAiReviewTimer_();assert.equal(x.monitor().state,'stale');
 });
+test('AI requests from both the current and old UI save only site details and prices',() => {
+  for (const flag of [undefined,true]) {
+    const payload=flag ? {collect_today_after_catalog:flag} : {};
+    const {h,id,monitor}=publishedAiSource({payload});
+    const job=h.context.findJob_(id);
+    assert.equal(job.kind,'catalog');
+    assert.equal(job.payload.date,undefined);
+    assert.equal(job.payload.collect_today_after_catalog,undefined);
+    assert.equal(monitor().booking_observation,undefined);
+    h.context.monitorAiReviewTimer_();
+    assert.equal(h.dispatchCount(),1);
+    const replay=h.context.uiRequest('/api/start',{...job.payload,...payload},id);
+    assert.equal(replay.ok,true); assert.equal(replay.value.booking_date,undefined);
+    assert.equal(h.dispatchCount(),1);
+  }
+});
 function catalogWithBookings(options={}) {
-  return publishedAiSource({...options,payload:{collect_today_after_catalog:true}});
+  return publishedAiSource({...options,previouslyAdmittedChain:true});
 }
 function datedOutcome(date, extra={}) {
   return {kind:'collect',date,state:'issues',total:2,completed:2,normal:1,issues:1,...extra};

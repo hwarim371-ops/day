@@ -78,7 +78,7 @@ var BookingDeskEditor = (() => {
       const next = new Date(day + "T00:00:00Z");
       if (Number.isFinite(next.getTime())) {
         next.setUTCDate(next.getUTCDate() + 1);
-        url.search = new URLSearchParams({entry:"pll", businessCategory:"camping", level:"top", guest:"1",
+        url.search = new URLSearchParams({entry:"pll", businessCategory:"camping", level:"top", guest:"2",
           checkin:day.replaceAll("-", ""), checkout:next.toISOString().slice(0, 10).replaceAll("-", "")});
       }
     }
@@ -330,7 +330,8 @@ var BookingDeskEditor = (() => {
     const result = entry.result || {}, proposal = entry.proposal || {};
     const ranges = groupRanges(entry);
     const rangeLinks = rangeProducts(entry, ranges), next = nextNight(day);
-    const link = sourceUrl(entry, day);
+    const link = typeof deskVenueUrl === "function" ? deskVenueUrl([entry],day) : sourceUrl(entry,day);
+    const catalogLink = typeof deskVenueUrl === "function" ? deskVenueUrl([entry],day,true) : "";
     const issue = proposal.error || (result.status === "정상" || deskReservationClearsReview(entry, category, day) ? "" : result.status);
     const sourceItems = Object.values(entry.item_groups || {}).some(items => Array.isArray(items) && items.length);
     const proposalReadyNow = typeof proposalReady === "function" && proposalReady(entry);
@@ -340,7 +341,9 @@ var BookingDeskEditor = (() => {
     const invalidBase = invalidPrice(form.price) && String(form.price) !== String(currentForm(entry).price);
     const html = `<section class="desk-editor" data-desk-editor="${escape(entry.key)}" aria-labelledby="${slug}">
       <header class="desk-edit-header"><h3 id="${slug}">${escape(entry.sheet_title)} <span>${escape(day)} 예약 현황</span></h3>
-        ${link ? `<a href="${escape(link)}" target="_blank" rel="noopener noreferrer">예약 원본 열기 ↗</a>` : ""}</header>
+        <div class="desk-source-links">
+          ${catalogLink ? `<a href="${escape(catalogLink)}" target="_blank" rel="noopener noreferrer">상품 소개 최고가 ↗</a>` : ""}
+          ${link ? `<a href="${escape(link)}" target="_blank" rel="noopener noreferrer">${catalogLink ? "당일 예약 목록" : "등록 플레이스 예약 페이지"} ↗</a>` : ""}</div></header>
       ${salesTable(confirmed,day)}
       ${category?.capacity > 0 ? `<p class="desk-category-figures">선택일 판매 ${category.capacity}자리 기준 · 예약률 <b>${(category.reservationRate * 100).toLocaleString("ko-KR", {maximumFractionDigits:1})}%</b> · 가동률 <b>${category.occupancyRate === null ? "미확인" : (category.occupancyRate * 100).toLocaleString("ko-KR", {maximumFractionDigits:1}) + "%"}</b></p>` : ""}
       <details class="desk-registered-editor" ${draft ? "open" : ""}><summary>등록 객실 편집 · ${(entry.rooms || []).length}개</summary>

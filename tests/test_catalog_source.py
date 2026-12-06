@@ -128,6 +128,37 @@ class CatalogSourceTests(unittest.TestCase):
         self.assertTrue(all("날짜 미지정 객실 기본 표시가" in room["price_evidence"] for room in result["rooms"]))
 
     @unittest.skipUnless(shutil.which("chromium") and find_spec("playwright"), "requires Chromium")
+    def test_real_reader_accepts_dated_merchant_home_with_separate_booking_calendar(self):
+        from playwright.sync_api import sync_playwright
+        from urllib.parse import urlsplit
+        root = "https://m.booking.naver.com/booking/3/bizes/821297"
+        day1 = "?startDate=2026-12-06&endDate=2026-12-07"
+        day2 = "?startDate=2026-12-09&endDate=2026-12-10"
+        def serve(route):
+            url = route.request.url
+            if url in (root+day1,root+day2):
+                query = urlsplit(url).query
+                card = f'<article><a href="{root}/items/4786815?{query}"><h3>*A구역/프리미엄 데크 1*텐트전용/애견O</h3>' \
+                       '<div>60,000 ~ 80,000원 <span>Npay</span></div><div>기준4인(최대 5인), 사이트(7m x 10m, 데크)</div></a></article>'
+                dates = '12.06 ~ 12.07' if url.endswith(day1) else '12.09 ~ 12.10'
+                html = f'<header><button>{dates} 1박</button><a href="{root}/items?{query}&guests=2">예약하기</a></header><main>{card}</main>'
+            else:
+                html = f'<main><a href="{root+day1}">예약하기</a></main>'
+            route.fulfill(content_type="text/html; charset=utf-8",body=html)
+        with sync_playwright() as pw:
+            browser=pw.chromium.launch(executable_path=shutil.which("chromium"),args=["--no-sandbox"])
+            collector = BrowserCollector(None,[],False,1,lambda _:None)
+            collector._page = browser.new_page()
+            collector._page.route("**/*",serve)
+            collector._page.wait_for_timeout=lambda _:None
+            result=collector.get_base_catalog("1586828588")
+            browser.close()
+        self.assertTrue(result["inventory_complete"],result)
+        self.assertEqual(result["showcase_urls"], [root+day1,root+day2])
+        self.assertEqual(result["source_count"],1)
+        self.assertEqual(result["rooms"][0]["max_price"],80000)
+
+    @unittest.skipUnless(shutil.which("chromium") and find_spec("playwright"), "requires Chromium")
     def test_rendered_catalog_excludes_extras_dated_state_and_recommendations(self):
         from playwright.sync_api import sync_playwright
         unit = ('<li><a href="'+STORE+'/items/1"><h3>A-1</h3></a><p>캠핑사이트, 기준 2인 · 최소 1박</p>'
