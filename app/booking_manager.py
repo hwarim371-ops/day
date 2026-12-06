@@ -43,7 +43,7 @@ from booking_pricing import nightly_price_check, PRICE_ISSUE_LABELS, only_price_
 from booking_schedule import zone_offers
 from booking_business import POLICY, assess, expected_room_count, valid_counts, history_review_marker, recover_history_reviews, reviewed_histories
 
-VERSION = "2.16.0"
+VERSION = "2.16.1"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 

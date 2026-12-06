@@ -1544,7 +1544,6 @@ class BrowserCollector:
     def enrich_matched_details(self, snapshot, rooms, matches, supplied_prices, previous_checks=()):
         if snapshot.get("occupancy_evidence") != "verified" or snapshot.get("listingStable") is not True:
             return snapshot, matches
-        all_closed = bool(matches) and all(card and card.get("availabilityState") == "closed" for card in matches)
         candidates = []
         for room, card in zip(rooms, matches):
             if (not card or card.get("stayEvidence") or card.get("ratePlanEvidence")
@@ -1552,7 +1551,8 @@ class BrowserCollector:
                     or not card.get("unitEvidence")):
                 continue
             needs_quote = room not in supplied_prices and nightly_exact(card, confirmed_room=True) is None
-            if needs_quote or all_closed and not confirmed_sale(card):
+            needs_status = card.get("availabilityState") == "closed" and not confirmed_sale(card)
+            if needs_quote or needs_status:
                 candidates.append(card)
         prior_order = {"deferred": 0, "unavailable": 1, "blocked": 1}
         priorities = {urlsplit(check["source_url"]).path: prior_order[check["detail_check"]]
@@ -2055,9 +2055,9 @@ def analyze_entry_snapshot(entry: DbEntry, snapshot: dict, status_words: list[st
         observation = "unknown"
         saved_total = 0
         reserved = []
-    if observation == "verified" and status == "정상" and db_count and len(reserved) == db_count:
+    if observation == "verified" and status == "정상" and reserved:
         confirmed_count = sum(match.confirmed_sale for match in reserved)
-        if confirmed_count != db_count:
+        if confirmed_count != len(reserved):
             raw_observation = {"closed": len(reserved), "total": db_count, "confirmed_sold": confirmed_count}
             status = "예약마감 관측 · 실제 매진 미확인"
     if observation == "verified" and status != "정상":

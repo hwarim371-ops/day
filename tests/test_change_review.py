@@ -360,6 +360,46 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(history[0]["raw_observation"], {"closed": 2, "total": 2, "confirmed_sold": 0})
         self.assertTrue(all(history[0][field] is None for field in ("reserved", "total", "rate", "revenue")))
 
+    def test_daily_collection_requires_evidence_for_each_partially_closed_room(self):
+        for index, label in enumerate(["예약마감", "매진", "예약가능"]):
+            first, second = self.views[self.entries[index].company_id]["roomCards"]
+            first.update(statusLabels=[label], availabilityState="available" if label == "예약가능" else "closed")
+            second.update(statusLabels=["예약가능"], availabilityState="available")
+
+        job = self.run_daily()
+        weak, sold, open_rooms = [row["result"] for row in self.manager.state()["entries"][:3]]
+        self.assertEqual(job["issues"], 1)
+        self.assertFalse(weak["counting_eligible"])
+        self.assertTrue(weak["pricing_verified"])
+        self.assertEqual(weak["raw_observation"], {"closed": 1, "total": 2, "confirmed_sold": 0})
+        self.assertEqual([c["availability_state"] for c in weak["room_checks"]], ["closed", "available"])
+        self.assertTrue(all(weak[field] is None for field in ("total", "reserved", "revenue")))
+        point = self.manager.histories()[self.keys[0]][-1]
+        self.assertEqual(point["raw_observation"], weak["raw_observation"])
+        self.assertTrue(all(point[field] is None for field in ("reserved", "total", "rate", "revenue")))
+        self.assertEqual((sold["reserved"], sold["total"], sold["revenue"]), (1, 2, 50000))
+        self.assertEqual((open_rooms["reserved"], open_rooms["total"], open_rooms["revenue"]), (0, 2, 0))
+
+    def test_same_day_recheck_does_not_publish_last_verified_count_as_current(self):
+        first, second = self.views[self.entries[0].company_id]["roomCards"]
+        first.update(statusLabels=["매진"], availabilityState="closed")
+        second.update(statusLabels=["예약가능"], availabilityState="available")
+        self.collect_keys(self.keys[:1], batch=False)
+        first["statusLabels"] = ["예약마감"]
+        self.collect_keys(self.keys[:1], batch=False)
+
+        with tempfile.TemporaryDirectory() as temp:
+            published = unpack(pack(self.manager), temp)
+            current = published["entries"][0]["result"]
+            self.assertEqual(current["previous_verified"]["reserved"], 1)
+            self.assertFalse(current["counting_eligible"])
+            self.assertIsNone(current["reserved"])
+            reopened = manager.Manager(temp)
+            point = reopened.histories()[self.keys[0]][-1]
+            self.assertEqual(point["occupancy_evidence"], "unknown")
+            self.assertEqual(point["raw_observation"]["closed"], 1)
+            self.assertIsNone(point["revenue"])
+
     def test_failed_first_read_has_one_nonnumeric_marker_only_for_attempted_rows(self):
         self.seed(self.keys[1:])
         self.views[self.entries[1].company_id] = RuntimeError("네이버 접근 제한")

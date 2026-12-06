@@ -327,6 +327,8 @@ def workbook_bytes(path, state, histories):
             heading(ws, export_columns)
         from company_report import add_company_views
         add_company_views(wb, state, histories)
+        from booking_daily_report import add_daily_report
+        add_daily_report(wb, state, histories)
         output = io.BytesIO()
         wb.save(output)
         return output.getvalue()

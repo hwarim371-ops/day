@@ -229,7 +229,7 @@ class Integration(unittest.TestCase):
         e = m.store.entries()[0][0]
         m.data["catalogs"][e.company_id] = {"snapshot": snapshot(card("A-1", "1"), card("A-2", "2"))}
         before = m.store.db.read_bytes()
-        s = snapshot(card("숲속-1", "1", ["예약마감"]), card("A-2", "2"))
+        s = snapshot(card("숲속-1", "1", ["매진"]), card("A-2", "2"))
         self.assertEqual(self.collect(m, e, s), 1)
         self.assertEqual(m.store.db.read_bytes(), before)
         self.assertEqual(m.job["normal"], 0)
@@ -314,7 +314,7 @@ class Integration(unittest.TestCase):
         m.store.meta["room_rules"] = {e.company_id: {"product:1": {"mode": "exclude"}}}
         m.data["catalogs"][e.company_id] = {"snapshot": snapshot(card("A-1", "1"), card("A-2", "2"))}
         before = m.store.db.read_bytes()
-        self.collect(m, e, snapshot(card("숲속-1", "1", ["예약마감"]), card("A-2", "2")))
+        self.collect(m, e, snapshot(card("숲속-1", "1", ["매진"]), card("A-2", "2")))
         self.assertEqual(before, m.store.db.read_bytes())
         self.assertEqual(m.job["normal"], 1)
         self.assertEqual(m.data["results"][entry_key(e)]["reserved"], 1)
@@ -357,7 +357,7 @@ class Integration(unittest.TestCase):
         m = manager.Manager(self.folder)
         e = self.prepare_inventory(m, manual=True)
         before = m.store.db.read_bytes()
-        s = snapshot(*(card(f"A-{i}", str(i), ["예약마감"] if i == 1 else []) for i in range(1, 5)))
+        s = snapshot(*(card(f"A-{i}", str(i), ["매진"] if i == 1 else []) for i in range(1, 5)))
         self.assertEqual(self.collect(m, e, s), 1)
         current = m.store.entries()[0][0]
         self.assertEqual(current.rooms, e.rooms)

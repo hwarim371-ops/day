@@ -3,7 +3,7 @@ import re
 from collections import defaultdict
 from urllib.parse import parse_qs, urlsplit
 
-PARSER_VERSION = "room-items-9"
+PARSER_VERSION = "room-items-10"
 
 _PROMOTION = re.compile(r"쿠폰|프로모션|이벤트|할인|혜택|특가")
 _PROMO_PREFIX = re.compile(r"^\[([^\[\]]+)\]\s*")

@@ -387,7 +387,7 @@ class PricingIntegration(unittest.TestCase):
                 reads.append(company)
                 url, snapshot = super().get_snapshot(company)
                 item = snapshot["roomCards"][0]
-                item.update(availabilityState="closed", statusLabels=["예약마감"],
+                item.update(availabilityState="closed", statusLabels=["매진"],
                             itemUrl="https://m.booking.naver.com/booking/3/bizes/777/items/1")
                 item["text"] = item["text"].replace("50000원", "")
                 return url, snapshot
@@ -402,7 +402,7 @@ class PricingIntegration(unittest.TestCase):
         check = row["result"]["room_checks"][0]
         self.assertEqual(check["price_issue"], "closed_hidden")
         self.assertEqual(check["availability_state"], "closed")
-        self.assertFalse(check["sale_confirmed"])
+        self.assertTrue(check["sale_confirmed"])
         self.assertEqual(check["source_url"], "https://m.booking.naver.com/booking/3/bizes/777/items/1")
         self.assertFalse(row["result"]["counting_eligible"])
         self.assertEqual(job["auto_review"]["deferred_pricing"], 1)

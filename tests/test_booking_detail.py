@@ -66,6 +66,19 @@ class DetailTest(unittest.TestCase):
         collector._detail_reader.read.assert_not_called()
         self.assertEqual(matches, [CARD])
 
+    def test_partially_closed_inventory_requests_status_even_with_a_manual_price(self):
+        collector = BrowserCollector(DAY, ["예약마감"], False, 5, lambda _: None)
+        other = {**CARD, "title": "A-2", "itemKey": ID + "2", "statusLabels": ["예약가능"],
+                 "availabilityState": "available"}
+        cards = [CARD, other]
+        quote = proof(PERIOD + "\n예약 완료", ["예약 완료"])
+        collector._detail_reader.read = Mock(return_value={ID: quote})
+        snapshot = {"roomCards": cards, "occupancy_evidence": "verified", "listingStable": True}
+        _, matches = collector.enrich_matched_details(snapshot, ["A-1", "A-2"], cards, {"A-1", "A-2"})
+        self.assertEqual(collector._detail_reader.read.call_args.args[1], [CARD])
+        self.assertTrue(matches[0]["saleConfirmed"])
+        self.assertEqual(matches[1], other)
+
     @unittest.skipUnless(shutil.which("chromium") and find_spec("playwright"), "requires local Chromium and Playwright")
     def test_rendered_detail_scopes_price_and_status_to_visible_product(self):
         from playwright.sync_api import sync_playwright

@@ -46,7 +46,13 @@ class FakeCollector:
         pass
     def get_snapshot(self, company):
         names = ["A-1", "A-2", "G-1", "G-2"] if company == "123456789" else ["B-1", "B-2"]
-        return "https://m.place.naver.com", {"roomCards": [{"title": n, "text": n + (" 예약마감" if i % 2 == 0 else " 예약 가능") + "\n캠핑사이트\n최소 1박\n50000원", "reserved": i % 2 == 0} for i, n in enumerate(names)], "occupancy_evidence": "verified", "listingStable": True}
+        cards = []
+        for index, name in enumerate(names):
+            sold = index % 2 == 0
+            label = "매진" if sold else "예약 가능"
+            cards.append({"title": name, "text": f"{name} {label}\n캠핑사이트\n최소 1박\n50000원",
+                          "statusLabels": [label], "reserved": sold})
+        return "https://m.place.naver.com", {"roomCards": cards, "occupancy_evidence": "verified", "listingStable": True}
 
 
 class Tests(unittest.TestCase):
