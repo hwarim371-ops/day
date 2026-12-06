@@ -157,6 +157,10 @@ def execute(bridge, manager, job, published_state=None):
         if "backup" in response:
             response["backup"] = "Google Drive / 이전 스냅샷"
         if not collect_after:
+            if kind == "apply" and payload.get("desk_batch") is True:
+                count = len(response["saved_keys"])
+                return response, {"state": "completed", "message": f"{count}개 분류 일괄 저장 완료",
+                                  "completed": count, "total": count}
             return response, {"state": "completed", "message": "DB 수정 및 저장 완료", "completed": 1, "total": 1}
         kind = "collect"
         payload = {"date": payload["date"], "revision": response["revision"], "keys": response["keys"]}

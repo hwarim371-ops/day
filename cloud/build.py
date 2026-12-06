@@ -8,19 +8,23 @@ APP_FILES = ['booking_manager.py', 'booking_store.py', 'booking_discovery.py', '
              'booking_pricing.py', 'booking_detail.py', 'booking_schedule.py', 'booking_business.py',
              'booking_daily_report.py', 'company_report.py', 'room_stays.py',
              'naver_room_booking_upgraded.py', 'room_classifier.py', 'room_reconcile.py', 'booking_file_lock.py']
-WEB_FILES = ['index.html', 'app.js', 'style.css', 'lucide.min.js', 'LUCIDE_LICENSE']
+WEB_SCRIPTS = ['lucide.min.js', 'desk-drafts.js', 'desk-metrics.js', 'desk-editor.js', 'desk.js', 'app.js']
+WEB_STYLES = ['style.css', 'desk-editor.css', 'desk.css']
+WEB_FILES = ['index.html', *WEB_SCRIPTS, *WEB_STYLES, 'LUCIDE_LICENSE']
 
 
 def web_html():
     web = ROOT / 'app/web'
     html = (web / 'index.html').read_text(encoding='utf-8')
-    css = (web / 'style.css').read_text(encoding='utf-8')
+    css = '\n'.join((web / name).read_text(encoding='utf-8') for name in WEB_STYLES)
     css += '\n#cloudPending{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:1000;max-width:calc(100% - 32px);padding:12px 18px;background:#163e2e;color:white;border-radius:6px;box-shadow:0 3px 18px #0002;font-size:14px;letter-spacing:0}#cloudPending[hidden]{display:none}'
     html = html.replace('<link rel="stylesheet" href="/style.css" />', '<style>' + css + '</style>')
-    for name in ['lucide.min.js', 'app.js']:
-        html = html.replace(f'<script defer src="/{name}"></script>', '')
+    for name in WEB_STYLES[1:]:
+        html = html.replace(f'    <link rel="stylesheet" href="/{name}" />\n', '')
+    for name in WEB_SCRIPTS:
+        html = html.replace(f'    <script defer src="/{name}"></script>\n', '')
     html = html.replace('__TOKEN__', 'cloud-session').replace('PC 연결 중', '클라우드 연결 중').replace('로컬 데이터</small>', 'Google Drive</small>')
-    scripts = [(web / 'lucide.min.js'), ROOT / 'cloud/apps_script/transport.js', web / 'app.js']
+    scripts = [ROOT / 'cloud/apps_script/transport.js', *(web / name for name in WEB_SCRIPTS)]
     tail = '<div id="cloudPending" role="status" aria-live="polite" hidden></div>'
     for source in scripts:
         tail += '<script>' + source.read_text(encoding='utf-8').replace('</script', '<\\/script') + '</script>'

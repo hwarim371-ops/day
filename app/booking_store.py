@@ -222,7 +222,8 @@ class Store:
         return latest
 
     def apply(self, payload, *, room_rules=None, archive_keys=(), _collection_locked=False, _inventory=None,
-              _price_policy=None, _price_rows=None, _review_edit_keys=(), _capture_names=None):
+              _price_policy=None, _price_rows=None, _review_edit_keys=(), _capture_names=None,
+              _history_on_change_only=False):
         with nullcontext() if _collection_locked else core.collection_run_lock(self.folder):
             entries, rev = self.entries()
             edits = payload.get("edits", [])
@@ -273,7 +274,10 @@ class Store:
                 if path.exists():
                     shutil.copy2(path, backup / path.name)
             db_wb = load_workbook(self.db)
-            result_wb = load_workbook(self.result) if self.result.exists() else None
+            # Only renaming an existing history sheet or repricing a historical observation edits results.
+            update_history = not _history_on_change_only or bool(_price_rows) or any(
+                by_key[key].sheet_title != entry.sheet_title for key, entry in replacement.items())
+            result_wb = load_workbook(self.result) if update_history and self.result.exists() else None
             try:
                 ws = db_wb["DB"] if "DB" in db_wb.sheetnames else db_wb.active
                 if core.db_room_start_col(ws) != 5:

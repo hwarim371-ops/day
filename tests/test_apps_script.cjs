@@ -476,6 +476,21 @@ test('automatic and mixed stale edits cannot use manual force', () => {
   }
   assert.equal(h.dispatchCount(), 0);
 });
+test('desk batches use a stable request ID and can never dispatch a collection or force a revision', () => {
+  const h = harness(), id = requestId(), key = h.state.entries[0].key;
+  const payload = {desk_batch:true, desk_request_id:id, collect_after:false, review_edit:true,
+    revision:h.state.revision, edits:[{key,room_authority:'manual'}], source_approvals:[]};
+  assert.equal(h.context.uiRequest('/api/job',{id}).value.state, 'idle');
+  assert.equal(h.context.uiRequest('/api/apply',payload,requestId()).ok,false);
+  assert.equal(h.context.uiRequest('/api/apply',{...payload,collect_after:true},id).ok,false);
+  assert.equal(h.context.uiRequest('/api/apply',{...payload,force_manual:true},id).ok,false);
+  assert.equal(h.context.uiRequest('/api/apply',{...payload,revision:'expired'},id).ok,false);
+  assert.equal(h.dispatchCount(),0);
+  assert.equal(h.context.uiRequest('/api/apply',payload,id).value.job_id,id);
+  assert.equal(h.context.uiRequest('/api/apply',payload,id).value.job_id,id);
+  assert.equal(h.dispatchCount(),1);
+  assert.equal(h.claim(id).value.job.payload.collect_after,false);
+});
 test('manual force cannot start over another active job', () => {
   const h = harness();
   h.start();
@@ -881,6 +896,29 @@ test('large read-only snapshots and history are read outside the worker lock', (
   assert.ok(stateReads.length); assert.ok(stateReads.every(r => !r.locked));
   h.lockBusy(true);
   assert.equal(h.context.uiRequest('/api/history?key=' + 'a'.repeat(20)).ok, true);
+});
+test('desk history returns a single read from the current snapshot for the selected 14 calendar days', () => {
+  const h = harness(), id = h.props.get('CURRENT_MANIFEST_ID'), manifest = h.context.current_();
+  const key = 'a'.repeat(20), url = '/api/desk-history?date=2026-12-06';
+  const rows = ['2026-12-06', '2026-11-22', '2026-11-23', '2026-12-07'].map(date =>
+    ({date, total:2, reserved:0, revenue:0, private_details:'omit'}));
+  rows.push({date:'2026-12-06', occupancy_evidence:'unknown', counting_eligible:false,
+    raw_observation:{closed:2,total:2,confirmed_sold:0, extra:'omit'}});
+  h.files.get(manifest.files['history.json']).setContent(JSON.stringify({[key]:rows}));
+  h.reads.length = 0;
+  const got = h.context.uiRequest(url);
+  assert.equal(got.ok, true);
+  const result = JSON.parse(JSON.stringify(got.value));
+  assert.equal(result.start, '2026-11-23');
+  assert.equal(result.manifest, id);
+  assert.deepEqual(result.historyByKey[key], [{date:'2026-11-23',total:2,reserved:0,revenue:0},
+    {date:'2026-12-06',occupancy_evidence:'unknown',counting_eligible:false,raw_observation:{closed:2,total:2,confirmed_sold:0}}]);
+  assert.deepEqual(h.reads, [{name:'history.json',locked:false}]);
+  h.reads.length = 0;
+  assert.equal(h.context.uiRequest('/api/desk-history?date=2026-02-29').ok, false);
+  h.setEmail('other@example.com');
+  assert.equal(h.context.uiRequest(url).ok, false);
+  assert.deepEqual(h.reads, []);
 });
 test('owner-only order writes no job or workbook and survives snapshots and cached polling', () => {
   const h = harness(), keys = ['a','b','c'].map(x=>x.repeat(20));

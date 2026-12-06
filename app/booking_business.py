@@ -203,6 +203,37 @@ def reviewed_histories(histories, entries, saved=None):
     return result
 
 
+def desk_history(histories, day):
+    """Return only the measures used by the 14-day operations desk, by category."""
+    end = valid_day(day)
+    if end is None or end.isoformat() != day:
+        raise ValueError("조회 날짜를 확인해 주세요.")
+    start = date.fromordinal(max(1, end.toordinal() - 13)).isoformat()
+    fields = ("date", "reserved", "total", "revenue", "occupancy_evidence", "counting_eligible",
+              "pricing_verified", "observation_reason", "review_recollection_pending")
+    nested = {
+        "business_adjustment": ("policy_version", "date", "reason", "assumed_closed", "day_type",
+                                "sufficient", "weekday_rate", "weekend_rate"),
+        "raw_observation": ("closed", "total", "confirmed_sold"),
+    }
+    history_by_key = {}
+    for key, records in histories.items():
+        days = {}
+        for record in records:
+            row_day = record.get("date")
+            if not isinstance(row_day, str) or not start <= row_day <= day:
+                continue
+            row = {k: record[k] for k in fields if k in record}
+            for name, names in nested.items():
+                value = record.get(name)
+                if isinstance(value, dict):
+                    row[name] = {k: value[k] for k in names if k in value}
+            days[row_day] = row
+        if days:
+            history_by_key[key] = [days[key_day] for key_day in sorted(days)]
+    return {"date": day, "start": start, "manifest": None, "historyByKey": history_by_key}
+
+
 def recover_history_reviews(jobs, labels):
     """Recover only the last fully attributable set of checks on a legacy job date."""
     markers, seen_dates = {}, set()

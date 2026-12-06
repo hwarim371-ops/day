@@ -12,7 +12,7 @@ const esc = (v) =>
 const icon = (name) => `<i data-lucide="${name}"></i>`;
 const token = $("meta[name=booking-token]").content;
 let data = null,
-  view = "summary",
+  view = "desk",
   selected = new Set(),
   activeKey = "",
   inspectorTab = "rooms",
@@ -31,6 +31,7 @@ let tableSignature = "",
   jobsSignature = "",
   requesting = false;
 const titles = {
+  desk: "예약 운영 현황",
   summary: "가동률 · 매출",
   catalog: "통합 관리",
   changes: "변경 점검",
@@ -456,7 +457,7 @@ function occupancyText(rate, evidence) {
 function setInitialLoading(loading) {
   if (loading) {
     if (initialControls) return;
-    initialControls = new Map($$(".app-shell button, .app-shell input, .app-shell select, .app-shell textarea").map(control => [control, control.disabled]));
+    initialControls = new Map($$(".app-shell button, .app-shell input, .app-shell select, .app-shell textarea, .desk-tools-panel button").map(control => [control, control.disabled]));
     initialControls.forEach((disabled, control) => control.disabled = true);
   } else if (initialControls) {
     initialControls.forEach((disabled, control) => control.disabled = disabled);
@@ -465,6 +466,10 @@ function setInitialLoading(loading) {
   $("main")?.setAttribute("aria-busy", String(loading));
 }
 function showView(next) {
+  if (["catalog", "summary", "changes"].includes(next)) {
+    if (next === "changes") CampingDesk.filter("issue");
+    next = "desk";
+  }
   view = next;
   $("#pageTitle").textContent = titles[next];
   $$("nav button").forEach((b) =>
@@ -529,8 +534,9 @@ async function refresh(force = false) {
     selected = new Set(
       [...selected].filter((k) => data.entries.some((e) => e.key === k)),
     );
+    $("#connection").dataset.status = data.preview ? "preview" : "ok";
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.17.0 · 수집기 " + data.version;
+    $("#version").textContent = "화면 2.18.0 · 수집기 " + data.version;
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -546,7 +552,9 @@ async function refresh(force = false) {
     if (previousEntry !== null && !drawerDirty && previousEntry !== JSON.stringify(current())) renderInspector();
     return true;
   } catch (e) {
+    $("#connection").dataset.status = "error";
     $("#connection").textContent = "연결 끊김";
+    CampingDesk.reportError(e.message, !data);
     if (!data)
       $("#catalogRows").innerHTML =
         `<tr><td colspan="5">${empty(e.message, "wifi-off")}</td></tr>`;
@@ -581,9 +589,8 @@ function prepareReviewRetry() {
   $$("[data-review-filter]").forEach(button => button.setAttribute("aria-pressed", String(button.dataset.reviewFilter === "all")));
   proposalSignature = "";
   showView("changes");
-  updateReviewControls();
-  $("#batchCollectScope").focus();
-  toast("점검 전체 재시도를 준비했습니다. 대상과 날짜를 확인하고 일괄 재집계를 눌러 주세요.");
+  $("#deskSearch").focus();
+  toast("점검 대상과 날짜를 확인한 뒤 전체 수집을 다시 요청하세요.");
 }
 function render() {
   if (!data) return;
@@ -621,6 +628,8 @@ function render() {
     : "수집 기록 없음";
   $("#changeCount").textContent = roomReviews;
   $("#collectAll").disabled = data.busy;
+  $("#deskOrder").disabled = data.busy || active.length < 2;
+  $("#addCamp").disabled = data.busy;
   $("#stop").classList.toggle("hidden", !data.busy);
   $("#jobLabel").textContent = data.busy
     ? jobTitle(data.job)
@@ -638,6 +647,7 @@ function render() {
   remove.title = actionLabel;
   remove.setAttribute("aria-label", actionLabel);
   remove.classList.toggle("danger", !inTrash);
+  if (view === "desk") CampingDesk.render();
   if (view === "catalog") renderCatalog();
   if (view === "summary") renderSummary();
   if (view === "changes") renderChanges();
@@ -1294,6 +1304,7 @@ async function saveInspector(collect) {
 }
 async function start(kind, keys, all = false, extra = {}) {
   if (drawerDirty) throw new Error("입력한 내용을 먼저 저장해 주세요.");
+  if (!$("#checkin").value) throw new Error("체크인 날짜를 선택해 주세요.");
   await api("/api/start", {
     kind,
     date: $("#checkin").value,
@@ -1608,7 +1619,9 @@ function openItemRules(key) {
     include: "객실로 포함",
     exclude: "항상 제외",
   };
-  const drafts = items.map((item) => item.mode);
+  const staged = view === "desk" ? CampingDesk.approval(entry.key) : null;
+  const stagedItems = new Map((staged?.decisions || []).map(choice => [choice.itemKey, choice]));
+  const drafts = items.map(item => stagedItems.get(item.itemKey)?.mode || item.mode);
   const checked = new Set();
   let filter = "all",
     query = "";
@@ -1649,7 +1662,7 @@ function openItemRules(key) {
       [
         "다음 · 변경 목록 확인",
         async () => {
-          const decisions = items.map((item, i) => ({...item,
+          const decisions = items.map((item, i) => ({...item, ...stagedItems.get(item.itemKey),
             mode: drafts[i] === "auto" ? (item.decision === "room" ? "include" : item.decision === "excluded" ? "exclude" : "review") : drafts[i]}));
           if (decisions.some(item => item.mode === "review")) throw new Error("확인 필요 상품을 객실로 포함 또는 항상 제외로 선택해 주세요.");
           openReviewApproval(entry, decisions, dbRevision, rulesRevision);
@@ -1762,18 +1775,24 @@ function openReviewApproval(entry, decisions, revision, rulesRevision) {
     const owners = members.filter(e => e.rooms.some(room => normalize(room) === normalize(item.room_name)));
     item.target_key = members.length === 1 ? members[0].key : owners.length === 1 ? owners[0].key : "";
   }
-  const archives = new Set();
+  const archives = new Set(view === "desk" ? CampingDesk.approval(entry.key)?.archive_empty_keys || [] : []);
   const assigned = key => included.filter(item => item.target_key === key);
-  openDialog("변경 확인 · DB 반영", `<div class="approval-summary"><strong>${esc(entry.major || entry.sheet_title)}</strong><span>객실 ${included.length}개 · 제외 ${decisions.length - included.length}개</span></div>${pendingDrafts.length ? `<p class="warning-note">미저장 직접 입력 ${pendingDrafts.length}개 분류: ${esc(pendingDrafts.map(e => e.sheet_title).join(", "))}. 저장 시 아래 확인 목록으로 대체됩니다.</p>` : ""}${members.length > 1 ? `<div class="approval-assignments">${included.map((item, i) => `<div class="approval-assignment"><strong>${esc(item.title)}</strong><div class="item-rule-options" role="radiogroup" aria-label="${esc(item.title)} 저장 분류">${members.map(e => `<label><input type="radio" name="assign-${i}" data-assign="${esc(item.itemKey)}" value="${e.key}" ${item.target_key === e.key ? "checked" : ""}><span>${esc(e.sheet_title)}</span></label>`).join("")}</div></div>`).join("")}</div>` : ""}<div id="approvalPreview"></div><div id="approvalWarning" class="warning-note" role="status"></div><label class="manual-authority"><input type="checkbox" id="approveConfirmed">위 변경 내용과 저장할 객실 목록을 확인했습니다</label>`, [
+  openDialog(view === "desk" ? "수집 상품과 등록 객실 대조" : "변경 확인 · DB 반영", `<div class="approval-summary"><strong>${esc(entry.major || entry.sheet_title)}</strong><span>객실 ${included.length}개 · 제외 ${decisions.length - included.length}개</span></div>${pendingDrafts.length ? `<p class="warning-note">미저장 직접 입력 ${pendingDrafts.length}개 분류: ${esc(pendingDrafts.map(e => e.sheet_title).join(", "))}. 저장 시 아래 확인 목록으로 대체됩니다.</p>` : ""}${members.length > 1 ? `<div class="approval-assignments">${included.map((item, i) => `<div class="approval-assignment"><strong>${esc(item.title)}</strong><div class="item-rule-options" role="radiogroup" aria-label="${esc(item.title)} 저장 분류">${members.map(e => `<label><input type="radio" name="assign-${i}" data-assign="${esc(item.itemKey)}" value="${e.key}" ${item.target_key === e.key ? "checked" : ""}><span>${esc(e.sheet_title)}</span></label>`).join("")}</div></div>`).join("")}</div>` : ""}<div id="approvalPreview"></div><div id="approvalWarning" class="warning-note" role="status"></div><label class="manual-authority"><input type="checkbox" id="approveConfirmed">위 변경 내용과 저장할 객실 목록을 확인했습니다</label>`, [
     ["취소", () => $("#dialog").close()],
-    ["변경수집 저장", async () => {
+    [view === "desk" ? "일괄 저장 목록에 담기" : "변경수집 저장", async () => {
       if (!$("#approveConfirmed").checked) throw new Error("저장할 변경 목록을 확인해 주세요.");
-      await saveReviewed("/api/approve-review", {
+      const approval = {
         key: entry.key, revision, rules_revision: rulesRevision, items_checked_at: entry.items_checked_at,
         decisions: decisions.map(({itemKey, mode, target_key, room_name}) => mode === "include"
           ? {itemKey, mode, target_key, room_name: room_name.trim()} : {itemKey, mode}),
         archive_empty_keys: members.filter(e => !assigned(e.key).length && archives.has(e.key)).map(e => e.key),
-      }, members.map(e => e.key), true);
+      };
+      if (view === "desk") {
+        CampingDesk.stageApproval(entry, approval);
+        $("#dialog").close();
+        return;
+      }
+      await saveReviewed("/api/approve-review", approval, members.map(e => e.key), true);
     }, true],
   ]);
   const showDiff = entry => {
@@ -2411,7 +2430,7 @@ $("#jobList").onkeydown = (e) => {
 $("#showLog").onclick = () => showLog();
 $("#closeDialog").onclick = () => $("#dialog").close();
 window.addEventListener("beforeunload", (e) => {
-  if (drawerDirty || reviewDrafts.size) {
+  if (drawerDirty || reviewDrafts.size || CampingDesk.volatile()) {
     e.preventDefault();
     e.returnValue = "";
   }
@@ -2422,6 +2441,7 @@ window.addEventListener("resize", () => {
   }
 });
 $("#dialog").addEventListener("close", () => { activeTrend = null; pendingAdd = null; });
+CampingDesk.bind();
 icons();
 setInitialLoading(true);
 refresh();

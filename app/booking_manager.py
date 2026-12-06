@@ -44,9 +44,9 @@ from booking_matches import (annotate_room_matches, record_room_identities, anno
 from booking_group_matches import annotate_group_matches, ingest_group_catalogs
 from booking_pricing import nightly_price_check, PRICE_ISSUE_LABELS, only_price_changed, pending_detail_reads
 from booking_schedule import zone_offers
-from booking_business import POLICY, assess, expected_room_count, valid_counts, history_review_marker, recover_history_reviews, reviewed_histories
+from booking_business import POLICY, assess, desk_history, expected_room_count, valid_counts, history_review_marker, recover_history_reviews, reviewed_histories
 
-VERSION = "2.17.0"
+VERSION = "2.18.0"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -268,13 +268,14 @@ class Manager:
     def histories(self):
         return reviewed_histories(self.store.histories(), [], self.data["history_reviews"])
 
-    def state(self):
+    def state(self, histories=None):
         with self.lock:
             if not self.busy() and time.monotonic() - self.legacy_stamp > 30:
                 self.legacy = self.store.legacy_results()
                 self.legacy_stamp = time.monotonic()
             entries, rev = self.store.entries()
-            histories = self.histories()
+            if histories is None:
+                histories = self.histories()
             archived = set(self.store.meta["archived"])
             overlapping = set().union(*overlapping_rooms(entries, archived).values())
             review_pending = self.store.meta.get("review_recollection_pending", {})
@@ -1415,10 +1416,12 @@ class Manager:
                 self.log(verified["name"] + ": " + verified["status"])
                 self.persist()
 
-    def apply(self, payload, *, room_rules=None, archive_keys=(), capture_names=None):
+    def apply(self, payload, *, room_rules=None, archive_keys=(), capture_names=None, _desk_batch=False):
         with self.lock:
             if self.busy():
                 raise ValueError("작업 중에는 DB를 저장할 수 없습니다. 중지 후 저장해 주세요.")
+            if payload.get("desk_batch") is True:
+                return self._apply_desk_batch(payload)
             edits = payload.get("edits", [])
             # Older review toolbars sent an explicit room-only edit but no separate review flag.
             legacy_review = (isinstance(payload.get("force_manual"), bool) and bool(edits)
@@ -1450,7 +1453,8 @@ class Manager:
                 value = str(edit.get("price", "")).strip()
                 if edit.get("price_mode") not in (None, "manual", "auto"):
                     raise ValueError("금액 확인 기준이 올바르지 않습니다.")
-                if (not old or value != old.price or not policy or edit.get("price_mode") == "manual") and value:
+                keep_price = _desk_batch and "price_mode" not in edit and old and value == old.price
+                if not keep_price and (not old or value != old.price or not policy or edit.get("price_mode") == "manual") and value:
                     price_policy[next_key] = {"mode": "manual", "saved_at": now()}
                 elif old and (value != old.price or edit.get("price_mode") == "auto") and not value:
                     price_policy[next_key] = {"mode": "auto_max", "saved_at": now()}
@@ -1473,7 +1477,7 @@ class Manager:
                         price_rows[key] = {**previous, "_price_revenue": revenue}
             result = self.store.apply(payload, room_rules=room_rules, archive_keys=archive_keys,
                                       _price_policy=price_policy, _price_rows=price_rows, _review_edit_keys=review_keys,
-                                      _capture_names=capture_names)
+                                      _capture_names=capture_names, _history_on_change_only=_desk_batch)
             after_entries = {entry_key(e): e for e in self.store.entries()[0]}
             queued = set(result.get("review_recollection_pending", []))
             for edit, new_key in zip(edits, result["keys"]):
@@ -1529,68 +1533,133 @@ class Manager:
             self.persist()
             return result
 
+    def _apply_desk_batch(self, payload):
+        entries, revision = self.store.entries()
+        if payload.get("revision") != revision:
+            raise ValueError("원장이 변경되었습니다. 최신 목록에서 초안을 다시 확인해 주세요.")
+        active = {entry_key(e): e for e in entries if entry_key(e) not in self.store.meta["archived"]}
+        edits = {}
+        submitted = payload.get("edits")
+        if not isinstance(submitted, list) or not 0 < len(submitted) <= 1000:
+            raise ValueError("저장할 수정 항목을 확인해 주세요.")
+        for edit in submitted:
+            key = edit.get("key") if isinstance(edit, dict) else None
+            if not isinstance(key, str) or key not in active or key in edits:
+                raise ValueError("수정할 분류가 변경되거나 중복됐습니다. 최신 목록을 확인해 주세요.")
+            entry = active[key]
+            expected = {"company_id": entry.company_id, "major": entry.major, "sheet_title": entry.sheet_title,
+                        "region": self.store.meta["regions"].get(key, ""), "rooms": entry.rooms, "price": entry.price,
+                        "unit_prices": self.store.meta.get("unit_prices", {}).get(key, {}),
+                        "room_authority": "manual" if self.manual_rooms(entry) else "auto",
+                        "price_policy": self.store.meta.get("price_policy", {}).get(key, {}).get("mode", "")}
+            if edit.get("baseline") != expected:
+                raise ValueError(f"{entry.sheet_title}의 원장 내용이 변경됐습니다. 초안과 다시 대조해 주세요.")
+            if edit.get("price") != entry.price or "price_mode" in edit:
+                value = edit.get("price")
+                if value == "":
+                    valid_price = edit.get("price_mode") == "auto"
+                else:
+                    amount = exact_price(value)
+                    valid_price = edit.get("price_mode") == "manual" and amount is not None and 0 < amount <= 100000000
+                if not valid_price:
+                    raise ValueError(f"{entry.sheet_title}의 공통 금액은 1원부터 1억 원까지의 원 단위 또는 자동으로 입력해 주세요.")
+            allowed = ("key", "company_id", "major", "sheet_title", "rooms", "price", "unit_prices", "region",
+                       "room_authority", "price_mode")
+            edits[key] = {field: edit[field] for field in allowed if field in edit}
+        source_approvals = payload.get("source_approvals", [])
+        if not isinstance(source_approvals, list) or len(source_approvals) > len(edits):
+            raise ValueError("원본 상품 확인 목록이 올바르지 않습니다.")
+        rules, archives, captures = {}, set(), {}
+        for approval in source_approvals:
+            if not isinstance(approval, dict):
+                raise ValueError("원본 상품 확인 목록이 올바르지 않습니다.")
+            company, planned, rule, empty, names, rooms = self._review_plan(approval, entries, revision)
+            if company in rules:
+                raise ValueError("같은 업체의 원본 상품 확인이 중복되었습니다.")
+            for item in planned:
+                key = item["key"]
+                if key not in edits or clean_rooms(edits[key].get("rooms")) != item["rooms"]:
+                    raise ValueError("편집한 객실명과 원본 상품 배정이 다릅니다. 이 업체의 상품 배정을 다시 확인해 주세요.")
+                if key in empty and edits[key].get("sheet_title") != active[key].sheet_title:
+                    raise ValueError("보관할 분류의 이름을 함께 변경할 수 없습니다.")
+                edits[key]["room_authority"] = item["room_authority"]
+            rules[company] = rule
+            archives.update(empty)
+            captures.update(names)
+        result = self.apply({"revision": revision, "edits": list(edits.values()), "review_edit": True},
+                            room_rules=rules or None, archive_keys=archives, capture_names=captures, _desk_batch=True)
+        result["saved_keys"] = list(edits)
+        if archives:
+            result["keys"] = [key for key in result["keys"] if key not in archives]
+            result["archived_keys"] = sorted(archives)
+        return result
+
+    def _review_plan(self, payload, entries, revision):
+        entry = next((e for e in entries if entry_key(e) == payload.get("key")), None)
+        if not entry or revision != payload.get("revision"):
+            raise ValueError("확인 중 DB가 변경되었습니다. 최신 변경 목록을 다시 열어 주세요.")
+        company = entry.company_id
+        catalog = self.data["catalogs"].get(company)
+        if not catalog or catalog.get("checked_at") != payload.get("items_checked_at"):
+            raise ValueError("수집된 상품 목록이 바뀌었습니다. 최신 변경 목록을 다시 확인해 주세요.")
+        if payload.get("rules_revision") != self.rules_revision(company):
+            raise ValueError("다른 화면에서 상품 확인 기준이 바뀌었습니다. 다시 열어 주세요.")
+        group = [e for e in entries if e.company_id == company and entry_key(e) not in self.store.meta["archived"]]
+        targets = {entry_key(e): e for e in group}
+        cards = {item_key(c): c for c in catalog["snapshot"].get("roomCards", [])}
+        decisions = payload.get("decisions", [])
+        if (not cards or not isinstance(decisions, list) or len(decisions) != len(cards)
+                or not all(isinstance(v, dict) and isinstance(v.get("itemKey"), str) for v in decisions)
+                or {v["itemKey"] for v in decisions} != set(cards)):
+            raise ValueError("모든 수집 상품의 확인 결과가 필요합니다. 목록을 다시 열어 주세요.")
+        rooms = {key: [] for key in targets}
+        capture_names = {key: {} for key in targets}
+        previous_choices = self.capture_choices(group)
+        assigned_names = set()
+        confirmed_at = datetime.now().isoformat(timespec="microseconds")
+        rules = copy.deepcopy(self.rules(company))
+        for choice in decisions:
+            card = cards[choice["itemKey"]]
+            mode = choice.get("mode")
+            if mode not in {"include", "exclude"}:
+                raise ValueError("확인 필요 상품을 객실 또는 제외로 선택해 주세요.")
+            if mode == "include":
+                target = choice.get("target_key")
+                if target not in targets:
+                    raise ValueError("새 객실이 들어갈 분류를 선택해 주세요.")
+                source_name = str(card.get("title") or "").strip()
+                if not source_name:
+                    raise ValueError("이름을 확인할 수 없는 상품은 제외하거나 다시 수집해 주세요.")
+                identity = item_key(card)
+                previous = previous_choices.get((company, identity), {})
+                name = choice.get("room_name", previous.get("room_name", source_name))
+                if (not isinstance(name, str) or not normalize(name) or len(name.strip()) > 180
+                        or len(name.strip().splitlines()) != 1 or any(ord(c) < 32 for c in name.strip())):
+                    raise ValueError("각 상품의 저장 객실명을 1~180자의 한 줄 텍스트로 입력해 주세요.")
+                name = name.strip()
+                normalized = normalize(unicodedata.normalize("NFC", name))
+                if normalized in assigned_names:
+                    raise ValueError("한 업체에서 같은 객실명을 두 상품 또는 여러 분류에 지정할 수 없습니다.")
+                assigned_names.add(normalized)
+                rooms[target].append(name)
+                if name != source_name or previous.get("room_name") == name:
+                    capture_names[target][identity] = name
+            rules[choice["itemKey"]] = {"mode": mode, "title": card["title"], "updated_at": confirmed_at}
+        empty = {key for key in targets if not rooms[key]}
+        if set(payload.get("archive_empty_keys", [])) != empty:
+            raise ValueError("객실이 없는 분류의 보관 여부를 확인해 주세요.")
+        if len(empty) == len(targets):
+            raise ValueError("확정할 객실이 없습니다. 수집 오류인지 확인해 주세요.")
+        edits = [{**asdict(e), "key": key, "rooms": rooms[key] or e.rooms,
+                  "room_authority": "manual" if capture_names[key] else "auto"} for key, e in targets.items()]
+        return company, edits, rules, empty, capture_names, rooms
+
     def approve_review(self, payload):
         with self.lock:
             if self.busy():
                 raise ValueError("진행 중인 작업이 끝난 뒤 변경 내용을 확인해 주세요.")
             entries, revision = self.store.entries()
-            entry = next((e for e in entries if entry_key(e) == payload.get("key")), None)
-            if not entry or revision != payload.get("revision"):
-                raise ValueError("확인 중 DB가 변경되었습니다. 최신 변경 목록을 다시 열어 주세요.")
-            company = entry.company_id
-            catalog = self.data["catalogs"].get(company)
-            if not catalog or catalog.get("checked_at") != payload.get("items_checked_at"):
-                raise ValueError("수집된 상품 목록이 바뀌었습니다. 최신 변경 목록을 다시 확인해 주세요.")
-            if payload.get("rules_revision") != self.rules_revision(company):
-                raise ValueError("다른 화면에서 상품 확인 기준이 바뀌었습니다. 다시 열어 주세요.")
-            group = [e for e in entries if e.company_id == company and entry_key(e) not in self.store.meta["archived"]]
-            targets = {entry_key(e): e for e in group}
-            cards = {item_key(c): c for c in catalog["snapshot"].get("roomCards", [])}
-            decisions = payload.get("decisions", [])
-            if (not cards or not isinstance(decisions, list) or len(decisions) != len(cards)
-                    or not all(isinstance(v, dict) and isinstance(v.get("itemKey"), str) for v in decisions)
-                    or {v["itemKey"] for v in decisions} != set(cards)):
-                raise ValueError("모든 수집 상품의 확인 결과가 필요합니다. 목록을 다시 열어 주세요.")
-            rooms = {key: [] for key in targets}
-            capture_names = {key: {} for key in targets}
-            previous_choices = self.capture_choices(group)
-            assigned_names = set()
-            confirmed_at = datetime.now().isoformat(timespec="microseconds")
-            rules = copy.deepcopy(self.rules(company))
-            for choice in decisions:
-                card = cards[choice["itemKey"]]
-                mode = choice.get("mode")
-                if mode not in {"include", "exclude"}:
-                    raise ValueError("확인 필요 상품을 객실 또는 제외로 선택해 주세요.")
-                if mode == "include":
-                    target = choice.get("target_key")
-                    if target not in targets:
-                        raise ValueError("새 객실이 들어갈 분류를 선택해 주세요.")
-                    source_name = str(card.get("title") or "").strip()
-                    if not source_name:
-                        raise ValueError("이름을 확인할 수 없는 상품은 제외하거나 다시 수집해 주세요.")
-                    identity = item_key(card)
-                    previous = previous_choices.get((company, identity), {})
-                    name = choice.get("room_name", previous.get("room_name", source_name))
-                    if (not isinstance(name, str) or not normalize(name) or len(name.strip()) > 180
-                            or len(name.strip().splitlines()) != 1 or any(ord(c) < 32 for c in name.strip())):
-                        raise ValueError("각 상품의 저장 객실명을 1~180자의 한 줄 텍스트로 입력해 주세요.")
-                    name = name.strip()
-                    normalized = normalize(unicodedata.normalize("NFC", name))
-                    if normalized in assigned_names:
-                        raise ValueError("한 업체에서 같은 객실명을 두 상품 또는 여러 분류에 지정할 수 없습니다.")
-                    assigned_names.add(normalized)
-                    rooms[target].append(name)
-                    if name != source_name or previous.get("room_name") == name:
-                        capture_names[target][identity] = name
-                rules[choice["itemKey"]] = {"mode": mode, "title": card["title"], "updated_at": confirmed_at}
-            empty = {key for key in targets if not rooms[key]}
-            if set(payload.get("archive_empty_keys", [])) != empty:
-                raise ValueError("객실이 없는 분류의 보관 여부를 확인해 주세요.")
-            if len(empty) == len(targets):
-                raise ValueError("확정할 객실이 없습니다. 수집 오류인지 확인해 주세요.")
-            edits = [{**asdict(e), "key": key, "rooms": rooms[key] or e.rooms,
-                      "room_authority": "manual" if capture_names[key] else "auto"} for key, e in targets.items()]
+            company, edits, rules, empty, capture_names, rooms = self._review_plan(payload, entries, revision)
             result = self.apply({"revision": revision, "edits": edits, "review_edit": True},
                                 room_rules={company: rules}, archive_keys=empty, capture_names=capture_names)
             result["keys"] = [key for key in result["keys"] if key not in empty]
@@ -1717,6 +1786,16 @@ def make_server(manager, port):
                     return self.send(200, {"version": VERSION, "folder": str(manager.store.folder)})
                 if path == "/api/state":
                     return self.send(200, manager.state())
+                if path == "/api/desk-history":
+                    day = parse_qs(urlparse(self.path).query).get("date", [""])[0]
+                    try:
+                        with manager.lock:
+                            histories = manager.histories()
+                            records = reviewed_histories(histories, manager.state(histories)["entries"])
+                            report = desk_history(records, day)
+                    except ValueError as exc:
+                        return self.send(400, {"error": str(exc)})
+                    return self.send(200, report)
                 if path == "/api/history":
                     key = parse_qs(urlparse(self.path).query).get("key", [""])[0]
                     with manager.lock:
@@ -1727,7 +1806,8 @@ def make_server(manager, port):
                         from booking_business import workbook_bytes
                         body = file.read_bytes() if path.endswith("db") else workbook_bytes(file, manager.state(), manager.histories())
                     return self.send(200, body, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-                if path in {"/", "/app.js", "/style.css", "/lucide.min.js", "/favicon.svg"}:
+                if path in {"/", "/app.js", "/style.css", "/lucide.min.js", "/favicon.svg", "/desk.js", "/desk.css",
+                            "/desk-editor.js", "/desk-editor.css", "/desk-metrics.js", "/desk-drafts.js"}:
                     file = SUPPORT / "web" / ("index.html" if path == "/" else path[1:])
                     body = file.read_bytes()
                     if path == "/":

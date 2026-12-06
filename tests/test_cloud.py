@@ -329,7 +329,10 @@ class CloudTests(unittest.TestCase):
         self.assertNotIn('BRIDGE_SECRET', html)
         self.assertNotIn('GH_TOKEN', html)
         self.assertNotIn('src="/app.js"', html)
+        self.assertNotRegex(html, r'<(?:link|script)\b[^>]*(?:href|src)="/desk[^"]*"')
         self.assertIn('google.script.run', html)
+        self.assertLess(html.index('window.BookingDeskDrafts ='), html.index('CampingDesk.bind();'))
+        self.assertLess(html.index('var BookingDeskEditor ='), html.index('CampingDesk.bind();'))
         self.assertLess(html.index('window.bookingCloudApi ='), html.index('async function api('))
 
     def test_naver_urls_survive_htmlservice_sanitization(self):

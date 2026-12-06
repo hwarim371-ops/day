@@ -1,0 +1,403 @@
+"use strict";
+const CampingDesk = (() => {
+  let drafts, scope, filterName = "all", query = "", message = "", errorMessage = false;
+  let historyKey = "", historyResponse, historyError = "", generation = 0, renderFrame = 0;
+  let model, modelStamp, lastEntries, isSaving = false, collecting = false;
+  const opened = new Set(), openedCategory = new Map();
+  const day = () => $("#checkin").value;
+  const formatNumber = number => number.toLocaleString("ko-KR");
+  const rate = value => value == null ? "미확인" : formatOccupancy(value);
+  const won = value => value == null ? "미확인" : formatNumber(value) + "원";
+  const entryByKey = key => data?.entries.find(e => e.key === key);
+  const dirty = group => group.entries.some(e => drafts.has(e.key));
+  const pending = group => group.entries.some(pendingCollection);
+  function issueKind(entry) {
+    if (pendingCollection(entry)) return "";
+    const r = entry.result, p = entry.proposal;
+    if (!r && !p?.changed && !p?.error) return "";
+    if (r?.status === "정상" && r.parser_stale_only && !p?.changed && !p?.error) return "";
+    if (r?.status?.startsWith("오류") || p?.error && !r?.matched) return "수집 오류";
+    if (!needsAttention(entry) && !p?.changed) return "";
+    if (savedMatch(entry)?.status === "quantity" || entry.room_inventory?.length || r?.occupancy_scope === "room_type") return "실물 수량 확인";
+    const kind = entry.review_reason_type || reviewKind(entry);
+    if (kind === "pricing") return "단가 확인";
+    if (kind === "availability") return "마감 사유 확인";
+    if (kind === "inventory") return "객실 구성 확인";
+    return "예약 원본 확인";
+  }
+  function reasons(group) {
+    const known = new Set(group.entries.map(issueKind).filter(Boolean));
+    if (group.categories.some(c => c.reason === "동일 객실·판매상품의 분류 배정 확인")) known.add("객실 중복 확인");
+    if (group.categories.some(c => c.reason === "객실별 판매 근거와 집계 수량 대조 필요")) known.add("예약 수량 확인");
+    return [...known];
+  }
+  function attention(group) {
+    return group.entries.some(e => drafts.conflict(e)) || reasons(group).length > 0;
+  }
+  function setMessage(text, isError = false) {
+    message = text;
+    errorMessage = isError;
+    const live = $("#deskFeedback");
+    if (live) {
+      live.textContent = text;
+      live.classList.toggle("is-error", isError);
+    }
+  }
+  function reportError(text, initial = false) {
+    setMessage(text || "자료를 불러오지 못했습니다.", true);
+    if (initial && $("#deskRows")) {
+      $("#deskRows").innerHTML = '<tr><td colspan="6" class="desk-empty">운영 자료를 불러오지 못했습니다. <button data-desk-reload>다시 불러오기</button></td></tr>';
+      $("#deskRows [data-desk-reload]").disabled = false;
+    }
+  }
+  function ensureStore() {
+    const next = data.drive_url || data.folder || location.pathname;
+    if (scope === next && drafts) return;
+    scope = next;
+    modelStamp = null; historyKey = ""; historyResponse = null;
+    drafts = BookingDeskDrafts.create(data);
+    opened.clear();
+    openedCategory.clear();
+    generation++;
+  }
+  function stamp() {
+    return [day(), data.manifest || [data.revision, data.job?.id, data.job?.state,
+      data.job?.finished_at, data.entries.map(e => e.result?.checked_at || "").join()].join("|")].join("/");
+  }
+  function loadHistory(force = false) {
+    if (!day() || (!force && day() === data.today && !$("#deskTrend").open)) return;
+    const key = stamp();
+    if (historyKey === key && !force) return;
+    historyKey = key;
+    historyResponse = null;
+    historyError = "";
+    const requestedDate = day();
+    api("/api/desk-history?date=" + encodeURIComponent(requestedDate)).then(result => {
+      if (key !== historyKey || stamp() !== key || result.date !== requestedDate) return;
+      if (data.manifest && result.manifest && result.manifest !== data.manifest) {
+        historyError = "저장 자료가 갱신됐습니다. 이력을 다시 불러오세요.";
+      } else historyResponse = result;
+      modelStamp = null;
+      if (view === "desk") render();
+    }).catch(err => {
+      if (historyKey !== key) return;
+      historyError = err.message || "이력 조회 실패";
+      if (view === "desk") render();
+    });
+  }
+  function figures() {
+    const key = stamp() + businessMode + (data.order_revision || "");
+    if (modelStamp !== key || !data.manifest && lastEntries !== data.entries) {
+      model = deskMetrics(data.entries, day(), {
+        historyByKey: historyKey === stamp() ? historyResponse?.historyByKey || {} : {},
+        mode: businessMode, parserVersion: data.parser_version
+      });
+      lastEntries = data.entries;
+      modelStamp = key;
+    }
+    return model;
+  }
+  const tone = (state, text) => `<span class="desk-status" data-state="${state}">${esc(text)}</span>`;
+  function stateOf(group) {
+    if (group.entries.some(e => drafts.conflict(e))) return ["conflict", "원장 변경 · 비교 필요"];
+    if (group.entries.some(e => drafts.has(e.key) && drafts.problem(e))) return ["conflict", "입력 확인"];
+    if (dirty(group)) return ["draft", "수정 중"];
+    if (pending(group)) return ["pending", "저장됨 · 재수집 대기"];
+    const issues = reasons(group);
+    if (issues.length) {
+      const label = issues[0] + (issues.length > 1 ? " 외 " + (issues.length - 1) + "건" : "");
+      return [issues.includes("수집 오류") ? "conflict" : "review", label];
+    }
+    if (group.entries.some(e => e.result?.parser_stale_only && e.result?.date === day())) return ["missing","새 기준 재수집"];
+    if (group.off) return ["missing", "휴장"];
+    if (group.reservationRate == null && group.occupancyRate == null && group.revenue == null)
+      return ["missing", group.categories.every(c => c.reason === "선택일 수집 기록 없음") ? "선택일 미수집" : "근거 미확인"];
+    if ([group.reservationRate,group.occupancyRate,group.revenue].some(v => v == null)) return ["missing", "일부 지표 확인"];
+    return ["ok", "정상"];
+  }
+  function showKpis(totals) {
+    const measured = (n, text) => `<em>${esc(text)}</em><span> · ${n}/${totals.companies}개 업체 확인</span>`;
+    const list = [
+      ["예약률", rate(totals.reservationRate), measured(totals.reservationCompanies, totals.capacity == null ? "실판매 근거 미확인" : `예약 ${formatNumber(totals.reserved)} / ${formatNumber(totals.capacity)}실`)],
+      ["추정 가동률", rate(totals.occupancyRate), measured(totals.occupancyCompanies, totals.occupancyCapacity == null ? "영업 객실 근거 미확인" : `가동 ${formatNumber(totals.occupancyReserved)} / ${formatNumber(totals.occupancyCapacity)}실`)],
+      ["예상 매출", won(totals.revenue), measured(totals.revenueCompanies, totals.revenue == null ? "예약·단가 근거 미확인" : "예약 수 × 객실 단가")]
+    ];
+    $("#deskKpis").innerHTML = list.map(([label,value,detail]) => `<div class="desk-kpi"><span>${label}</span><strong${value === "미확인" ? ' class="desk-unknown"' : ""}>${value}</strong><small>${detail}</small></div>`).join("");
+  }
+  function showBar() {
+    const keys = drafts.keys(), n = keys.length;
+    const saved = data.entries.filter(e => !e.archived && e.review_recollection_pending === true);
+    const waiting = isSaving || drafts.saving;
+    $("#deskDraftCount").textContent = waiting ? "변경 사항 저장 중" : n ? `저장 전 수정 ${n}개 분류` : "저장 전 수정 없음";
+    const save = $("#deskSave"), again = $("#deskRecollect");
+    const label = save.querySelector("span") || save;
+    label.textContent = waiting ? "일괄 저장 중…" : n ? `변경 일괄 저장 (${n})` : "변경 일괄 저장";
+    save.disabled = !n || data.busy || waiting || collecting;
+    (again.querySelector("span") || again).textContent = saved.length ? `저장 항목 재수집 (${saved.length})` : "저장 항목 재수집";
+    again.disabled = !saved.length || data.busy || waiting || collecting || saved.some(e => drafts.has(e.key));
+    const lost = keys.filter(k => !entryByKey(k) || entryByKey(k).archived);
+    let orphanButton = $("#deskOrphans");
+    if (lost.length && !orphanButton) {
+      orphanButton = document.createElement("button");
+      orphanButton.id = "deskOrphans";
+      orphanButton.onclick = () => showOrphans(lost);
+      $("#deskDraftCount").after(orphanButton);
+    }
+    if (orphanButton) {
+      orphanButton.hidden = !lost.length;
+      orphanButton.textContent = `원장에서 빠진 수정 ${lost.length}개`;
+      orphanButton.onclick = () => showOrphans(lost);
+    }
+    const notification = drafts.storageWarning || message;
+    if ($("#deskFeedback").textContent !== notification) $("#deskFeedback").textContent = notification;
+    $("#deskFeedback").classList.toggle("is-error", errorMessage || !!drafts.storageWarning);
+  }
+  function showOrphans(keys) {
+    openDialog("원장에서 빠진 수정", keys.map(key => `<p>${esc(key)}</p><textarea readonly aria-label="임시 입력 내용">${esc(JSON.stringify(drafts.get(key), null, 2))}</textarea>`).join(""), [
+      ["닫기", () => $("#dialog").close()], ["표시한 임시 입력 폐기", () => {
+        keys.forEach(key => drafts.remove(key)); $("#dialog").close(); render();
+      }]
+    ]);
+  }
+  function filter(value) { filterName = value; }
+  function matches(group) {
+    if (filterName === "draft" && !dirty(group) || filterName === "issue" && !attention(group) || filterName === "saved" && !pending(group)) return false;
+    if (!query) return true;
+    return [group.label,...group.entries.flatMap(e => [e.company_id,e.major,e.sheet_title,e.region,...e.rooms,drafts.get(e.key)?.rooms])].some(v => String(v || "").toLocaleLowerCase().includes(query));
+  }
+  function showFilters(groups, visible) {
+    const counts = {all:groups.length, issue:groups.filter(attention).length, draft:groups.filter(dirty).length, saved:groups.filter(pending).length};
+    $$("#deskFilters [data-desk-filter]").forEach(b => {
+      b.setAttribute("aria-pressed", String(b.dataset.deskFilter === filterName));
+      const count = b.querySelector("[data-desk-filter-count]");
+      if (count) count.textContent = String(counts[b.dataset.deskFilter]);
+    });
+    $("#deskCount").textContent = `업체 ${visible.length} / ${groups.length}곳`;
+  }
+  function displayGroup(group) {
+    const state = stateOf(group), isOpen = opened.has(group.id), n = group.entries.reduce((sum,e) => sum + e.rooms.length, 0);
+    const categoryHint = group.entries.length > 1 ? `${group.entries.length}개 분류` : group.entries[0].region || "";
+    const toggle = `<button type="button" data-desk-company="${esc(group.id)}" class="desk-expand" aria-expanded="${isOpen}" aria-controls="desk-detail-${esc(group.id)}">${icon(isOpen ? "chevron-down" : "chevron-right")}<span><strong>${esc(group.label)}</strong>${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}</span></button>`;
+    const cell = v => `<td${v === "미확인" ? ' class="desk-unmeasured"' : ""}>${esc(v)}</td>`;
+    return `<td>${toggle}</td><td>${formatNumber(n)}</td>${cell(rate(group.reservationRate))}${cell(rate(group.occupancyRate))}${cell(won(group.revenue))}<td>${tone(...state)}</td>`;
+  }
+  function editorFor(group) {
+    const e = group.entries.find(item => item.key === openedCategory.get(group.id)) || group.entries[0];
+    const category = group.categories.find(c => c.key === e.key);
+    const tabs = group.entries.length > 1 ? `<div class="desk-category-switch" role="group" aria-label="편집할 분류">${group.entries.map(item => `<button data-desk-category="${esc(item.key)}" aria-pressed="${item.key === e.key}">${esc(item.sheet_title)}${drafts.has(item.key) ? " · 수정 중" : ""}</button>`).join("")}</div>` : "";
+    const draft = drafts.get(e.key);
+    const toolbar = `<div class="desk-category-head"><div>${tabs}</div><div class="desk-row-tools"><button data-desk-graph="${esc(group.id)}">${icon("chart-no-axes-combined")}업체 추이</button><button data-desk-archive="${esc(e.key)}" aria-label="${esc(e.sheet_title)} 보관">${icon("archive")}보관</button></div></div>`;
+    const conflict = drafts.conflict(e) ? `<p class="desk-warning" role="status">편집 중 원장이 변경됐습니다. <button data-desk-compare="${esc(e.key)}">변경 내용 비교</button></p>` : "";
+    const rich = BookingDeskEditor.render(e, draft, {day:day(), locked:false, category});
+    return toolbar + conflict + rich + (draft ? `<button class="desk-reset" data-desk-reset="${esc(e.key)}">이 분류의 임시 수정 취소</button>` : "");
+  }
+  function reconcile(visible) {
+    const tbody = $("#deskRows");
+    const prev = new Map([...tbody.children].map(row => [row.dataset.token, row]));
+    let cursor = tbody.firstElementChild;
+    const rowFor = (token, className) => {
+      let row = prev.get(token);
+      if (!row) row = document.createElement("tr");
+      row.dataset.token = token; row.className = className; prev.delete(token);
+      if (row !== cursor) tbody.insertBefore(row, cursor);
+      cursor = row.nextElementSibling;
+      return row;
+    };
+    for (const group of visible) {
+      const open = opened.has(group.id);
+      const row = rowFor("g/" + group.id, "desk-company" + (open ? " is-open" : ""));
+      const html = displayGroup(group);
+      if (row._source !== html) {row.innerHTML = html; row._source = html;}
+      if (!open) continue;
+      const detail = rowFor("d/" + group.id, "desk-row-detail");
+      detail.id = "desk-detail-" + group.id;
+      const e = group.entries.find(item => item.key === openedCategory.get(group.id)) || group.entries[0];
+      const signature = [generation, day(),e.key, data.revision, e.result?.checked_at, e.rules_revision, drafts.conflict(e), data.manifest].join("/");
+      if (detail._source !== signature) {
+        const focused = detail.contains(document.activeElement);
+        if (!focused || detail._generation !== generation || detail._key !== e.key || detail._day !== day()) {
+          detail.innerHTML = '<td colspan="6"><div class="desk-category">' + editorFor(group) + "</div></td>";
+          detail._source = signature; detail._generation = generation; detail._key = e.key; detail._day = day();
+        }
+      }
+      const reset = detail.querySelector("[data-desk-reset]");
+      if (drafts.has(e.key) && !reset) {
+        const button = document.createElement("button");
+        button.className = "desk-reset"; button.dataset.deskReset = e.key; button.textContent = "이 분류의 임시 수정 취소";
+        detail.querySelector(".desk-category").append(button);
+      } else if (!drafts.has(e.key)) reset?.remove();
+    }
+    for (const old of prev.values()) old.remove();
+    if (!visible.length) tbody.innerHTML = '<tr><td colspan="6" class="desk-empty">' + (query ? "검색어와 일치하는 업체가 없습니다." : filterName === "draft" ? "수정 중인 업체가 없습니다." : "해당하는 업체가 없습니다.") + "</td></tr>";
+  }
+  function drawRows() {
+    if (!data || view !== "desk") return;
+    const groups = figures().groups, visible = groups.filter(matches);
+    showFilters(groups, visible); reconcile(visible); showBar(); icons();
+  }
+  function draftChanged(entry, raw) {
+    const before = [drafts.has(entry.key), drafts.problem(entry)].join("/");
+    drafts.set(entry, raw);
+    if (message) setMessage("");
+    showBar();
+    if (!query && before === [drafts.has(entry.key), drafts.problem(entry)].join("/")) return;
+    if (!renderFrame) renderFrame = requestAnimationFrame(() => { renderFrame = 0; drawRows(); });
+  }
+  function render() {
+    if (!data || view !== "desk") return;
+    ensureStore();
+    loadHistory();
+    const result = figures();
+    showKpis(result.totals); drawRows();
+    showLastDate();
+    resumeSave();
+    showTrend();
+  }
+  const trendLabels = [["예약률","reservationRate","reservationCompanies"],["추정 가동률","occupancyRate","occupancyCompanies"],["예상 매출","revenue","revenueCompanies"]];
+  function spark(points, field, label) {
+    const values = points.map(row => row.totals[field]);
+    const known = values.filter(Number.isFinite);
+    if (!known.length) return '<span class="desk-chart-empty">기간 내 확인된 자료 없음</span>';
+    const top = field === "revenue" ? Math.max(1, ...known) : 1;
+    let previous = null, drawing = "";
+    for (const [i,v] of values.entries()) {
+      if (!Number.isFinite(v)) {previous = null; continue;}
+      const x = 6 + i * 268 / Math.max(1, values.length - 1), y = 46 - v * 39 / top;
+      if (previous) drawing += `<line x1="${previous.x}" y1="${previous.y}" x2="${x}" y2="${y}" stroke="currentColor" stroke-width="2" />`;
+      drawing += `<circle cx="${x}" cy="${y}" r="2.7" fill="currentColor"><title>${points[i].date} · ${field === "revenue" ? won(v) : rate(v)}</title></circle>`;
+      previous = {x,y};
+    }
+    return `<svg class="desk-spark" viewBox="0 0 280 53" role="img" aria-label="${label} 추이 · ${known.length}일 확인"><path d="M6 46H274" stroke="#cfdbd6" />${drawing}</svg>`;
+  }
+  let trendSignature = "";
+  function showTrend() {
+    if (!$("#deskTrend").open) return;
+    const slot = $("#deskTrendContent");
+    const key = stamp() + "/" + businessMode + "/" + (historyResponse ? "ready" : historyError || "waiting");
+    if (trendSignature === key) return;
+    trendSignature = key;
+    if (!historyResponse || historyKey !== stamp()) {
+      slot.innerHTML = historyError ? `<p>${esc(historyError)} <button data-desk-history-retry>이력 다시 조회</button></p>` : '<p role="status">14일 수집 이력을 불러오는 중입니다.</p>';
+      return;
+    }
+    const midnight = historyStamp(day());
+    if (midnight == null) return;
+    const points = Array.from({length:14}, (_,i) => {
+      const date = new Date(midnight - (13-i)*86400000).toISOString().slice(0,10);
+      return {date, totals:deskMetrics(data.entries, date, {historyByKey:historyResponse.historyByKey, mode:businessMode,parserVersion:data.parser_version}).totals};
+    });
+    const charts = trendLabels.map(([label, field]) => `<div><strong>${label}</strong>${spark(points,field,label)}<small>${points[0].date.slice(5)} — ${day().slice(5)}</small></div>`).join("");
+    const table = points.slice().reverse().map(p => `<tr><th scope="row">${p.date}</th>${trendLabels.map(([,f,c]) => `<td>${f === "revenue" ? won(p.totals[f]) : rate(p.totals[f])} <small>(${p.totals[c]}곳)</small></td>`).join("")}</tr>`).join("");
+    slot.innerHTML = `<div class="desk-charts">${charts}</div><details><summary>날짜별 수치와 집계 업체 수</summary><div class="desk-history-scroll"><table><thead><tr><th>체크인</th><th>예약률</th><th>추정 가동률</th><th>예상 매출</th></tr></thead><tbody>${table}</tbody></table></div></details>`;
+  }
+  function showLastDate() {
+    const dates = data.entries.filter(e => !e.archived).map(e => e.result?.date).filter(Boolean).sort();
+    const latest = dates.at(-1), button = $("#deskLatest");
+    if (!button) return;
+    button.hidden = !latest || day() <= latest;
+    if (!button.hidden) {
+      button.textContent = "최근 수집일 보기 · " + latest.slice(5).replace("-", ".");
+      button.onclick = () => { $("#checkin").value = latest; render(); };
+    }
+  }
+  let resolving = false, nextCheck = 0;
+  function resumeSave() {
+    if (!drafts?.pending || isSaving || resolving || Date.now() < nextCheck) return;
+    resolving = true; nextCheck = Date.now() + 10000;
+    drafts.reconcile(data, api).then(reply => {
+      if (!reply) return;
+      generation++;
+      setMessage("이전에 요청한 변경의 저장을 확인했습니다.");
+      return refresh(true);
+    }).catch(err => setMessage(err.message, true)).finally(() => {
+      resolving = false; if (view === "desk") showBar();
+    });
+  }
+  function showConflict(e) {
+    const draft = drafts.get(e.key);
+    const column = (name, raw) => `<section><h3>${name}</h3><p>기본 단가 ${esc(raw.price || "미입력")}원</p><ul>${String(raw.rooms || "").split("\n").map(n => `<li>${esc(n)} · ${esc(raw.unit_prices?.[n] || "기본 단가")}</li>`).join("")}</ul></section>`;
+    openDialog("원장과 임시 수정 비교", '<div class="change-grid">' + column("현재 원장", BookingDeskDrafts.initial(e)) + column("내 입력",draft) + "</div>", [
+      ["닫기", () => $("#dialog").close()], ["현재 원장 기준으로 내 입력 유지", () => {
+        drafts.rebase(e); generation++; $("#dialog").close(); render();
+      },true]
+    ]);
+  }
+  function stageApproval(entry, approval) {
+    drafts.stageApproval(entry, approval, data);
+    generation++; setMessage("상품 포함·제외 결정을 일괄 저장 목록에 담았습니다."); render();
+  }
+  function dbKeys() { return data.entries.filter(e => !e.archived && e.review_recollection_pending === true).map(e => e.key); }
+  async function save() {
+    if (!drafts?.size || isSaving || drafts.saving || data.busy) return;
+    isSaving = true; setMessage("입력한 변경을 한 번에 저장하고 있습니다."); showBar();
+    let written = false;
+    try {
+      const result = await drafts.submit(data, api);
+      written = true;
+      const current = await refresh(true);
+      generation++;
+      setMessage(result.saved_keys.length + (current ? "개 분류를 저장했습니다. 저장 항목을 재수집할 수 있습니다." : "개 분류를 저장했습니다. 최신 원장 연결을 기다리고 있습니다."));
+    } catch (err) {
+      setMessage((written ? "저장 후 결과 확인 중 오류 · " : "저장 확인 필요 · ") + err.message, true);
+    } finally { isSaving = false; render(); }
+  }
+  async function collectSaved() {
+    const keys = dbKeys();
+    if (!keys.length || data.busy || isSaving || collecting) return;
+    if (keys.some(k => drafts.has(k))) {setMessage("재수집할 항목에 저장 전 수정이 남아 있습니다.", true); return;}
+    collecting = true; showBar();
+    try {await recollectReviews(keys,"saved"); setMessage(`저장한 ${keys.length}개 분류의 재수집을 요청했습니다.`);}
+    catch(err) {setMessage(err.message,true);}
+    finally {collecting = false; render();}
+  }
+  function archived() {
+    const entries = data.entries.filter(e => e.archived);
+    openDialog("보관 항목", entries.length ? entries.map(e => `<p class="desk-archived-line"><strong>${esc(companyName([e]))}</strong><button data-desk-restore="${esc(e.key)}">복원</button></p>`).join("") : empty("보관한 항목이 없습니다."), [["닫기", () => $("#dialog").close()]]);
+    for (const b of $$("#dialog [data-desk-restore]")) b.onclick = () => confirmListRemoval([b.dataset.deskRestore], false);
+  }
+  function handleClick(event) {
+    const b = event.target.closest("button");
+    if (!b) return;
+    const a = b.dataset;
+    if (a.deskCompany !== undefined) {
+      if (opened.has(a.deskCompany)) opened.delete(a.deskCompany); else opened.add(a.deskCompany);
+      drawRows();
+      const focus = [...$("#deskRows").querySelectorAll("[data-desk-company]")].find(el => el.dataset.deskCompany === a.deskCompany);
+      focus?.focus({preventScroll:true});
+    } else if (a.deskCategory) {
+      const entry = entryByKey(a.deskCategory);
+      openedCategory.set(String(entry.company_id || entry.key), entry.key); generation++; drawRows();
+      [...$("#deskRows").querySelectorAll("[data-desk-category]")].find(el => el.dataset.deskCategory === entry.key)?.focus({preventScroll:true});
+    } else if (a.deskGraph) {
+      const group = figures().groups.find(g => g.id === a.deskGraph);
+      return openTrend(group.entries[0].key, group.entries);
+    } else if (a.deskCompare) showConflict(entryByKey(a.deskCompare));
+    else if (a.deskReset) {
+      const key = a.deskReset;
+      const grouped = !!drafts.approvalFor(key);
+      const label = grouped ? "업체의 상품 배정 취소" : "이 분류의 임시 수정 취소";
+      openDialog(label, grouped ? "<p>상품 포함·제외와 분류 배정을 취소합니다. 별도로 입력한 다른 분류의 수정은 유지됩니다.</p>" : `<p>${esc(entryByKey(key).sheet_title)}의 입력을 원장 값으로 되돌립니다.</p>`, [
+        ["계속 편집", () => $("#dialog").close()], ["임시 수정 취소", () => {
+          drafts.remove(key); generation++; $("#dialog").close(); render();
+        },true]]);
+    } else if (a.deskArchive) {
+      if (drafts.has(a.deskArchive)) {setMessage("이 분류의 임시 수정을 먼저 저장하거나 취소해 주세요.", true);return;}
+      confirmListRemoval([a.deskArchive], true);
+    } else if (a.deskReload !== undefined) return refresh(true);
+  }
+  function bind() {
+    BookingDeskEditor.bind($("#deskRows"), {getEntry:entryByKey, getDraft:key => drafts?.get(key), onDraft:draftChanged, day, onAdvanced:guarded(entry => openItemRules(entry.key))});
+    $("#deskRows").addEventListener("click",guarded(handleClick));
+    $("#deskSearch").oninput = e => {query = e.target.value.trim().toLocaleLowerCase(); drawRows();};
+    $("#deskFilters").onclick = e => {const b=e.target.closest("[data-desk-filter]"); if (b) {filter(b.dataset.deskFilter);drawRows();}};
+    $("#deskTrend").addEventListener("toggle", () => {if (data && $("#deskTrend").open) {loadHistory(); showTrend();}});
+    $("#deskTrendContent").addEventListener("click", e => {if(e.target.closest("[data-desk-history-retry]")) {loadHistory(true);showTrend();}});
+    $("#deskSave").onclick = guarded(save); $("#deskRecollect").onclick = guarded(collectSaved);
+    const mode = $("#deskMode");
+    if (mode) mode.onchange = () => {businessMode=mode.value;render();};
+    if ($("#deskOrder")) $("#deskOrder").onclick = guarded(openOrderEditor);
+    if ($("#deskArchived")) $("#deskArchived").onclick = guarded(archived);
+  }
+  function volatile() { return !!drafts?.size && !!drafts.storageWarning; }
+  return {bind,render,stageApproval,filter,reportError,volatile,approval:key => drafts?.approvalFor?.(key)};
+})();

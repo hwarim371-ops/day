@@ -1,0 +1,103 @@
+.desk-editor {
+  --edit-green: #12604c;
+  --edit-line: #d6e0db;
+  --edit-muted: #53665e;
+  --edit-amber: #865806;
+  --edit-red: #a73827;
+  color: #19392d;
+  background: #f5f8f6;
+  border-inline-start: 3px solid #76a08d;
+  padding: 18px clamp(12px, 2vw, 32px) 16px;
+  text-align: start;
+  white-space: normal;
+  font-size: 14px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+.desk-editor *, .desk-editor *::before, .desk-editor *::after { box-sizing: border-box; }
+.desk-editor [hidden] { display: none !important; }
+.desk-editor .desk-sr {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
+.desk-edit-header { display: flex; gap: 12px; align-items: baseline; justify-content: space-between; }
+.desk-edit-header h3 { margin: 0; font-size: 17px; font-weight: 700; }
+.desk-edit-header h3 span { font-size: 13px; color: var(--edit-muted); font-weight: 500; }
+.desk-edit-header a { color: var(--edit-green); font-size: 13px; white-space: nowrap; }
+.desk-edit-fields { margin: 13px 0 0; padding: 0; min-width: 0; border: 0; }
+.desk-edit-issue, .desk-remove-confirm, .desk-editor [data-desk-validation] {
+  display: flex; gap: 9px; align-items: baseline; margin: 10px 0 0; padding: 7px 10px;
+  color: var(--edit-amber); border-left: 2px solid #d89d34; background: #fff5df;
+  overflow-wrap: anywhere; font-size: 13px;
+}
+.desk-edit-issue strong { flex: none; }
+.desk-editor input:not([type="checkbox"]), .desk-editor textarea {
+  display: block; width: 100%; min-width: 0; height: auto; min-height: 36px; margin: 0;
+  border: 1px solid #b7c9bf; border-radius: 5px; color: #19392d; background: #fff;
+  padding: 6px 9px; line-height: 1.4; font: inherit; font-size: 14px;
+}
+.desk-editor input::placeholder, .desk-editor textarea::placeholder { color: #6c7c73; }
+.desk-editor :is(input, button, textarea, summary, a):focus-visible { outline: 2px solid var(--edit-green); outline-offset: 2px; }
+.desk-editor input[aria-invalid="true"] { border-color: var(--edit-red); background: #fff6f3; }
+.desk-edit-controls { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: baseline; margin: 0 0 12px; }
+.desk-editor .desk-base-line { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.desk-base-line span { white-space: nowrap; }
+.desk-base-line small { color: var(--edit-muted); font-size: 12px; font-weight: 400; }
+.desk-editor .desk-base-line input { width: 128px; text-align: right; }
+.desk-meta { flex: 1 1 185px; min-width: 0; }
+.desk-editor details > summary { cursor: pointer; color: var(--edit-green); font-size: 13px; font-weight: 600; }
+.desk-meta > div { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 10px; padding: 8px 0; }
+.desk-meta > div label, .desk-edit-paste label { display: grid; gap: 4px; }
+.desk-room-grid { border-block: 1px solid var(--edit-line); background: white; }
+.desk-room-head, .desk-room-line {
+  display: grid;
+  grid-template-columns: minmax(90px, 1.55fr) minmax(100px, 1.1fr) minmax(82px, .75fr) 32px;
+  gap: 8px; align-items: center; padding: 4px 8px;
+}
+.desk-room-head { padding-block: 8px; color: var(--edit-muted); background: #eaf0ec; font-size: 12px; font-weight: 600; }
+.desk-room-line + .desk-room-line { border-top: 1px solid #e7ede9; }
+.desk-room-head > :nth-child(3), .desk-room-line [data-desk-room-price] { text-align: right; }
+.desk-room-source { display: flex; gap: 2px 8px; align-items: baseline; flex-wrap: wrap; }
+.desk-room-observed, .desk-room-quoted { font-size: 12px; line-height: 1.5; }
+.desk-room-available, .desk-room-confirmed { color: var(--edit-green); font-weight: 600; }
+.desk-room-unknown, .desk-unquoted { color: var(--edit-amber); }
+.desk-editor button { cursor: pointer; }
+.desk-editor .desk-room-remove {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 32px; min-height: 32px; width: 32px; padding: 0; color: #56695e; border-color: transparent; background: transparent; font-size: 21px;
+}
+.desk-editor .desk-room-remove:hover { color: var(--edit-red); background: #fff2ee; }
+.desk-edit-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 9px 0 0; }
+.desk-edit-actions button, .desk-edit-paste button {
+  background: white; color: var(--edit-green); border: 1px solid #b7c9bf; border-radius: 5px; padding: 6px 10px;
+  font-size: 13px; line-height: 1.4; min-height: 32px;
+}
+.desk-edit-actions button:hover, .desk-edit-paste button:hover { background: #eaf3ed; }
+.desk-edit-paste { margin-block-start: 10px; }
+.desk-edit-paste button { margin-block-start: 5px; }
+.desk-group-ranges { margin-top: 10px; }
+.desk-group-ranges ul { margin: 6px 0; padding-inline-start: 20px; font-size: 13px; }
+.desk-remove-confirm { align-items: flex-start; }
+.desk-remove-confirm input { margin: 2px 0 0; flex: none; }
+.desk-remove-confirm small { display: block; }
+.desk-editor [data-desk-validation] { color: var(--edit-red); border-color: #c55038; background: #ffefe9; }
+.desk-evidence { border-top: 1px solid var(--edit-line); padding-top: 10px; margin-top: 13px; }
+.desk-editor .desk-evidence [data-desk-evidence] { font-size: 13px; }
+@media (max-width: 760px) {
+  .desk-editor { padding: 12px 8px; }
+  .desk-edit-fields { margin-top: 8px; }
+  .desk-edit-controls { gap: 6px 12px; }
+  .desk-meta { flex-basis: 100%; }
+  .desk-meta > div { grid-template-columns: 1fr; }
+  .desk-room-head, .desk-room-line {
+    grid-template-columns: minmax(70px,1.55fr) minmax(62px,.95fr) 26px;
+    grid-template-areas: "name price remove" "source source source"; gap: 3px 5px; padding: 6px 5px;
+  }
+  .desk-room-head { grid-template-areas: "name price remove"; }
+  .desk-room-head > :nth-child(2) { display: none; }
+  .desk-room-line [data-desk-room-name] { grid-area: name; }
+  .desk-room-head > :nth-child(3), .desk-room-line [data-desk-room-price] { grid-area: price; }
+  .desk-editor .desk-room-remove { grid-area: remove; width: 26px; }
+  .desk-room-source { grid-area: source; }
+  .desk-room-source::before { content: "선택일"; font-size: 11px; color: var(--edit-muted); }
+  .desk-editor input:not([type="checkbox"]), .desk-editor textarea { font-size: 16px; }
+}

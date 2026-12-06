@@ -288,6 +288,31 @@ function doGet() {
   } catch (_) { return HtmlService.createHtmlOutput('소유자 Google 계정으로 로그인해 주세요.'); }
 }
 
+function deskHistory_(date) {
+  const stamp = Date.parse(date + 'T00:00:00Z');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < '0001-01-01' || !Number.isFinite(stamp)
+      || new Date(stamp).toISOString().slice(0, 10) !== date) throw new Error('조회 날짜를 확인해 주세요.');
+  const start = new Date(Math.max(Date.parse('0001-01-01T00:00:00Z'), stamp - 13 * 86400000)).toISOString().slice(0, 10);
+  const id = setting_('CURRENT_MANIFEST_ID'), history = json_(manifest_(id).files['history.json']);
+  const pick = (row, fields) => Object.fromEntries(fields.filter(k => Object.prototype.hasOwnProperty.call(row, k)).map(k => [k, row[k]]));
+  const historyByKey = {};
+  for (const [key, records] of Object.entries(history)) {
+    if (!/^[a-f0-9]{20}$/.test(key)) continue;
+    const days = new Map();
+    for (const record of records) {
+      if (!record || !(start <= record.date && record.date <= date)) continue;
+      const row = pick(record, ['date', 'reserved', 'total', 'revenue', 'occupancy_evidence', 'counting_eligible',
+        'pricing_verified', 'observation_reason', 'review_recollection_pending']);
+      if (record.business_adjustment) row.business_adjustment = pick(record.business_adjustment,
+        ['policy_version', 'date', 'reason', 'assumed_closed', 'day_type', 'sufficient', 'weekday_rate', 'weekend_rate']);
+      if (record.raw_observation) row.raw_observation = pick(record.raw_observation, ['closed', 'total', 'confirmed_sold']);
+      days.set(record.date, row);
+    }
+    if (days.size) historyByKey[key] = Array.from(days.values()).sort((a, b) => a.date.localeCompare(b.date));
+  }
+  return {date, start, manifest:id, historyByKey};
+}
+
 function uiRequest(path, payload, requestId) {
   try {
     owner_();
@@ -295,6 +320,9 @@ function uiRequest(path, payload, requestId) {
     if (path === '/api/jobs') {
       const ids = JSON.parse(props_().getProperty('RECENT_JOB_IDS') || '[]');
       return {ok: true, value: {jobs: ids.map(id => summaryJob_(id))}};
+    }
+    if (path.startsWith('/api/desk-history?date=')) {
+      return {ok: true, value: deskHistory_(path.slice('/api/desk-history?date='.length))};
     }
     if (path.startsWith('/api/history?key=')) {
       const key = decodeURIComponent(path.split('=')[1]);
@@ -325,6 +353,9 @@ function uiRequest(path, payload, requestId) {
 function dispatch_(kind, payload, requestId, origin) {
   if (!UUID.test(requestId || '')) throw new Error('새 화면에서 다시 요청해 주세요.');
   if (!payload || typeof payload !== 'object' || JSON.stringify(payload).length > 1500000) throw new Error('요청 크기가 너무 큽니다.');
+  if (payload.desk_batch === true && (kind !== 'apply' || payload.desk_request_id !== requestId ||
+      payload.collect_after !== false || payload.review_edit !== true || payload.force_manual === true))
+    throw new Error('일괄 저장 요청이 올바르지 않습니다.');
   const existing = findJob_(requestId);
   if (existing) {
     if (existing.kind !== kind || JSON.stringify(existing.payload) !== JSON.stringify(payload)) throw new Error('중복 요청 내용이 다릅니다.');

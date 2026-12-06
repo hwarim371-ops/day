@@ -11,7 +11,7 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from test_manager import fixture, FakeCollector
-from booking_business import POLICY, assess, annotate_history, recover_history_reviews, reviewed_histories, workbook_bytes
+from booking_business import POLICY, assess, annotate_history, desk_history, recover_history_reviews, reviewed_histories, workbook_bytes
 from booking_manager import Manager
 from booking_store import entry_key
 from openpyxl import load_workbook
@@ -28,6 +28,22 @@ def history(start=date(2026, 10, 19), count=28, weekday=8, weekend=4):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_desk_history_window_keeps_failure_and_omits_unobserved_dates(self):
+        raw = {"date": "2026-12-01", "occupancy_evidence": "unknown", "counting_eligible": False,
+               "raw_observation": {"closed": 2, "total": 2, "confirmed_sold": 0, "other": 99}}
+        rows = {"cat": [{"date": day, "total": 2, "reserved": 0, "details": "not needed"}
+                        for day in ("2026-12-06", "2026-11-22", "2026-11-23", "2026-12-01", "2026-12-07")] + [raw]}
+        found = desk_history(rows, "2026-12-06")
+        self.assertEqual((found["start"], found["manifest"]), ("2026-11-23", None))
+        kept = found["historyByKey"]["cat"]
+        self.assertEqual([r["date"] for r in kept], ["2026-11-23", "2026-12-01", "2026-12-06"])
+        self.assertEqual(kept[1]["raw_observation"], {"closed": 2, "total": 2, "confirmed_sold": 0})
+        self.assertNotIn("reserved", kept[1])
+        self.assertNotIn("details", kept[2])
+        self.assertEqual(desk_history(rows, "2024-02-29")["historyByKey"], {})
+        with self.assertRaises(ValueError):
+            desk_history(rows, "2026-02-29")
+
     def test_sunday_through_thursday_require_a_sustained_pattern(self):
         for offset in range(7):
             day = date(2026, 11, 15) + timedelta(days=offset)
