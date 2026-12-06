@@ -101,8 +101,10 @@ def _add_review_view(wb, state, protected):
     columns = ["업체번호", "캠핑장", "객실 분류", "조회일", "점검 유형", "등록 객실", "매칭 객실",
                "예약가능 관측", "마감 관측", "실제 매진 확인", "금액 확인 객실", "금액 미확인 객실명",
                "원본에서 미확인 객실명", "현재 상태", "점검 사유", "다음 조치", "예약 원본", "과거 예약상품 참고(현재 미검증)",
-               "객실 목록 판정", "날짜·상품 ID 대조 수", "대조 대상 수", "별도 판매상품 제외 수"]
-    ws = _sheet(wb, "점검 목록", columns, [17, 30, 32, 15, 20, 12, 12, 15, 14, 16, 16, 48, 48, 28, 48, 62, 16, 24, 24, 19, 14, 18], protected)
+               "객실 목록 판정", "날짜·상품 ID 대조 수", "대조 대상 수", "별도 판매상품 제외 수",
+               "과거 원본 포함 상품 ID 대조", "상품 ID 근거 확인 수", "ID만 저장된 수", "가장 최근 상품 근거 시각",
+               "구역별 연결 구역 수", "구역 내 개별 상품 수", "구역별 상품 확인 시각"]
+    ws = _sheet(wb, "점검 목록", columns, [17, 30, 32, 15, 20, 12, 12, 15, 14, 16, 16, 48, 48, 28, 48, 62, 16, 24, 24, 19, 14, 18, 30, 22, 20, 26, 20, 20, 26], protected)
     ws["I1"].comment = Comment("예약마감 표시는 관측값이며 실제 예약 완료를 뜻하지 않습니다.", "Camping Insights")
     ws["J1"].comment = Comment("원본이 명시적으로 매진을 확인한 객실 수입니다. 근거가 기록되지 않으면 미확인으로 표시합니다.", "Camping Insights")
     labels = {"pricing": "금액 확인", "availability": "마감 원인 확인", "inventory": "객실 구성 확인", "source": "예약 원본 확인"}
@@ -157,12 +159,23 @@ def _add_review_view(wb, state, protected):
         reason = (r.get("previous_status") if r.get("status") == "수정 저장 완료 · 재수집 대기" else r.get("status"))
         reason = reason or proposal.get("review_reason") or proposal.get("error") or "객실 DB 변경 확인 필요"
         match = entry.get("room_match") or {}
+        catalog = entry.get("catalog_match") or {}
+        group = entry.get("catalog_group_match") or {}
+        catalog_label = {"matched": "등록 객실의 상품 ID 전부 확인", "partial": "일부 등록 객실만 연결",
+                         "registered": "등록 ID 원본 재확인", "unverified": "상품 ID 미확인"}.get(catalog.get("status"))
+        if not waiting and (catalog.get("status") == "matched" or match.get("status") == "matched"):
+            if kind in {"availability", "pricing", "source"}:
+                action = "등록 객실명 유지 · 선택 날짜의 예약 원본과 표시가 재조회"
+        if not waiting and group.get("status") == "matched" and group.get("matched_groups") == len(entry["rooms"]):
+            action = "등록 구역명 유지 · 구역에 연결된 개별 상품의 선택 날짜 재고·표시가 재조회"
         match_label = {"matched": "객실 목록 일치", "partial": "일부 객실 일치", "quantity": "실물 수량 확인 필요",
                        "unverified": "객실 목록 미확인"}.get(match.get("status"), "판정 기록 없음")
         _append(ws, [str(entry.get("company_id", "")), entry.get("major") or entry["sheet_title"], entry["sheet_title"],
                      day, labels[kind], len(entry.get("rooms", [])), r.get("matched"), available, closed, confirmed,
                      r.get("priced_rooms"), "\n".join(missing_price), "\n".join(missing_rooms), status, reason, action, url, previous_url,
-                     match_label, match.get("matched"), match.get("expected"), match.get("excluded_offers")], (), ())
+                     match_label, match.get("matched"), match.get("expected"), match.get("excluded_offers"),
+                     catalog_label, catalog.get("matched"), catalog.get("registered_only"), catalog.get("source_checked_at"),
+                     group.get("matched_groups"), group.get("matched_units"), group.get("source_checked_at")], (), ())
         for column in (12, 13, 14, 15, 16):
             ws.cell(ws._current_row, column).alignment = Alignment(vertical="top", wrap_text=True)
         for column, target in ((17, url), (18, previous_url)):

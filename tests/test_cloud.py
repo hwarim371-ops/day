@@ -16,7 +16,7 @@ from booking_manager import Manager
 import booking_file_lock
 import naver_room_booking_upgraded as core
 from cloud.snapshot import digest, pack, unpack, FILES, legacy_viewer_entry
-from cloud.runner import Bridge, BridgeRequestError, envelope, execute, run
+from cloud.runner import Bridge, BridgeRequestError, backfill_catalogs, envelope, execute, run
 from cloud.build import APP_FILES, web_html
 
 JOB = '9d5db4ef-5c77-4e4c-a461-165c239545ec'
@@ -33,6 +33,33 @@ class FakeBridge:
 
 
 class CloudTests(unittest.TestCase):
+    def test_historical_catalog_backfill_is_optional_checksummed_and_resumable(self):
+        claim = {'job': {'kind': 'collect', 'payload': {'all': True}}}
+        manager = self.manager
+        other = {'12345': {'checked_at': '2026-11-21T22:00:00', 'snapshot': {'roomCards': []}}}
+        with patch.dict(manager.data, {'catalogs': other}):
+            bundle = pack(manager)
+        saved = {'sha256': digest(bundle), 'bundle': base64.b64encode(bundle).decode()}
+        bridge = FakeBridge()
+        with patch.object(bridge, 'call', side_effect=[saved, dict(saved, sha256='0'*64),
+                          {'missing': True}, {'missing': True}]) as read, \
+                patch.object(manager, 'ingest_catalog_history', create=True) as ingest:
+            backfill_catalogs(bridge, manager, claim)
+            self.assertFalse(read.called)
+            claim['catalog_history_as_of'] = '2026-12-06'
+            backfill_catalogs(bridge, manager, claim)
+            ingest.assert_called_once_with(other)
+            self.assertEqual(manager.data['weekly_catalog_backfill_v1']['completed'], [1])
+            backfill_catalogs(bridge, manager, claim)
+            self.assertEqual(read.call_count, 2)
+            claim['catalog_history_as_of'] = '2026-12-07'
+            backfill_catalogs(bridge, manager, claim)
+            self.assertEqual([c.kwargs['week'] for c in read.call_args_list], [1, 2, 2, 3])
+            reopened = Manager(manager.store.folder)
+            claim['catalog_history_as_of'] = '2026-12-08'
+            backfill_catalogs(bridge, reopened, claim)
+            self.assertEqual(read.call_count, 4)
+
     def test_browser_runner_is_pinned_to_supported_os(self):
         workflow = (Path(__file__).resolve().parents[1] / "cloud/workflows/collect.yml").read_text(encoding="utf-8")
         self.assertIn("runs-on: ubuntu-24.04", workflow)

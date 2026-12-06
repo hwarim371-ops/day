@@ -164,6 +164,8 @@ class DetailReader:
         titles_per_item = Counter(key[1] for key in candidates)
         unseen = [(key, card) for key, card in candidates.items() if titles_per_item[key[1]] == 1
                   and (key not in self.cache or self.cache[key]["detailCheck"] == "unavailable" and self.attempts[key] < 2)]
+        # A recheck should reach rooms deferred by the first pass before repeating failed reads.
+        unseen.sort(key=lambda item: self.attempts[item[0]])
         start = time.monotonic()
         deadline = start + min(15, max(0, self.remaining_seconds))
         try:

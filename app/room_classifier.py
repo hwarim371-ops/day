@@ -4,6 +4,8 @@ from collections import defaultdict
 from urllib.parse import parse_qs, urlsplit
 
 PARSER_VERSION = "room-items-10"
+MANUAL_SCOPE_REASON = "수기 등록 목록 밖 · 이 분류의 집계 제외"
+USER_EXCLUSION_REASON = "사용자가 제외한 상품"
 
 _PROMOTION = re.compile(r"쿠폰|프로모션|이벤트|할인|혜택|특가")
 _PROMO_PREFIX = re.compile(r"^\[([^\[\]]+)\]\s*")
@@ -110,7 +112,9 @@ def classify(card, rules=None):
     key = normalize(title)
     rule = (rules or {}).get(item_key(card), {})
     if rule.get("mode") == "exclude":
-        return "excluded", "사용자가 제외한 상품"
+        return "excluded", USER_EXCLUSION_REASON
+    if rule.get("mode") == "outside_manual_list":
+        return "excluded", MANUAL_SCOPE_REASON
     category = non_booking_card(card)
     if category:
         return "excluded", category

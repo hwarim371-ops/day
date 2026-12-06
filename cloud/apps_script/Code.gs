@@ -655,11 +655,19 @@ function worker_(payload, nonce, context) {
     // Already-open review dialogs can still submit the old combined action.
     const saveReview = job.kind === 'approve-review' || (job.kind === 'apply' && job.payload.review_edit === true);
     const workerPayload = saveReview ? Object.assign({}, job.payload, {collect_after: false}) : job.payload;
-    return {lease: job.lease, job: {kind: job.kind, payload: workerPayload}, bundle: Utilities.base64Encode(bundle), sha256: manifest.sha256};
+    return {lease: job.lease, job: {kind: job.kind, payload: workerPayload}, bundle: Utilities.base64Encode(bundle), sha256: manifest.sha256,
+      catalog_history_as_of: job.kind === 'collect' && job.payload.all === true ? job.started_at.slice(0, 10) : null};
   }
   if (!same_(job.lease, payload.lease) || job.execution !== payload.execution) throw bridgeError_('INVALID_LEASE', '이 작업을 처리할 실행 권한이 일치하지 않습니다.');
   if (payload.action === 'commit' && current_().job_id === job.id) return {saved: true};
   if (TERMINAL.includes(job.state) || props_().getProperty('ACTIVE_JOB_ID') !== job.id) throw bridgeError_('JOB_NOT_ACTIVE', '종료되거나 중단된 작업입니다. 화면에서 새 작업을 시작해 주세요.');
+  if (payload.action === 'catalog_history') {
+    if (job.kind !== 'collect' || job.payload.all !== true || !job.worker_started || ![1, 2, 3].includes(payload.week))
+      throw bridgeError_('INVALID_ACTION', '전체 수집의 객실 목록 대조 요청만 가능합니다.');
+    if (job.stopRequested) return {stopRequested: true};
+    context.stage = 'catalog_history';
+    return weeklyCatalogBundle_(job, payload.week);
+  }
   if (payload.action === 'progress') {
     context.stage = 'save_progress';
     job.worker_started = true;
@@ -689,6 +697,56 @@ function worker_(payload, nonce, context) {
   saveJob_(job);
   props_().deleteProperty('ACTIVE_JOB_ID');
   return {saved: true};
+}
+
+function weeklyCatalogBundle_(job, week) {
+  // Prefer a weekend inventory, falling back to a nearby full collection in the same window.
+  const anchor = new Date(job.started_at.slice(0, 10) + 'T00:00:00Z'), dayMs = 86400000;
+  const target = anchor.getTime() - ((anchor.getUTCDay() + 1) % 7 + 7 * week) * dayMs;
+  const boundary = offset => new Date(target + offset * dayMs - 9 * 3600000).toISOString();
+  const folder = DriveApp.getFolderById(setting_('SNAPSHOTS_FOLDER_ID'));
+  const folders = folder.searchFolders("trashed = false and createdDate >= '" + boundary(-3)
+    + "' and createdDate < '" + boundary(4) + "'");
+  const candidates = [];
+  for (let i = 0; i < 100 && folders.hasNext(); i++) {
+    const found = folders.next(), name = found.getName();
+    const match = /^(\d{4})(\d{2})(\d{2})_\d{6}_([0-9a-f-]{36})$/.exec(name);
+    if (!match || !UUID.test(match[4])) continue;
+    const day = match[1] + '-' + match[2] + '-' + match[3];
+    const distance = Math.abs(Date.parse(day + 'T00:00:00Z') - target);
+    if (distance <= 3 * dayMs) candidates.push({folder: found, distance, name, day, id: match[4]});
+  }
+  candidates.sort((a, b) => a.distance - b.distance || b.name.localeCompare(a.name));
+  for (const candidate of candidates.slice(0, 12)) {
+    let old;
+    try { old = findJob_(candidate.id); }
+    catch (error) {
+      if (['JOB_RECORD_EMPTY', 'JOB_RECORD_INVALID'].includes(error.bridgeCode)) continue;
+      throw error;
+    }
+    if (!old || old.kind !== 'collect' || old.payload.all !== true || old.payload.date !== candidate.day
+        || !['completed', 'issues'].includes(old.state)) continue;
+    const manifests = candidate.folder.getFilesByName('manifest.json');
+    if (!manifests.hasNext()) continue;
+    const file = manifests.next();
+    if (manifests.hasNext() || file.getSize() > 300000) continue;
+    const contents = file.getBlob().getDataAsString('UTF-8');
+    let manifest;
+    try { manifest = JSON.parse(contents); } catch (_) { continue; }
+    if (!manifest) continue;
+    const outcome = manifest.outcome || {};
+    if (manifest.schema !== 1 || manifest.job_id !== candidate.id || !/^[a-f0-9]{64}$/.test(manifest.sha256 || '')
+        || outcome.kind !== 'collect' || outcome.date !== old.payload.date || outcome.state !== old.state
+        || !Number.isSafeInteger(outcome.total) || outcome.total < 1 || outcome.completed !== outcome.total) continue;
+    const bundles = candidate.folder.getFilesByName('snapshot.zip');
+    if (!bundles.hasNext()) continue;
+    const bundle = bundles.next();
+    if (bundles.hasNext() || bundle.getId() !== manifest.bundle_id || bundle.getSize() > MAX_ZIP) continue;
+    const bytes = bundle.getBlob().getBytes();
+    if (!same_(sha_(bytes), manifest.sha256)) continue;
+    return {bundle: Utilities.base64Encode(bytes), sha256: manifest.sha256};
+  }
+  return {missing: true};
 }
 
 function storeBundle_(bytes, jobId, outcome, response) {

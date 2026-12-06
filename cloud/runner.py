@@ -20,7 +20,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cloud.snapshot import digest, pack, unpack
+from cloud.snapshot import MAX_ZIP, digest, pack, unpack
 
 ID_RE = re.compile(r"^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
 RETRYABLE_CODES = {"BUSY", "SERVICE_TEMPORARY"}
@@ -57,6 +57,8 @@ class Bridge:
         payload = {"action": action, "job_id": self.job_id, "execution": self.execution, "lease": self.lease, **kwargs}
         # Only startup gets a longer recovery window. Never restart collection or DB edits.
         budget, attempts = (480, 12) if action == "claim" else (60, 3) if action == "startup_fail" else (210, 5)
+        if action == "catalog_history":
+            budget, attempts = 35, 1
         deadline = time.monotonic() + budget
         last_error = "클라우드 연결 응답이 없습니다."
         last_code = "CONNECTION_ERROR"
@@ -189,6 +191,39 @@ def execute(bridge, manager, job, published_state=None):
     return response, copy.deepcopy(manager.job)
 
 
+def backfill_catalogs(bridge, manager, claim):
+    as_of = claim.get("catalog_history_as_of")
+    job = claim["job"]
+    if (not isinstance(as_of, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", as_of)
+            or job["kind"] != "collect" or job["payload"].get("all") is not True):
+        return
+    record = manager.data.setdefault("weekly_catalog_backfill_v1", {"completed": []})
+    if record.get("attempted_on") == as_of or len(record["completed"]) == 3:
+        return
+    record["attempted_on"] = as_of
+    for week in (1, 2, 3):
+        if week in record["completed"]:
+            continue
+        try:
+            archive = bridge.call("catalog_history", week=week)
+            if archive.get("stopRequested"):
+                return True
+            if archive.get("missing") is not True:
+                encoded, checksum = archive["bundle"], archive["sha256"]
+                if len(encoded) > 4 * ((MAX_ZIP + 2) // 3) or not re.fullmatch(r"[a-f0-9]{64}", checksum):
+                    raise ValueError("Invalid historical bundle metadata")
+                with tempfile.TemporaryDirectory(prefix="camping-catalog-") as folder:
+                    unpack(base64.b64decode(encoded, validate=True), folder, checksum)
+                    workspace = Path(folder) / "백업" / "통합관리" / "workspace.json"
+                    manager.ingest_catalog_history(json.loads(workspace.read_text(encoding="utf-8"))["catalogs"])
+            record["completed"].append(week)
+        except Exception:
+            # Leave the slot open for another day. The current collection is independent.
+            print("Historical room lookup deferred; proceeding with current collection.", flush=True)
+            break
+    manager.persist()
+
+
 def run(bridge):
     from booking_manager import Manager
     try:
@@ -213,6 +248,8 @@ def run(bridge):
             # Persist the no-retry boundary before any browser or DB operation.
             if bridge.call("progress", progress={"state": "running", "message": "작업 시작 확인 · 수집 준비 중"})["stopRequested"]:
                 raise RuntimeError("Job stopped before execution")
+            if backfill_catalogs(bridge, manager, claim):
+                raise RuntimeError("Job stopped before collection")
             response, progress = execute(bridge, manager, claim["job"], published_state)
             bridge.call("progress", progress={**progress, "message": "Google Drive에 결과 저장 중"})
             bundle = pack(manager)

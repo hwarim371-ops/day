@@ -1241,6 +1241,16 @@ def dated_listing_url(url, route, checkin, nights):
     return parsed._replace(query=urlencode(dates), fragment="").geturl()
 
 
+def linked_place_ids(snapshot):
+    places = set()
+    for link in snapshot.get("placeLinks", []):
+        dest = urlsplit(link)
+        place = PLACE_TAB.fullmatch(dest.path.rstrip("/"))
+        if dest.scheme == "https" and dest.netloc in {"m.place.naver.com", "place.naver.com"} and place:
+            places.add(place[1])
+    return places
+
+
 def dated_sale_listing(snapshot, company_id, merchants, checkin, nights, bound_items, published):
     route = source_route(snapshot.get("url", ""), company_id, merchants)
     if route not in {"room", "booking", "storefront"} or snapshot_occupancy_evidence(snapshot, checkin, nights)[0] != "verified":
@@ -1260,12 +1270,7 @@ def dated_sale_listing(snapshot, company_id, merchants, checkin, nights, bound_i
         businesses.add(match[1])
     if route == "storefront":
         path = urlsplit(snapshot["url"]).path.rstrip("/")
-        place_ids = set()
-        for link in snapshot.get("placeLinks", []):
-            dest = urlsplit(link)
-            place = PLACE_TAB.fullmatch(dest.path.rstrip("/"))
-            if dest.scheme == "https" and dest.netloc in {"m.place.naver.com", "place.naver.com"} and place:
-                place_ids.add(place[1])
+        place_ids = linked_place_ids(snapshot)
         same_place = place_ids == {company_id}
         if place_ids and not same_place:
             return False
@@ -1337,13 +1342,27 @@ class BrowserCollector:
 
     def _recover_bound_rooms(self, company_id, snapshot):
         records = self._bound_items.get(company_id)
-        if (not isinstance(records, dict) or snapshot.get("listingStable") is not True
-                or snapshot.get("occupancy_evidence") != "verified"):
+        if not isinstance(records, dict) or self._detail_reader.blocked:
             return snapshot
-        cards = snapshot["roomCards"]
+        cards = snapshot.get("roomCards", [])
         current_ids = {item_key(c) for c in cards}
-        known_businesses = {m[1] for key in current_ids & records.keys() if (m := BOOKING_ITEM.fullmatch(key))} - self._shared_businesses
-        current_names = {normalize_name(c.get("title")) for c in cards}
+        listing_verified = snapshot.get("listingStable") is True and snapshot.get("occupancy_evidence") == "verified"
+        if listing_verified:
+            known_businesses = {m[1] for key in current_ids & records.keys() if (m := BOOKING_ITEM.fullmatch(key))}
+        else:
+            # An unavailable listing can lead us back to a previously identified item, but
+            # cannot establish a complete inventory. Never follow a redirect to another Place.
+            if (snapshot.get("occupancy_evidence") != "unknown" or not snapshot.get("roomEvidenceFiltered")
+                    or snapshot.get("availabilityNotice") or any(BOOKING_ITEM.fullmatch(key) for key in current_ids)):
+                return snapshot
+            known_businesses = {m[1] for key, choices in records.items() if choices and (m := BOOKING_ITEM.fullmatch(key))}
+            if len(known_businesses) != 1:
+                return snapshot
+            route = source_route(snapshot.get("url", ""), company_id, known_businesses)
+            if not route or route == "storefront" and linked_place_ids(snapshot) != {company_id}:
+                return snapshot
+        known_businesses -= self._shared_businesses
+        current_names = {normalize_name(c.get("title")) for c in cards} if listing_verified else set()
         names = Counter(normalize_name(n) for choices in records.values() for n in choices)
         candidates = []
         for key, choices in records.items():
@@ -1354,19 +1373,32 @@ class BrowserCollector:
             title = choices[0]
             unit = re.sub(r"^\[[^\]]+\]\s*", "", title).strip()
             if (names[normalize_name(title)] != 1 or normalize_name(title) in current_names
-                    or grouped_room_inventory(title) or re.search(r"연박|특가|패키지|그룹존|단체동|\+", title)
-                    or not re.fullmatch(r"[A-Za-z가-힣][A-Za-z가-힣\s-]*\d{1,3}(?:번|호|동)?", unit)):
+                    or grouped_room_inventory(title) or re.search(r"연박|특가|패키지|그룹존|단체동", title)
+                    or listing_verified and ("+" in title or not re.fullmatch(
+                        r"[A-Za-z가-힣][A-Za-z가-힣\s-]*\d{1,3}(?:번|호|동)?", unit))):
                 continue
             url = "https://m.booking.naver.com" + key.removeprefix("product:") + "?" + urlencode(
                 {"startDate": self.checkin.isoformat(), "endDate": (self.checkin + timedelta(days=1)).isoformat()})
             candidates.append({"title": title, "itemKey": key, "itemUrl": url})
         if not candidates:
             return snapshot
+        if not listing_verified:
+            # Spread a bounded lookup across dates instead of always starting with the same sites.
+            offset = self.checkin.toordinal() % len(candidates)
+            candidates = candidates[offset:] + candidates[:offset]
         details = self._detail_reader.read(self._context, candidates, self.checkin)
         recovered = []
         unresolved = {}
         for candidate in candidates:
             proof = details.get(candidate["itemKey"], {})
+            if not listing_verified:
+                receipt = {"source_url": candidate["itemUrl"], "detail_check": proof.get("detailCheck"),
+                           "issue": "등록 상품 상세에서 선택 날짜 객실명·숙박 근거 미확인"}
+                if proof.get("detailCheck") == "verified" and proof.get("detailOvernightUnit") is True:
+                    receipt.update(identity_item_key=candidate["itemKey"], detail_overnight_unit=True, identity_only=True,
+                                   issue="날짜 지정 상세에서 등록 객실 확인 · 업체 예약 목록 미확인")
+                unresolved[candidate["title"]] = receipt
+                continue
             labels = set(proof.get("detailStatusLabels", []))
             sold = bool(labels & CONFIRMED_SALE_LABELS)
             if (proof.get("detailCheck") != "verified" or proof.get("detailOvernightUnit") is not True
@@ -1382,6 +1414,11 @@ class BrowserCollector:
                 "text": candidate["title"], "schemaVersion": 3, "unitEvidence": True, "overnightEvidence": True,
                 "availabilityState": "closed" if sold else "available", "availabilityEvidence": not sold,
                 "reserved": sold, "saleConfirmed": sold, "statusLabels": sorted(labels), "detailOnlySource": True})
+        if not listing_verified:
+            verified = sum(bool(check.get("identity_only")) for check in unresolved.values())
+            self.progress(f"{company_id}: 예약 목록 미확인 · 등록 상품 상세에서 객실명 {verified}/{len(candidates)}개 확인")
+            return {**snapshot, "roomCards": [], "missingDetailChecks": unresolved,
+                    "detailIdentityCount": verified, "listingStable": False}
         if recovered:
             self.progress(f"{company_id}: 목록 미노출 객실 {len(recovered)}개 · 선택 날짜 예약 상세에서 이름·숙박·판매 상태 확인")
         return {**snapshot, "roomCards": [*cards, *recovered], "missingDetailChecks": unresolved}
@@ -1484,13 +1521,27 @@ class BrowserCollector:
             return cached.get("listingSourceUrl", build_naver_room_url(company_id, self.checkin)), cached
 
         self.progress(f"[{log_time()}] 접속: {company_id}")
-        url, snapshot = self._read_dated_listing(company_id, 1)
+        try:
+            url, snapshot = self._read_dated_listing(company_id, 1)
+        except (TimeoutError, self._timeout_error):
+            # Only an ordinary timeout on this property is eligible. Auth/access errors propagate.
+            landed = self._page.url if self._page else ""
+            if not source_route(landed, company_id, set()):
+                raise
+            url = build_naver_room_url(company_id, self.checkin)
+            snapshot = {"url": landed, "roomCards": [], "roomEvidenceFiltered": True, "listingStable": False,
+                        "occupancy_evidence": "unknown", "occupancy_issue": "예약 목록 조회 시간 초과"}
+            snapshot = self._recover_bound_rooms(company_id, snapshot)
+            if not snapshot.get("missingDetailChecks"):
+                raise
         evidence, reason = snapshot_occupancy_evidence(snapshot, self.checkin, 1)
         listing_issue = snapshot.get("occupancy_issue") or booking_listing_issue(snapshot, url)
         if listing_issue:
             evidence, reason = "unknown", listing_issue
         snapshot = {**snapshot, "occupancy_evidence": evidence, "occupancy_issue": reason, "listingSourceUrl": url}
         if evidence != "verified":
+            if evidence == "unknown" and "missingDetailChecks" not in snapshot:
+                snapshot = self._recover_bound_rooms(company_id, snapshot)
             self._snapshots[company_id] = snapshot
             return url, snapshot
         snapshot = self._recover_bound_rooms(company_id, snapshot)
@@ -1628,6 +1679,8 @@ class BrowserCollector:
     def _read_snapshot(self, url: str, *, deadline=None) -> dict:
         if not self._page:
             raise RuntimeError("브라우저가 준비되지 않았습니다.")
+        if self._detail_reader.blocked:
+            raise RuntimeError("네이버 접근 제한: DB를 변경하지 않고 중단합니다.")
 
         timeout_ms = max(self.wait_seconds, 5) * 1000
         def remaining_ms():
@@ -1637,7 +1690,9 @@ class BrowserCollector:
             if left <= 0:
                 raise TimeoutError("연결된 예약 탭 조회 시간 초과")
             return min(timeout_ms, left)
-        self._page.goto(url, wait_until="domcontentloaded", timeout=remaining_ms())
+        response = self._page.goto(url, wait_until="domcontentloaded", timeout=remaining_ms())
+        if response and response.status in (403, 429):
+            raise RuntimeError("네이버 접근 제한: DB를 변경하지 않고 중단합니다.")
         response_text = self._page.inner_text("body", timeout=remaining_ms())
         if any(word in response_text for word in ("서비스 이용이 제한", "접근이 제한", "자동입력 방지", "비정상적인 접근")):
             raise RuntimeError("네이버 접근 제한: DB를 변경하지 않고 중단합니다.")
@@ -1663,8 +1718,12 @@ class BrowserCollector:
         self._reviewing = True
         try:
             url, snapshot = self.refresh_snapshot(company_id)
-            if not verified_dates(snapshot, self.checkin, 1):
-                raise RuntimeError("재점검 화면의 체크인·체크아웃이 요청 날짜와 다릅니다.")
+            if not snapshot.get("detailIdentityCount"):
+                if not verified_dates(snapshot, self.checkin, 1):
+                    raise RuntimeError("재점검 화면의 체크인·체크아웃이 요청 날짜와 다릅니다.")
+                listing_issue = booking_listing_issue(snapshot, url)
+                if listing_issue:
+                    raise RuntimeError(listing_issue)
             return url, snapshot
         finally:
             self._reviewing = False

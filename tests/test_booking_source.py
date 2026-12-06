@@ -1,6 +1,6 @@
 import unittest
 from datetime import date, timedelta
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_room_stays import WORDS, product, view as sample_view
 import naver_room_booking_upgraded as core
@@ -68,6 +68,107 @@ class BookingSource(unittest.TestCase):
         collector.configure_stays({}, {}, {COMPANY: records, COMPANY + "9": {missing_key: ["다른 객실"]}})
         with patch.object(collector._detail_reader, "read") as read:
             self.assertIs(collector._recover_bound_rooms(COMPANY, base), base)
+            read.assert_not_called()
+
+    def test_missing_listing_can_verify_names_but_never_availability_or_revenue(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from openpyxl import Workbook
+        from booking_manager import Manager
+        from booking_store import entry_key
+        from cloud.runner import execute
+        from test_cloud import FakeBridge
+
+        first = "데크 1 (성인2+아이2)"
+        second = "데크 2"
+        key = "product:" + ITEM
+        other = "product:" + MERCHANT + "/items/20"
+
+        class IdentityCollector(core.BrowserCollector):
+            def __enter__(self):
+                self._detail_reader.read = lambda *args: {
+                    key: {"detailCheck": "verified", "detailOvernightUnit": True,
+                          "detailStatusLabels": ["매진"], "detailPriceAmount": 99000},
+                    other: {"detailCheck": "unverified"}}
+                return self
+
+            def _read_snapshot(self, url, **kwargs):
+                return view([], url=PLACE + "/home", roomEvidenceFiltered=True, listingStable=False)
+
+        with TemporaryDirectory() as tmp:
+            wb = Workbook()
+            wb.active.title = "DB"
+            wb.active.append(["고유번호", "대분류", "중분류", "금액", "세분류1", "세분류2"])
+            wb.active.append([COMPANY, "테스트", "캠핑", "", first, second])
+            wb.save(Path(tmp) / core.DB_FILENAME)
+            wb.close()
+            mgr = Manager(tmp)
+            entries, revision = mgr.store.entries()
+            mgr.data["room_bindings"][entry_key(entries[0])] = {core.normalize_name(first): key, core.normalize_name(second): other}
+            with patch.object(core, "BrowserCollector", IdentityCollector):
+                _, job = execute(FakeBridge(), mgr, {"kind": "collect", "payload": {
+                    "all": True, "revision": revision, "date": DAY.isoformat()}})
+            row, = mgr.state()["entries"]
+            result = row["result"]
+            self.assertEqual(job["completed"], 1)
+            self.assertEqual(row["room_match"]["matched"], 1)
+            self.assertFalse(result["counting_eligible"] or result["identity_inventory_verified"])
+            self.assertEqual((result["reserved"], result["total"], result["revenue"]), (None, None, None))
+            check, failed = result["room_checks"]
+            self.assertEqual(check["identity_item_key"], key)
+            self.assertTrue(check["detail_only_source"])
+            self.assertEqual((check["availability_state"], check["reserved"], check["observed_price_amount"]),
+                             ("unknown", None, None))
+            self.assertIsNone(failed["identity_item_key"])
+
+    def test_missing_listing_filters_owners_notices_and_unusable_detail(self):
+        key = "product:" + ITEM
+        intro = "product:/accommodation/" + COMPANY + "/room/0"
+        collector = core.BrowserCollector(DAY, WORDS, False, 5, lambda _: None)
+        base = {"url": PLACE + "/home", "roomEvidenceFiltered": True,
+                "occupancy_evidence": "unknown", "roomCards": [], "listingStable": False}
+        for records, snapshot, rules in [
+            ({COMPANY: {intro: ["자리1"]}}, base, {}),
+            ({COMPANY: {key: ["자리1", "다른자리"]}}, base, {}),
+            ({COMPANY: {key: ["자리1"]}, "99": {key: ["다른자리"]}}, base, {}),
+            ({COMPANY: {key: ["자리1"]}}, {**base, "availabilityNotice": "cutoff"}, {}),
+            ({COMPANY: {key: ["자리1"]}}, {**base, "url": PLACE + "99/home"}, {}),
+            ({COMPANY: {key: ["자리1"]}}, {**base, "url": "https://outside.invalid"}, {}),
+            ({COMPANY: {key: ["자리1"]}}, {**base, "url": STORE, "placeLinks": [PLACE + "99/home"]}, {}),
+            ({COMPANY: {key: ["자리1"]}}, base, {COMPANY: {key: {"mode": "exclude"}}}),
+        ]:
+            collector.configure_stays({}, rules, records)
+            with patch.object(collector._detail_reader, "read") as read:
+                self.assertIs(collector._recover_bound_rooms(COMPANY, snapshot), snapshot)
+                read.assert_not_called()
+
+        collector.configure_stays({}, {}, {COMPANY: {key: ["자리1"]}})
+        storefront = {**base, "url": STORE, "placeLinks": [PLACE + "/home"]}
+        with patch.object(collector._detail_reader, "read", return_value={key: {"detailCheck": "verified", "detailOvernightUnit": True}}):
+            verified = collector._recover_bound_rooms(COMPANY, storefront)
+            self.assertEqual(verified["detailIdentityCount"], 1)
+            self.assertFalse(verified["roomCards"])
+
+    def test_timeout_recovery_only_on_own_place_and_blocked_status_stops(self):
+        collector = core.BrowserCollector(DAY, WORDS, False, 5, lambda _: None)
+        key = "product:" + ITEM
+        collector.configure_stays({}, {}, {COMPANY: {key: ["자리1"]}})
+        collector._page = Mock()
+        collector._page.url = PLACE + "/room"
+        proof = {key: {"detailCheck": "verified", "detailOvernightUnit": True}}
+        with patch.object(collector, "_read_dated_listing", side_effect=TimeoutError), \
+                patch.object(collector._detail_reader, "read", return_value=proof):
+            _, after = collector.recheck_snapshot(COMPANY)
+            self.assertEqual(after["detailIdentityCount"], 1)
+            self.assertFalse(after["roomCards"])
+            self.assertEqual(after["occupancy_evidence"], "unknown")
+            collector._page.url = "https://other.invalid"
+            with self.assertRaises(TimeoutError):
+                collector.refresh_snapshot(COMPANY)
+        collector._page.goto.return_value.status = 403
+        with patch.object(collector._detail_reader, "read") as read:
+            with self.assertRaisesRegex(RuntimeError, "접근 제한"):
+                collector.refresh_snapshot(COMPANY)
             read.assert_not_called()
 
     def check(self, first, alternate=None):

@@ -192,6 +192,9 @@ class QueueTests(unittest.TestCase):
         with patch.object(core, "BrowserCollector", self.collector):
             _, progress = execute(FakeBridge(), self.manager, {"kind": "collect", "payload": payload}, published)
         self.assertEqual((progress["total"], progress["completed"]), (3, 3))
+        rooms = progress["room_matching"]
+        self.assertEqual(rooms["complete"] + rooms["partial"] + rooms["unverified"], 3)
+        self.assertIn("예약·금액 집계 정상", progress["message"])
         self.assertEqual(progress["change_review"], {"pending": 3, "auto_handled": 3, "needs_action": 0,
                                                    "collection_failed": 0, "new": 0})
         self.assertEqual(self.visited, [e.company_id for e in self.entries[:3]])

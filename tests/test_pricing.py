@@ -337,6 +337,8 @@ class PricingIntegration(unittest.TestCase):
         row = self.m.state()["entries"][0]
         self.assertEqual(row["rooms"], ["A-1", "A-2"])
         self.assertEqual(row["proposal"]["added"], ["A-3"])
+        self.assertIn({"title": "A-3", "itemKey": "product:/booking/3/bizes/777/items/5",
+                       "reason": "수기 등록 목록 밖 · 이 분류의 집계 제외"}, row["proposal"]["excluded"])
         self.assertEqual(row["review_kind"], "inventory")
         self.assertFalse(row["result"]["counting_eligible"])
         self.assertEqual(self.m.store.db.read_bytes(), before)
@@ -358,12 +360,26 @@ class PricingIntegration(unittest.TestCase):
         self.assertEqual(row["review_kind"], "inventory")
         self.assertFalse(row["result"]["counting_eligible"])
         self.assertEqual(self.m.store.db.read_bytes(), before)
+        # Older snapshots lacked the product ID and called both exclusions owner choices.
+        old_exclusions = [{"title": "C 사이트(C1-C4)", "reason": "사용자가 제외한 상품"}]
+        result = self.m.data["results"][row["key"]]
+        self.m.data["proposals"][row["key"]]["excluded"] = old_exclusions
+        result["excluded_items"] = old_exclusions
+        self.m.data["catalogs"][row["company_id"]]["checked_at"] = result["checked_at"]
+        restored = self.m.state()["entries"][0]
+        self.assertEqual(restored["proposal"]["excluded"], [
+            {"title": "C 사이트(C1-C4)", "reason": "수기 등록 목록 밖 · 이 분류의 집계 제외", "itemKey": identity}])
+        self.assertEqual(restored["result"]["excluded_items"], restored["proposal"]["excluded"])
+        self.assertEqual(result["excluded_items"], old_exclusions)
         # An explicit owner's exclusion remains different from implicit manual-list filtering.
         self.m.store.meta.setdefault("room_rules", {}).setdefault(row["company_id"], {})[identity] = {"mode": "exclude"}
         self.collect(AddedGroup)
         row = self.m.state()["entries"][0]
         self.assertEqual(row["result"]["status"], "정상")
         self.assertTrue(row["result"]["counting_eligible"])
+        self.assertFalse(row["proposal"]["review"])
+        self.assertIn({"title": "C 사이트(C1-C4)", "itemKey": identity, "reason": "사용자가 제외한 상품"},
+                      row["proposal"]["excluded"])
 
     def test_manual_list_keeps_new_room_type_in_review(self):
         self.save(room_authority="manual", price="50000", price_mode="manual")

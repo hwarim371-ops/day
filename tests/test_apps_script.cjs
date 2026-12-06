@@ -29,6 +29,7 @@ function harness() {
       this.modified = clock; files.set(this.id, this);
     }
     getId() { return this.id; }
+    getName() { return this.name; }
     getLastUpdated() { return new Date(this.modified); }
     getSize() { return this.bytes.length; }
     getBlob() { reads.push({name: this.name, locked: lockHeld}); return new Blob(this.bytes, '', this.name); }
@@ -40,6 +41,11 @@ function harness() {
   class Folder extends File {
     constructor(name) { super(name, ''); this.children = []; }
     createFolder(name) { const folder = new Folder(name); this.children.push(folder); return folder; }
+    searchFolders(query) {
+      const [, first, end] = /createdDate >= '([^']+)' and createdDate < '([^']+)'/.exec(query);
+      const selected = this.children.filter(f => f instanceof Folder && Date.parse(first) <= f.modified && f.modified < Date.parse(end));
+      return {hasNext: () => selected.length > 0, next: () => selected.shift()};
+    }
     createFile(name, text) {
       if (failCreate) throw Error(typeof failCreate === 'string' ? failCreate : 'simulated Drive outage');
       const file = name instanceof Blob ? new File(name.name, name.bytes) : new File(name, text);
@@ -82,6 +88,7 @@ function harness() {
       formatDate: (date, zone, pattern) => {
         assert.equal(zone, 'Asia/Seoul');
         const korea = new Date(date.getTime() + 9 * 3600000).toISOString();
+        if (pattern === 'yyyyMMdd_HHmmss') return korea.slice(0, 10).replaceAll('-', '') + '_' + korea.slice(11, 19).replaceAll(':', '');
         return pattern === 'yyyy-MM-dd HH' ? korea.slice(0, 10) + ' ' + korea.slice(11, 13) : korea.slice(0, 10);
       }
     },
@@ -124,6 +131,33 @@ function harness() {
 
 let tests = 0;
 function test(name, fn) { fn(); tests++; console.log('PASS ' + name); }
+test('leased full job reads only a validated, saved full collection from the selected week', () => {
+  const h = harness();
+  function archive(at, all) {
+    h.setClock(at);
+    const day = at.slice(0, 10), previous = requestId();
+    h.context.saveJob_({id: previous, kind: 'collect', state: 'issues', nonces: [], payload: {all, date: day}});
+    return h.context.storeBundle_([...h.bundle], previous, {kind: 'collect', date: day, state: 'issues', completed: 4, total: 4}, {});
+  }
+  const good = archive('2026-11-28T22:00:00+09:00', true);
+  archive('2026-11-28T23:12:00+09:00', false);
+  h.setClock('2026-12-06T22:00:00+09:00');
+  const {id} = h.start(), claim = h.claim(id).value;
+  assert.equal(claim.catalog_history_as_of, '2026-12-06');
+  assert.equal(h.action(id, claim.lease, 'catalog_history', {week: 1}).code, 'INVALID_ACTION');
+  h.action(id, claim.lease, 'progress', {progress: {}});
+  assert.equal(h.action(id, 'wrong', 'catalog_history', {week: 1}).code, 'INVALID_LEASE');
+  assert.equal(h.action(id, claim.lease, 'catalog_history', {week: 4}).code, 'INVALID_ACTION');
+  const found = h.action(id, claim.lease, 'catalog_history', {week: 1}).value;
+  assert.equal(found.sha256, sha(h.bundle));
+  assert.equal(found.bundle, h.bundle.toString('base64'));
+  assert.equal(h.action(id, claim.lease, 'catalog_history', {week: 2}).value.missing, true);
+  // Neither the manifest nor the worker can direct a read to a file outside the dated folder.
+  const file = h.files.get(good.id), altered = JSON.parse(file.bytes);
+  altered.bundle_id = h.props.get('SEED_FILE_ID');
+  file.setContent(JSON.stringify(altered));
+  assert.equal(h.action(id, claim.lease, 'catalog_history', {week: 1, bundle_id: altered.bundle_id}).value.missing, true);
+});
 test('only owner can install a daily timer and repeated setup keeps one timer', () => {
   const h = harness(); h.setEmail('other@example.com');
   assert.throws(() => h.context.installDailyCollection(), /소유자/);

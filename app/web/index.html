@@ -81,8 +81,8 @@
           ><small id="metricRooms">- 객실</small>
         </div>
         <div>
-          <span>객실 목록 일치</span><strong id="metricMatch">—</strong>
-          <small id="metricMatchRooms">선택 날짜 기준</small>
+          <span>등록 객실명·상품 일치</span><strong id="metricMatch">—</strong>
+          <small id="metricMatchRooms">최근 원본 대조 기준</small>
         </div>
         <div>
           <span>예약·금액 집계 가능</span
@@ -90,7 +90,7 @@
           ><small id="metricNormalRooms">선택 날짜 기준</small>
         </div>
         <div>
-          <span>집계 확인 필요</span><strong class="amber" id="metricIssue">-</strong
+          <span>객실·수량·원본 점검</span><strong class="amber" id="metricIssue">-</strong
           ><small id="metricIssueDetail"></small
           ><small id="metricChanged">- 항목 재수집 대기</small>
         </div>
@@ -122,9 +122,10 @@
                     aria-label="항목 검색" /></label
                 ><select id="statusFilter" aria-label="상태 필터">
                   <option value="active">전체 상태</option>
-                  <option value="issue">확인 필요</option>
+                  <option value="rooms">객실·수량·원본 점검</option>
+                  <option value="issue">예약·금액 포함 점검 전체</option>
                   <option value="changed">수정한 항목</option>
-                  <option value="matched">객실 목록 일치</option>
+                  <option value="matched">등록 객실명·상품 일치</option>
                   <option value="normal">예약·금액 집계 가능</option>
                   <option value="archived">휴지통</option></select
                 ><button id="catalogOrder" class="icon-button" title="목록 순서 편집" aria-label="목록 순서 편집"><i data-lucide="arrow-up-down"></i></button><button id="reload" class="icon-button" title="새로고침">
@@ -185,9 +186,9 @@
         <section id="changesView" class="view hidden">
           <div class="section-toolbar">
             <div>
-              <h2>오류 점검 · DB 수정</h2>
+              <h2>객실 매칭 점검</h2>
               <p id="proposalSummary">변경 후보 없음</p>
-              <p id="reviewGuide">수집·검증 → 오류 캠핑장 통계 제외 → 객실·금액 DB 수정 저장 → 수정한 캠핑장 일괄 재집계</p>
+              <p id="reviewGuide">객실명을 확인하고 수정 사항을 저장하세요. 저장한 캠핑장은 선택한 체크인 날짜로 일괄 재집계할 수 있습니다.</p>
             </div>
             <div class="review-batch">
               <div class="button-group">
@@ -207,9 +208,9 @@
             </div>
           </div>
           <div class="review-selection" id="reviewTriage">
-            <div><strong>수집 결과의 집계 보류 사유</strong><p>객실 목록 일치는 DB와 예약상품 대조를 마친 분류입니다. 금액·마감 사유를 보려면 해당 분류를 여세요. 객실·수량·원본 확인은 수집 당시 객실 구성이나 예약 원본 근거가 부족한 분류입니다.</p></div>
-            <button data-triage="matched" aria-pressed="false">객실 목록 일치</button>
-            <button data-triage="check" aria-pressed="false">객실·수량·원본 확인</button>
+            <div><strong>최근 저장된 객실 대조 결과</strong><p>등록명과 예약상품의 연결 근거를 분류별로 확인할 수 있습니다. 예약 상태와 금액은 각 수집일 기준입니다.</p></div>
+            <button data-triage="check" aria-pressed="true">객실·수량·원본 점검</button>
+            <button data-triage="matched" aria-pressed="false">객실 연결 완료 · 예약·금액 확인</button>
             <button data-triage="decision" aria-pressed="false" hidden>객실 포함·제외 후보</button>
             <small id="reviewTriageUnknown" hidden></small>
           </div>
@@ -221,9 +222,9 @@
           <div class="review-toolbar">
             <label class="search-field"><i data-lucide="search"></i><input id="reviewSearch" type="search" placeholder="캠핑장, 객실명 검색" aria-label="확인 대상 검색"></label>
             <select id="reviewMatchFilter" aria-label="객실 목록 일치 여부">
-              <option value="all">객실 목록 전체</option>
-              <option value="matched">객실 목록 일치</option>
-              <option value="check">객실·수량·원본 확인</option>
+              <option value="check" selected>객실·수량·원본 점검</option>
+              <option value="matched">객실 연결 완료 · 예약·금액 확인</option>
+              <option value="all">점검·집계 보류 전체</option>
               <option value="decision">객실 포함·제외 후보</option>
               <option value="partial">일부 객실 일치</option>
               <option value="quantity">실물 수량 확인 필요</option>

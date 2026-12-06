@@ -259,23 +259,87 @@ function hydrateSavedRoomMatches(entries) {
     e.room_match = {status, date:r.date, matched, expected, excluded_offers:0};
   });
 }
-function selectedRoomMatch(e) {
+function selectedRoomMatch(e, day = $("#checkin").value) {
   const m = e.room_match;
   const reviewedSave = e.review_recollection_pending && e.review_recollection_attempted;
-  if (!m || (m.date || e.result?.date) !== $("#checkin").value || e.result?.superseded
+  if (!m || !day || (m.date || e.result?.date) !== day || e.result?.superseded
       || (!reviewedSave && (e.result?.stale || e.changed || e.review_recollection_pending || e.pending_collection))) return null;
   return ["matched", "partial", "quantity", "unverified"].includes(m.status) ? m : null;
 }
-function roomMatchText(e) {
-  const m = selectedRoomMatch(e);
+function roomMatchText(e, day = $("#checkin").value) {
+  const m = selectedRoomMatch(e, day);
   if (!m) {
     const date = e.room_match?.date || e.result?.date;
-    return date && date !== $("#checkin").value ? "선택일 객실 목록 미확인" : "객실 목록 미확인";
+    return date && date !== day ? "선택일 객실 목록 미확인" : "객실 목록 미확인";
   }
   const count = Number.isInteger(m.matched) && Number.isInteger(m.expected) ? ` ${m.matched}/${m.expected}` : "";
   if (m.status === "quantity") return "상품 매칭" + count + " · 실물 수량 확인 필요";
   if (m.status === "unverified") return "객실 목록 미확인";
   return (m.status === "matched" ? "객실 목록 일치" : "일부 객실 일치") + count;
+}
+function savedMatch(e) {
+  return selectedRoomMatch(e, e.result?.date || e.room_match?.date || "");
+}
+function catalogMatched(e) {
+  if (e.catalog_match) return e.catalog_match.status === "matched";
+  const match = savedMatch(e);
+  return !!match && ["matched", "quantity"].includes(match.status) && match.expected > 0 && match.matched === match.expected;
+}
+function needsRoomReview(e) {
+  if (!catalogMatched(e) || savedMatch(e)?.status === "quantity" || e.room_inventory?.length ||
+      e.result?.occupancy_scope === "room_type" || Object.keys(e.result?.group_offer_reviews || {}).length) return true;
+  if (e.review_recollection_pending && !e.review_recollection_attempted) return true;
+  const p = e.proposal;
+  return reviewKind(e) === "inventory" && !!(p?.added?.length || p?.review?.length || proposalReady(e));
+}
+function catalogMatchText(e) {
+  const match = e.catalog_match;
+  if (!match) return roomMatchText(e, e.result?.date || "");
+  const registered = match.registered_only ? ` · 등록 링크만 있는 객실 ${match.registered_only}개` : "";
+  const sourceDate = match.source_checked_at ? ` · 상품 확인 ${String(match.source_checked_at).slice(0, 10)}` : "";
+  const group = e.catalog_group_match;
+  const groupText = group?.matched_groups ? ` · 묶음명 ${group.matched_groups}/${group.expected_groups}개에서 개별 상품 ${group.matched_units}개 대조` : "";
+  return `객실명·상품 개별 연결 ${match.matched}/${match.expected}${registered}${sourceDate}${groupText}`;
+}
+function catalogRoomText(entry, room) {
+  const catalog = entry.catalog_match;
+  const proof = catalog?.rooms && Object.hasOwn(catalog.rooms, room) ? catalog.rooms[room] : null;
+  const group = entry.catalog_group_match?.groups?.find(group => group.room === room);
+  if (group?.units?.length && !proof?.source_checked_at) {
+    const units = group.units.map(unit => catalogLink({...unit, checkin:group.checkin}, unit.unit));
+    return `묶음 원본 ${esc(group.checkin)} · ${units.join(" · ")}`;
+  }
+  if (!proof) {
+    const prefix = "product:/accommodation/" + entry.company_id + "/room/";
+    const places = reviewItems(entry).filter(item => item.title === room && item.itemKey?.startsWith(prefix)
+      && /^\d+$/.test(item.itemKey.slice(prefix.length)));
+    if (/^\d+$/.test(entry.company_id) && places.length === 1) {
+      const stamp = entry.items_checked_at ? ` · ${String(entry.items_checked_at).slice(0, 10)}` : "";
+      return `<a href="https:\x2f\x2fm.place.naver.com/accommodation/${entry.company_id}/room" target="_blank" rel="noopener">장소 소개명 일치${esc(stamp)}</a> · 예약상품 미확인`;
+    }
+    if (!catalog?.rooms) return "";
+    const r = entry.result;
+    if (Object.hasOwn(r?.duplicate_rate_plans || {}, room) || Object.hasOwn(r?.excluded_group_offers || {}, room)) {
+      return "별도 요금제·묶음 상품";
+    }
+    return "상품 연결 근거 미확인";
+  }
+  const label = proof.source_checked_at ? `원본 확인 ${String(proof.source_checked_at).slice(0, 10)}` : "등록 링크 · 원본 확인 전";
+  return catalogLink(proof, label);
+}
+function catalogLink(proof, label) {
+  const path = /^product:(\/booking\/\d+\/bizes\/\d+\/items\/\d+)$/.exec(proof.item_key || "");
+  if (!path) return esc(label);
+  const url = new URL("https:\x2f\x2fbooking.naver.com" + path[1]);
+  if (proof.checkin && /^\d{4}-\d{2}-\d{2}$/.test(proof.checkin)) {
+    const night = new Date(proof.checkin + "T00:00:00Z");
+    if (Number.isFinite(night.getTime()) && night.toISOString().slice(0, 10) === proof.checkin) {
+      night.setUTCDate(night.getUTCDate() + 1);
+      url.searchParams.set("startDate", proof.checkin);
+      url.searchParams.set("endDate", night.toISOString().slice(0, 10));
+    }
+  }
+  return `<a href="${esc(url.href)}" target="_blank" rel="noopener">${esc(label)}</a>`;
 }
 function confirmedClosure(e) {
   return e.result?.status === "휴장 확인" && e.result.occupancy_evidence === "closed";
@@ -299,6 +363,9 @@ function status(e) {
   }
   if (rawAvailabilityOnly(e) && !e.changed && !e.result.stale) return [e.result.status, "warn"];
   if (roomTypeObservation(e.result) && !e.changed && !e.result.stale) return ["객실 유형 기준 · 실별 예약 미확인", ""];
+  if (e.result.status !== "정상" && !needsRoomReview(e)) {
+    return [e.review_reason_type === "pricing" ? "객실 연결 완료 · 단가 확인" : "객실 연결 완료 · 예약 확인", "warn"];
+  }
   if (e.result.status !== "정상") return ["확인 필요", "warn"];
   if (e.result.stale && e.result.parser_stale_only === true) return ["판독 기준 갱신 · 재수집 예정", ""];
   if (e.result.legacy) return ["이전 기록", ""];
@@ -342,12 +409,14 @@ function visibleEntries() {
   return data.entries
     .filter((e) => (filter === "archived" ? e.archived : !e.archived))
     .filter((e) =>
-      filter === "issue"
+      filter === "rooms"
+        ? (needsAttention(e) || e.review_recollection_pending === true) && needsRoomReview(e)
+        : filter === "issue"
         ? needsAttention(e)
         : filter === "changed"
           ? e.changed
           : filter === "matched"
-            ? selectedRoomMatch(e)?.status === "matched"
+            ? catalogMatched(e)
           : filter === "normal"
             ? normal(e)
             : true,
@@ -461,7 +530,7 @@ async function refresh(force = false) {
       [...selected].filter((k) => data.entries.some((e) => e.key === k)),
     );
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.16.0 · 수집기 " + data.version;
+    $("#version").textContent = "화면 2.17.0 · 수집기 " + data.version;
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -521,22 +590,20 @@ function render() {
   renderJobAlert();
   const active = data.entries.filter((e) => !e.archived),
     counted = active.filter(normal);
-  const matches = active.map(selectedRoomMatch).filter(Boolean);
-  const complete = matches.filter(m => m.status === "matched");
+  const complete = active.filter(catalogMatched);
+  const reviewed = active.filter(e => e.catalog_match || savedMatch(e)).length;
+  const grouped = active.filter(e => !catalogMatched(e) && e.catalog_group_match?.status === "matched").length;
   $("#metricTotal").textContent = active.length;
   $("#metricRooms").textContent =
     "DB 목록 " + active.reduce((s, e) => s + e.rooms.length, 0).toLocaleString() + "개";
-  $("#metricMatch").textContent = matches.length ? complete.length : "—";
-  $("#metricMatchRooms").textContent = matches.length
-    ? `객실 ${complete.reduce((sum, m) => sum + (m.expected || 0), 0).toLocaleString()}개 · 판정 ${matches.length}/${active.length}분류`
-    : "선택일 목록 판정 기록 없음";
+  $("#metricMatch").textContent = reviewed ? complete.length : "—";
+  $("#metricMatchRooms").textContent = reviewed
+    ? `최근 원본 대조 · 판정 ${reviewed}/${active.length}분류${grouped ? ` · 묶음 원본 확인 ${grouped}분류 별도` : ""}` : "저장된 객실 대조 기록 없음";
   $("#metricNormal").textContent = counted.length;
   $("#metricNormalRooms").textContent = `객실 ${counted.reduce((sum, e) => sum + (e.result.total || 0), 0).toLocaleString()}개 · 선택일 기준`;
-  const issues = active.filter(needsAttention), triage = reviewTriage(issues);
-  $("#metricIssue").textContent = issues.length;
-  $("#metricIssueDetail").textContent = triage.matched + triage.check > 0
-    ? `목록 일치 ${triage.matched} · 객실·원본 확인 ${triage.check}` + (triage.unknown ? ` · 선택일 미판정 ${triage.unknown}` : "")
-    : issues.length ? "선택일 객실 목록 판정 미확인" : "";
+  const issues = reviewEntries(), roomReviews = issues.filter(needsRoomReview).length;
+  $("#metricIssue").textContent = roomReviews;
+  $("#metricIssueDetail").textContent = `객실 연결 후 예약·금액 확인 ${issues.length - roomReviews}개 분류`;
   $("#metricChanged").textContent =
     active.filter(pendingCollection).length + "개 분류 재집계 대기";
   $("#addCamp").disabled = data.busy;
@@ -552,7 +619,7 @@ function render() {
   $("#metricDate").textContent = latest
     ? latest.slice(11, 16) + " 확인"
     : "수집 기록 없음";
-  $("#changeCount").textContent = reviewEntries().length;
+  $("#changeCount").textContent = roomReviews;
   $("#collectAll").disabled = data.busy;
   $("#stop").classList.toggle("hidden", !data.busy);
   $("#jobLabel").textContent = data.busy
@@ -1490,7 +1557,7 @@ function sourceReviewNote(e) {
   const recentMissing = e.result?.missing_rooms?.length ? e.result.missing_rooms : p.manual_missing?.length ? p.manual_missing : p.source_missing?.length ? p.source_missing : p.removed;
   const missing = recentMissing?.filter(room => e.rooms.includes(room));
   if (!missing?.length) return "";
-  return `<p class="warning-note">선택 날짜의 수집원에서 확인하지 못한 객실 ${missing.length}개 · DB 목록 유지<br>${esc(missing.join(", "))}</p>`;
+  return `<p class="warning-note">${esc(e.result?.date || "최근 조회")} 예약 원본에서 확인하지 못한 객실 ${missing.length}개 · DB 목록 유지<br>${esc(missing.join(", "))}</p>`;
 }
 function reviewComparison(entry) {
   const items = reviewItems(entry), p = entry.proposal || {};
@@ -1502,9 +1569,16 @@ function reviewComparison(entry) {
     const owners = members.filter(e => e.rooms.some(room => normalize(room) === normalize(item.title)));
     const group = (entry.room_inventory || []).find(group => group.room === item.title);
     const units = item.inventoryUnitCount || group?.count;
-    return `<li><strong>${esc(item.title)}</strong><span>${esc(owners.map(e => e.sheet_title).join(" · "))}${owners.length ? " · " : ""}<b class="${item.decision === "excluded" ? "amber" : ""}">${units ? `묶음 · 개별 객실 ${units}개 후보` : esc(labels[item.decision] || "확인 필요")}</b></span></li>`;
+    const disposition = item.decision === "excluded" && item.reason ? item.reason : labels[item.decision] || "확인 필요";
+    return `<li><strong>${esc(item.title)}</strong><span>${esc(owners.map(e => e.sheet_title).join(" · "))}${owners.length ? " · " : ""}<b class="${item.decision === "excluded" ? "amber" : ""}">${units ? `묶음 · 개별 객실 ${units}개 후보` : esc(disposition)}</b></span></li>`;
   }).join("");
-  return `<div class="change-grid review-comparison"><section><h3>현재 DB · ${entry.rooms.length}개</h3><ul class="review-room-list" aria-label="${esc(entry.sheet_title)} 현재 DB">${entry.rooms.map(room => `<li>${esc(room)}</li>`).join("")}</ul></section><section><h3>${older ? "이전 상품 목록" : "수집된 상품 목록"} · ${items.length}개${members.length > 1 ? " · 업체 전체" : ""}</h3>${items.length ? `<ul class="review-room-list" aria-label="${esc(entry.sheet_title)} 수집된 상품">${list}</ul>` : `<div class="review-no-data" role="status">객실 정보를 가져오지 못했습니다.<strong>기존 DB ${entry.rooms.length}개 유지</strong></div>`}</section></div>${reviewKind(entry) === "source" ? sourceReviewNote(entry) : items.length && proposalReady(entry) ? diffNotes(p) : ""}`;
+  const dbItems = entry.rooms.map(room => {
+    const proof = catalogRoomText(entry, room);
+    return `<li>${esc(room)}${proof ? `<span>${proof}</span>` : ""}</li>`;
+  }).join("");
+  const missingNote = sourceReviewNote(entry);
+  const changes = items.length && proposalReady(entry) ? diffNotes(p) : "";
+  return `<div class="change-grid review-comparison"><section><h3>현재 DB · ${entry.rooms.length}개</h3><ul class="review-room-list" aria-label="${esc(entry.sheet_title)} 현재 DB">${dbItems}</ul></section><section><h3>${older ? "이전 상품 목록" : "수집된 상품 목록"} · ${items.length}개${members.length > 1 ? " · 업체 전체" : ""}</h3>${items.length ? `<ul class="review-room-list" aria-label="${esc(entry.sheet_title)} 수집된 상품">${list}</ul>` : `<div class="review-no-data" role="status">객실 정보를 가져오지 못했습니다.<strong>기존 DB ${entry.rooms.length}개 유지</strong></div>`}</section></div>${missingNote}${changes}`;
 }
 function openItemRules(key) {
   const reviewEntry = data.entries.find(e => e.key === key);
@@ -1766,18 +1840,19 @@ function reviewStage(e) {
 function roomDecisionItems(e) {
   const p = e.proposal;
   if (!p?.changed || p.error || !p.review?.length || e.review_recollection_pending ||
-      !selectedRoomMatch(e) || reviewKind(e) !== "inventory" ||
+      !savedMatch(e) || reviewKind(e) !== "inventory" ||
       (p.revision && p.revision !== data.revision) || (p.parser_version && p.parser_version !== data.parser_version)) return [];
   const proposed = new Set(p.review.map(item => item?.title).filter(Boolean));
   return (e.item_groups?.review || []).filter(item => item?.itemKey && proposed.has(item.title));
 }
 function reviewTriage(entries) {
-  const summary = {matched:0, check:0, unknown:0, decisions:[]};
+  const summary = {matched:0, check:0, inventory:0, unknown:0, decisions:[]};
   for (const entry of entries) {
-    const match = selectedRoomMatch(entry);
-    if (!match) summary.unknown++;
-    else if (match.status === "matched") summary.matched++;
-    else summary.check++;
+    if (needsRoomReview(entry)) {
+      summary.check++;
+      if (catalogMatched(entry)) summary.inventory++;
+      if (!entry.catalog_match && !savedMatch(entry)) summary.unknown++;
+    } else summary.matched++;
     if (roomDecisionItems(entry).length) summary.decisions.push(entry);
   }
   return summary;
@@ -1832,7 +1907,7 @@ function renderChanges() {
   const all = reviewEntries(), entries = visibleReviews();
   const triage = reviewTriage(all);
   const names = triage.decisions.length === 1 ? ` · ${triage.decisions[0].sheet_title}` : "";
-  const labels = {matched:`객실 목록 일치 ${triage.matched}개 분류`, check:`객실·수량·원본 확인 ${triage.check}개 분류`,
+  const labels = {matched:`객실 연결 완료 · 예약·금액 확인 ${triage.matched}`, check:`객실·수량·원본 점검 ${triage.check}`,
     decision:`객실 포함·제외 후보 ${triage.decisions.length}개 분류${names}`};
   $("#reviewTriage").hidden = !all.length;
   $$("[data-triage]").forEach(button => {
@@ -1841,10 +1916,11 @@ function renderChanges() {
     button.hidden = group === "decision" && !triage.decisions.length;
     button.setAttribute("aria-pressed", String($("#reviewMatchFilter").value === group));
   });
-  $("#reviewTriageUnknown").hidden = !triage.unknown;
-  $("#reviewTriageUnknown").textContent = `선택일 객실 목록 판정 미확인 ${triage.unknown}개 분류`;
+  $("#reviewTriageUnknown").hidden = !triage.check;
+  $("#reviewTriageUnknown").textContent = `개별 상품 연결 점검 ${triage.check - triage.inventory} · 상품 연결 후 객실 구성·수량 점검 ${triage.inventory}` +
+    (triage.unknown ? ` · 객실 대조 기록 없음 ${triage.unknown}` : "");
   const signature = JSON.stringify([all.length, reviewFilter, $("#reviewMatchFilter").value, $("#reviewSearch").value, $("#checkin").value, data.revision, data.busy,
-    entries.map(e => [e.key, reviewStage(e), e.room_match, e.proposal, e.result, e.items_checked_at, e.rules_revision, reviewDrafts.get(e.key)])]);
+    entries.map(e => [e.key, reviewStage(e), e.catalog_match, e.catalog_group_match, e.room_match, e.proposal, e.result, e.items_checked_at, e.rules_revision, reviewDrafts.get(e.key)])]);
   const oldResults = data.entries.filter(e => !e.archived && e.result && !confirmedClosure(e) && (e.result.counting_eligible === undefined || e.result.pricing_verified === undefined));
   $("#reviewMigration").classList.toggle("hidden", !oldResults.length);
   $("#reviewMigrationText").textContent = `이전 기준으로 수집한 ${oldResults.length}개 분류는 객실 수·금액 재검증이 필요합니다. 전체 수집을 한 번 실행하면 새 기준으로 검사하고, 남은 오류만 이곳에서 수정합니다.`;
@@ -1856,7 +1932,7 @@ function renderChanges() {
   const counts = {all: matching.length, inventory: 0, pricing: 0, availability: 0, source: 0, saved: 0};
   matching.forEach(e => counts[reviewStage(e)]++);
   $$("[data-review-count]").forEach(el => el.textContent = counts[el.dataset.reviewCount]);
-  $("#proposalSummary").textContent = `점검 대상 ${all.length}개 분류 · 캠핑장 ${new Set(all.map(e => e.company_id || e.key)).size}곳 · 현재 표시 ${entries.length}개 분류`;
+  $("#proposalSummary").textContent = `객실·수량·원본 점검 ${triage.check}개 · 객실 연결 후 예약·금액 확인 ${triage.matched}개 · 현재 표시 ${entries.length}개 분류`;
   updateReviewControls();
   if (signature === proposalSignature) return;
   proposalSignature = signature;
@@ -1867,24 +1943,28 @@ function renderChanges() {
     const decisions = roomDecisionItems(e);
     const pickRooms = decisions.length || (!source && stage !== "saved" && proposalReady(e) && reviewItems(e).length > 0);
     const inventory = reviewInventory(e), diagnosis = reviewDiagnosis(e);
-    const match = selectedRoomMatch(e);
+    const match = savedMatch(e);
+    const roomReview = needsRoomReview(e);
     const ratePlans = Object.keys(r.duplicate_rate_plans || {}).length;
     const excluded = match?.excluded_offers ?? (ratePlans + Object.keys(r.excluded_group_offers || {}).length);
     const excludedLabel = excluded === ratePlans ? "연박 요금제" : "선택일 판매상품";
     const expected = match?.expected ?? r.physical_room_count ?? e.rooms.length;
     const prices = Number.isInteger(r.priced_rooms) ? `적용 단가 ${r.priced_rooms}/${expected}` : "적용 단가 미확인";
+    const sourceOnly = {title: "숙박일 예약 원본 확인", action: r.status || "숙박일의 객실 판매 상태와 1박 표시가를 확인하세요."};
     const guidance = decisions.length ? {title:"객실 포함·제외 후보", action:decisions.map(item =>
-      item.title + (item.reason ? " · " + item.reason : "")).join(" / ")} : stage === "saved" ? action : diagnosis || action;
+      item.title + (item.reason ? " · " + item.reason : "")).join(" / ")} : stage === "saved" ? action :
+      !roomReview && !["pricing", "availability"].includes(stage) ? sourceOnly : diagnosis || action;
     const title = [e.major, e.sheet_title].filter((name, i, names) => name && names.indexOf(name) === i).join(" / ");
-    const label = draft ? "저장 전 수정" : stage === "saved" ? "수정 저장 · 재집계 대기" : "점검 필요 · 집계 제외";
-    return `<article class="review-row" data-proposal="${e.key}"><div class="review-heading"><label class="review-select"><input type="checkbox" data-apply="${e.key}" aria-label="${esc(title)} 재수집 대상 선택" ${reviewSelected.has(e.key) ? "checked" : ""} ${data.busy ? "disabled" : ""}></label><div><strong>${esc(title)}</strong><small>DB 목록 ${e.rooms.length}개${excluded ? ` · ${excludedLabel} ${esc(excluded)}개 제외` : ""} · ${esc(roomMatchText(e))} · ${esc(prices)} · 조회일 ${esc(r.date || "기록 없음")}</small></div><span class="badge ${stage === "saved" && !draft ? "ok" : "warn"}">${label}</span></div>
+    const label = draft ? "저장 전 수정" : stage === "saved" ? "수정 저장 · 재집계 대기" : roomReview ? "객실·수량·원본 점검" : "객실 연결 완료";
+    return `<article class="review-row" data-proposal="${e.key}"><div class="review-heading"><label class="review-select"><input type="checkbox" data-apply="${e.key}" aria-label="${esc(title)} 재수집 대상 선택" ${reviewSelected.has(e.key) ? "checked" : ""} ${data.busy ? "disabled" : ""}></label><div><strong>${esc(title)}</strong><small>DB 목록 ${e.rooms.length}개${excluded ? ` · ${excludedLabel} ${esc(excluded)}개 제외` : ""} · ${esc(catalogMatchText(e))} · ${esc(prices)} · 예약 조회일 ${esc(r.date || "기록 없음")}</small></div><span class="badge ${!draft && (!roomReview || stage === "saved") ? "ok" : "warn"}">${label}</span></div>
       <div class="review-guidance"><strong>${esc(guidance.title)}</strong><p>${esc(guidance.action)}</p>${inventory.grouped.length ? `<p class="review-inventory-warning">DB에 묶음 이름 ${inventory.grouped.length}개가 있습니다. 실제 개별 객실 ${inventory.count}개 후보를 확인해 주세요.</p>` : ""}${stage === "saved" && !e.review_recollection_attempted && r.status && r.status !== "정상" ? `<p>최근 미확인 사유: ${esc(r.status)}</p>` : ""}</div>
       <div class="review-row-actions"><a class="text-link" href="${esc(reviewSourceUrl(e))}" target="_blank" rel="noopener">예약 사이트 확인 ${icon("external-link")}</a>
       ${pickRooms ? `<button data-review-items="${e.key}" ${data.busy ? "disabled" : ""}>${icon("list-checks")}${decisions.length ? "상품 포함·제외 검토" : "수집 목록 적용"}</button>` : ""}
-      <button class="primary" data-review-edit="${e.key}" ${data.busy ? "disabled" : ""}>${icon("pencil")}${draft ? "수정 이어서 저장" : "객실·금액 DB 수정"}</button>
+      ${roomReview || stage === "pricing" || draft ? `<button class="primary" data-review-edit="${e.key}" ${data.busy ? "disabled" : ""}>${icon("pencil")}${draft ? "수정 이어서 저장" : roomReview ? "객실·금액 DB 수정" : "등록 단가 수정"}</button>` : ""}
       ${draft ? `<button data-reset-review="${e.key}" ${data.busy ? "disabled" : ""}>수정 취소</button>` : ""}</div>
       <details data-review-detail="${e.key}" ${opened.has(e.key) ? "open" : ""}><summary>등록 객실과 수집 근거 보기</summary><div class="review-detail">${reviewComparison(e)}<p class="review-match">예약 조회 ${esc(r.checked_at || "없음")} · 상품 목록 확인 ${esc(e.items_checked_at || "없음")}</p></div></details></article>`;
-  }).join("") || empty(all.length ? "검색·필터에 맞는 항목이 없습니다" : "확인과 재수집을 마쳤습니다", "list-checks");
+  }).join("") || empty($("#reviewMatchFilter").value === "check" && !triage.check ? "점검할 객실·수량·원본 항목이 없습니다" :
+    all.length ? "검색·필터에 맞는 항목이 없습니다" : "확인과 재수집을 마쳤습니다", "list-checks");
   updateReviewControls();
 }
 function reviewEntries() {
@@ -1898,8 +1978,9 @@ function proposalReady(e) {
 function reviewMatchesListFilter(e) {
   const filter = $("#reviewMatchFilter").value;
   if (filter === "decision") return roomDecisionItems(e).length > 0;
-  if (filter === "check") return ["partial","quantity","unverified"].includes(selectedRoomMatch(e)?.status);
-  return !filter || filter === "all" || filter === (selectedRoomMatch(e)?.status || "unverified");
+  if (filter === "check") return needsRoomReview(e);
+  if (filter === "matched") return !needsRoomReview(e);
+  return !filter || filter === "all" || filter === (savedMatch(e)?.status || "unverified");
 }
 function visibleReviews() {
   const query = $("#reviewSearch").value.trim().toLocaleLowerCase();
