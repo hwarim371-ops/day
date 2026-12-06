@@ -34,6 +34,30 @@ def record_room_identities(checks, cards, snapshot):
             check["identity_item_key"] = product
 
 
+def confirmed_reservation_fact(checks, day, expected):
+    """Require a distinct dated saleable product and unambiguous state for every unit."""
+    if not day or day == date.max or not expected or len(checks) != expected:
+        return None
+    names = {normalize(check.get("room")) for check in checks}
+    if len(names) != expected or "" in names:
+        return None
+    seen = set()
+    sold_prices = []
+    for check in checks:
+        key = check.get("identity_item_key")
+        if (check.get("matched") is not True or key in seen or check.get("detail_availability") in {"conflict", "restricted"}
+                or not dated_item_url(check.get("source_url"), key, day)):
+            return None
+        seen.add(key)
+        availability = check.get("availability_state")
+        if availability == "closed" and check.get("sale_confirmed") is True:
+            sold_prices.append(check.get("price_amount"))
+        elif availability != "available" or check.get("sale_confirmed") is True:
+            return None
+    amount = sum(sold_prices) if all(type(p) is int and p > 0 for p in sold_prices) else None
+    return {"reserved": len(sold_prices), "total": expected, "revenue": amount}
+
+
 def annotate_room_matches(entries):
     owners = Counter()
     projections = []

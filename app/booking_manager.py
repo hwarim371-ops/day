@@ -40,13 +40,15 @@ from room_classifier import (PARSER_VERSION, MANUAL_SCOPE_REASON, USER_EXCLUSION
                              filtered_snapshot, partition, item_key, normalize, grouped_room_inventory)
 from room_reconcile import exact_bindings, plan_changes, catalog_signature
 from booking_matches import (annotate_room_matches, record_room_identities, annotate_catalog_matches,
-                             dated_bindings, exact_catalog_products, merge_catalog_proofs)
+                             dated_bindings, exact_catalog_products, merge_catalog_proofs, confirmed_reservation_fact)
+from booking_detail import dated_item_url
+from room_stays import booking_closed_label
 from booking_group_matches import annotate_group_matches, ingest_group_catalogs
 from booking_pricing import nightly_price_check, PRICE_ISSUE_LABELS, only_price_changed, pending_detail_reads
 from booking_schedule import zone_offers
-from booking_business import POLICY, assess, desk_history, expected_room_count, valid_counts, history_review_marker, recover_history_reviews, reviewed_histories
+from booking_business import POLICY, assess, desk_history, expected_room_count, valid_counts, valid_day, history_review_marker, recover_history_reviews, reviewed_histories
 
-VERSION = "2.18.0"
+VERSION = "2.18.1"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -59,6 +61,46 @@ def room_type_observation(result):
     return (result.get("occupancy_scope") == "room_type" and result.get("inventory_verified") is True
             and result.get("occupancy_evidence") == "unknown" and result.get("missing") == 0
             and result.get("status") == "객실형 판매상태 확인 · 실물 객실 수 미확인")
+
+
+def restore_booking_labels(result, catalog, expected):
+    """Recheck only the same saved collection's individual dated booking cards."""
+    if (not result or not catalog or result.get("inventory_verified") is not True or not result.get("checked_at")
+            or result.get("checked_at") != catalog.get("checked_at") or result.get("superseded")
+            or result.get("occupancy_scope") == "room_type" or result.get("group_offer_reviews")):
+        return
+    snapshot = catalog.get("snapshot") or {}
+    day = valid_day(result.get("date"))
+    if (not day or day == date.max or snapshot.get("checkin_date") != day.isoformat()
+            or snapshot.get("listingStable") is not True or snapshot.get("occupancy_evidence") != "verified"):
+        return
+    items = {}
+    for card in snapshot.get("roomCards") or []:
+        key = item_key(card)
+        items[key] = None if key in items else card
+    checks = result.get("room_checks") or []
+    updated = False
+    for check in checks:
+        key = check.get("identity_item_key")
+        card = items.get(key)
+        if (not card or not check.get("matched") or check.get("availability_state") != "closed"
+                or check.get("sale_basis") or check.get("detail_availability") in {"conflict", "restricted"}
+                or not dated_item_url(check.get("source_url"), key, day)):
+            continue
+        label = booking_closed_label(card, day)
+        if label:
+            check.update(sale_confirmed=True, sale_basis="booking_closed", source_status_labels=[label])
+            updated = True
+    if updated and expected and result.get("status") in {"정상", "예약마감 관측 · 실제 매진 미확인"}:
+        fact = confirmed_reservation_fact(checks, day, expected)
+        observed = result.get("raw_observation") or {}
+        if fact and (not observed or (observed.get("closed"), observed.get("total")) == (fact["reserved"], fact["total"])):
+            result["reservation_fact"] = fact
+            result["booking_labels_revalidated"] = True
+            if observed:
+                result["raw_observation"] = {**observed, "confirmed_sold": fact["reserved"]}
+            if result["status"] == "예약마감 관측 · 실제 매진 미확인":
+                result["status"] = price_review_status(checks) if not result.get("pricing_verified") else "예약 완료 원본 확인 · 재집계 대기"
 
 
 def needs_change_review(row):
@@ -108,7 +150,7 @@ def review_diagnosis(row):
     if "예약 상세" in status and not result.get("missing"):
         return "availability", sum(c.get("detail_availability") in {"restricted", "conflict"}
                                    for c in result.get("room_checks", []))
-    if (result.get("raw_observation") or "실제 매진 미확인" in status):
+    if ((result.get("raw_observation") and not result.get("reservation_fact")) or "실제 매진 미확인" in status):
         return "availability", result.get("matched", 0)
     price_only = ("객실 금액" in status or "객실별 금액 검증" in status or "원본에 금액 미표시" in status
                   or "금액 범위·단위 미확인" in status)
@@ -321,6 +363,9 @@ class Manager:
                 if proposal and proposal.get("safe") and proposal.get("verified_change") is not True:
                     proposal = {**proposal, "safe": False}
                 catalog = self.data["catalogs"].get(e.company_id)
+                if (result and not pending and not db_stale and key not in archived and e.excel_row not in overlapping
+                        and not (proposal or {}).get("changed") and not any(grouped_room_inventory(r) for r in e.rooms)):
+                    restore_booking_labels(result, catalog, expected_room_count(e.rooms, result))
                 groups = partition(catalog["snapshot"], self.rules(e.company_id)) if catalog else {}
                 manual = self.manual_rooms(e)
                 proposal = review_proposal(proposal, e.rooms, manual=manual, excluded=groups.get("excluded", []))
@@ -1025,8 +1070,11 @@ class Manager:
                         ok = (result.status == "정상" or closed) and not proposal["changed"] and not proposal.get("collection_review") and not conflict
                         if not ok and evidence == "verified":
                             result.occupancy_evidence = evidence = "unknown"
-                        room_checks = self._room_checks(counted, matches, result, snapshot.get("missingDetailChecks"))
+                        room_checks = self._room_checks(counted, matches, result, snapshot.get("missingDetailChecks"), checkin)
                         record_room_identities(room_checks, matches, snapshot)
+                        reservation_fact = None
+                        if kind == "collect" and ok and not catalog_failed and evidence == "verified" and not zone_reviews:
+                            reservation_fact = confirmed_reservation_fact(room_checks, checkin, len(counted.rooms))
                         priced_rooms = sum(check["price_amount"] is not None for check in room_checks)
                         pricing_verified = bool(room_checks) and priced_rooms == len(counted.rooms)
                         if kind == "collect" and result.status == "정상" and not pricing_verified:
@@ -1037,7 +1085,7 @@ class Manager:
                         counting_eligible = bool(ok and not catalog_failed and evidence == "verified" and pricing_verified)
                         revenue = sum(check["price_amount"] for check in room_checks if check["reserved"]) if counting_eligible else None
                         written = (wb is not None and (ok and not catalog_failed or closed and not conflict or evidence == "unknown")
-                                   and core.write_result_row(wb, result, checkin))
+                                   and core.write_result_row(wb, result, checkin, reservation_fact=reservation_fact))
                         history_changed = history_changed or written
                         if written and result.status == "정상" and evidence not in {"closed", "unknown"}:
                             ws = wb[e.sheet_title]
@@ -1078,6 +1126,8 @@ class Manager:
                                     "diagnosis": changes,
                                     "stay_units": [dict(title=c["title"], state=c["availabilityState"],
                                         evidence=c["stayEvidence"]) for c in matches if c and c.get("stayEvidence")]}
+                                if reservation_fact is not None:
+                                    observation["reservation_fact"] = reservation_fact
                                 if key in selected_review:
                                     observation["review_recollection_token"] = selected_review[key]
                                 self._record_observation(key, observation)
@@ -1277,7 +1327,7 @@ class Manager:
         # Last good data remains historical evidence, never the current attempt's result.
         self.data["results"][key] = observation
 
-    def _room_checks(self, entry, cards, result, missing_details=None):
+    def _room_checks(self, entry, cards, result, missing_details=None, checkin=None):
         key = entry_key(entry)
         overrides = self.store.meta.get("unit_prices", {}).get(key, {})
         manual_price = self.store.meta.get("price_policy", {}).get(key, {}).get("mode") == "manual"
@@ -1310,14 +1360,18 @@ class Manager:
             observed_state = (card or {}).get("availabilityState")
             availability = (observed_state if matched and observed_state in {"closed", "available"}
                             else ("closed" if room in reserved else "available") if known_state else "unknown")
-            sale_confirmed = bool(matched and availability == "closed" and core.confirmed_sale(card))
             detail = card or {}
+            eligible_sale = matched and availability == "closed" and detail.get("detailAvailability") not in {"restricted", "conflict"}
+            sale_confirmed = bool(eligible_sale and core.confirmed_sale(card, checkin))
+            closed_label = booking_closed_label(card, checkin) if eligible_sale and checkin else None
             if detail.get("detailAvailability") == "restricted" and matched:
                 availability = "unavailable"
             checks.append({"room": room, "matched": matched, "reserved": room in reserved if known_state else None,
                            "price_amount": amount, "observed_price_amount": observed_amount, "price_source": source, "issue": issue,
                            "price_issue": price_issue, "observed_price_issue": price_check["issue"], "source_url": source_url,
                            "availability_state": availability, "sale_confirmed": sale_confirmed,
+                           "sale_basis": "booking_closed" if closed_label else "explicit_sale" if sale_confirmed else None,
+                           "source_status_labels": detail.get("statusLabels") or [],
                            "detail_check": detail.get("detailCheck") or missing_proof.get("detail_check"),
                            "detail_only_source": bool(matched and detail.get("detailOnlySource") or missing_proof.get("identity_only")),
                            "detail_availability": detail.get("detailAvailability"),

@@ -27,6 +27,36 @@ def listing(destination, route, **overrides):
 
 
 class BookingSource(unittest.TestCase):
+    def test_operator_close_counts_selected_dated_unit_only_and_retains_unknown_cases(self):
+        from room_stays import booking_closed_label, combine_stays
+        open_card = listing(PLACE + "/room", "room")["roomCards"][0]
+        closed = {**open_card, "statusLabels":["예약 마감"], "reserved":True, "availabilityEvidence":False}
+        entry = core.DbEntry(2, COMPANY, "test", "rooms", "21000", [closed["title"]])
+        def observe(card):
+            snap = view([card])
+            return combine_stays(snap, {1:snap}, DAY, WORDS)["roomCards"][0]
+        for label in ("예약 마감", "마감"):
+            item = {**closed, "statusLabels":[label]}
+            with self.subTest(label=label):
+                self.assertTrue(observe(item)["saleConfirmed"])
+                stored = {**item, "availabilityState":"closed", "saleConfirmed":False}
+                snap = {"roomCards":[stored], "occupancy_evidence":"verified",
+                        "listingStable":True, "checkin_date":DAY.isoformat()}
+                result = core.analyze_entry_snapshot(entry, snap, WORDS, "matched", "")
+                self.assertEqual((result.status, result.reserved_count, result.saved_total), ("정상", 1, 1))
+                self.assertFalse(core.confirmed_sale(stored))
+                self.assertTrue(core.confirmed_sale(stored, DAY))
+        self.assertFalse(observe(open_card)["saleConfirmed"])
+        for invalid in ({"itemUrl":open_card["itemUrl"].replace(DAY.isoformat(),"2032-11-15")},
+                        {"itemKey":"product:/accommodation/1/room/0"}, {"overnightEvidence":False},
+                        {"statusLabels":["예약접수마감"]}, {"statusLabels":["예약불가"]}, {"statusLabels":["마감 임박"]},
+                        {"detailAvailability":"restricted"}, {"detailAvailability":"conflict"},
+                        {"statusLabels":["예약마감","예약가능"]}, {"statusLabels":["마감","판매중지"]},
+                        {"stayEvidence":[{"nights":2}]}, {"ratePlanEvidence":[{}]}, {"occupancyScope":"room_type"},
+                        {"title":"A 사이트 (A1-A6)"}, {"title":"(2박) A사이트 1호"}):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(booking_closed_label({**closed, **invalid}, DAY))
+
     def test_missing_registered_unit_needs_current_overnight_and_dated_sale_evidence(self):
         collector = core.BrowserCollector(DAY, WORDS, False, 5, lambda _: None)
         missing_key = "product:" + MERCHANT + "/items/9000000003"
@@ -36,21 +66,23 @@ class BookingSource(unittest.TestCase):
         collector.configure_stays({}, {}, {COMPANY: records})
         proof = {"detailCheck": "verified", "detailOvernightUnit": True, "detailPriceAmount": 89000,
                  "detailStatusLabels": ["매진"]}
-        with patch.object(collector._detail_reader, "read", return_value={missing_key: proof}) as read:
-            found = collector._recover_bound_rooms(COMPANY, base)["roomCards"][-1]
-            self.assertTrue(found["detailOnlySource"] and found["saleConfirmed"] and found["reserved"])
-            self.assertEqual(found["title"], "데크 2")
-            self.assertIn("startDate=" + DAY.isoformat(), found["itemUrl"])
-            read.assert_called_once()
+        for label in ("매진", "예약마감", "마감"):
+            receipt = {**proof, "detailStatusLabels": [label]}
+            with self.subTest(label=label), patch.object(collector._detail_reader, "read", return_value={missing_key: receipt}) as read:
+                found = collector._recover_bound_rooms(COMPANY, base)["roomCards"][-1]
+                self.assertTrue(found["detailOnlySource"] and found["saleConfirmed"] and found["reserved"])
+                self.assertEqual(found["title"], "데크 2")
+                self.assertIn("startDate=" + DAY.isoformat(), found["itemUrl"])
+                read.assert_called_once()
         for change in ({"detailOvernightUnit": False}, {"detailCheck": "unverified"},
-                       {"detailStatusLabels": []}, {"detailStatusLabels": ["예약마감"]},
+                       {"detailStatusLabels": []}, {"detailStatusLabels": ["예약마감", "휴장"]},
                        {"detailStatusLabels": ["매진", "예약가능"]}):
             with patch.object(collector._detail_reader, "read", return_value={missing_key: {**proof, **change}}):
                 checked = collector._recover_bound_rooms(COMPANY, base)
                 self.assertEqual(len(checked["roomCards"]), 1)
                 self.assertIn("데크 2", checked["missingDetailChecks"])
                 detail = checked["missingDetailChecks"]["데크 2"]
-                if change.get("detailStatusLabels") in ([], ["예약마감"]):
+                if change.get("detailStatusLabels") == []:
                     self.assertEqual((detail["identity_item_key"], detail["detail_price"]), (missing_key, 89000))
                     from booking_matches import annotate_room_matches, record_room_identities
                     checks = [{"room": "데크 2", "matched": False, "reserved": None, "source_url": detail["source_url"]}]

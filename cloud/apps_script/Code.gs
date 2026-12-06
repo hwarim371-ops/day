@@ -237,6 +237,101 @@ function compactState_(state) {
   });
   return state;
 }
+// A legacy release stored raw status labels separately from its per-room checks.
+// Project only this immutable collection's verified receipts into the owner view.
+function datedRoomLink_(url, key, day, next) {
+  const match = /^https:\/\/(?:m\.)?booking\.naver\.com(\/booking\/\d+\/bizes\/\d+\/items\/\d+)\?([^#]*)(?:#.*)?$/.exec(url || '');
+  if (!match || 'product:' + match[1] !== key) return false;
+  const dates = {startDate: [], endDate: []};
+  try {
+    for (const pair of match[2].split('&')) {
+      const split = pair.indexOf('=');
+      const name = decodeURIComponent(split < 0 ? pair : pair.slice(0, split));
+      if (Object.prototype.hasOwnProperty.call(dates, name))
+        dates[name].push(decodeURIComponent(split < 0 ? '' : pair.slice(split + 1)));
+    }
+  } catch (_) { return false; }
+  return dates.startDate.length === 1 && dates.startDate[0] === day && dates.endDate.length === 1 && dates.endDate[0] === next;
+}
+
+function restoreLegacyBookingLabels_(state, workspaceId) {
+  if (!workspaceId) return;
+  const candidates = (state.entries || []).filter(e => {
+    const r = e.result;
+    return !e.archived && !e.changed && !e.pending_collection && !e.review_recollection_pending && !(e.proposal || {}).changed
+      && r && ['정상','예약마감 관측 · 실제 매진 미확인'].includes(r.status) && !r.reservation_fact && !r.legacy && !r.superseded && (!r.stale || r.parser_stale_only === true)
+      && r.inventory_verified === true && r.occupancy_scope !== 'room_type' && !(e.room_inventory || []).length
+      && !Object.keys(r.group_offer_reviews || {}).length && !Object.keys(r.duplicate_rate_plans || {}).length
+      && !Object.keys(r.excluded_group_offers || {}).length && Array.isArray(r.room_checks) && r.room_checks.some(c =>
+        c && c.matched === true && c.availability_state === 'closed' && !Object.prototype.hasOwnProperty.call(c, 'source_status_labels'));
+  });
+  if (!candidates.length) return;
+  let catalogs;
+  try { catalogs = json_(workspaceId).catalogs || {}; }
+  catch (_) { return; } // The saved editor and its original uncertainty remain available during a Drive read failure.
+  const owners = new Map();
+  for (const e of state.entries.filter(e => !e.archived)) {
+    for (const c of (e.result || {}).room_checks || []) {
+      if (c && c.matched === true && c.identity_item_key)
+        owners.set(c.identity_item_key, (owners.get(c.identity_item_key) || 0) + 1);
+    }
+  }
+  for (const entry of candidates) {
+    const r = entry.result, catalog = catalogs[entry.company_id], day = r.date;
+    if (!catalog || !r.checked_at || catalog.checked_at !== r.checked_at || (entry.items_checked_at && entry.items_checked_at !== r.checked_at)
+        || !/^\d{4}-\d{2}-\d{2}$/.test(day || '')) continue;
+    const stamp = Date.parse(day + 'T00:00:00Z');
+    if (!Number.isFinite(stamp) || new Date(stamp).toISOString().slice(0,10) !== day || day === '9999-12-31') continue;
+    const next = new Date(stamp + 86400000).toISOString().slice(0,10), snap = catalog.snapshot || {};
+    if (snap.checkin_date !== day || snap.strictRoomCards !== true || snap.listingStable !== true
+        || snap.occupancy_evidence !== 'verified' || !Array.isArray(snap.roomCards)) continue;
+    const cards = new Map();
+    for (const c of snap.roomCards) {
+      if (c && c.itemKey) cards.set(c.itemKey, cards.has(c.itemKey) ? null : c);
+    }
+    const names = new Set(entry.rooms || []), observed = new Set(), prices = [], receipts = [];
+    for (const check of r.room_checks) {
+      if (!check || check.matched !== true || !names.has(check.room) || observed.has(check.room)) continue;
+      const id = check.identity_item_key, card = cards.get(id);
+      if (owners.get(id) !== 1 || !card || !datedRoomLink_(check.source_url, id, day, next)
+          || !datedRoomLink_(card.itemUrl, id, day, next) || card.schemaVersion !== 3 || card.unitEvidence !== true
+          || card.overnightEvidence !== true || card.stayEvidence || card.ratePlanEvidence || card.occupancyScope === 'room_type'
+          || (card.stayMembers || []).length > 1 || (card.inventoryUnits || []).length > 1 || card.inventoryUnitCount > 1
+          || /(?:\d+\s*(?:~|～|[-–—]|[,·/&])\s*(?:[A-Za-z]\s*[-_]?)?\d+)/.test(card.title || '')
+          || /(?:[[(]\s*(?:[2-9]|\d{2,})\s*박|최소\s*(?:[2-9]|\d{2,})\s*박)/.test(String(card.title || '') + '\n' + String(card.text || ''))
+          || ['restricted','conflict'].includes(card.detailAvailability) || ['restricted','conflict'].includes(check.detail_availability)) continue;
+      const labels = new Set([...(Array.isArray(card.statusLabels) ? card.statusLabels : []),
+        ...(card.detailCheck === 'verified' && Array.isArray(card.detailStatusLabels) ? card.detailStatusLabels : [])]
+        .filter(s => typeof s === 'string').map(s => s.replace(/[\s\u200b]/g, '')));
+      if (['휴장','휴무','미운영','운영중단','운영중지','판매중지','예약불가','예약접수종료','예약접수마감','판매종료'].some(s => labels.has(s))) continue;
+      const label = ['예약마감','마감'].find(s => labels.has(s));
+      if (check.availability_state === 'closed' && card.availabilityState === 'closed' && card.availabilityEvidence !== true
+          && !labels.has('예약가능') && card.detailAvailability !== 'available' && (label || check.sale_confirmed === true)) {
+        if (label) receipts.push([check,label]);
+        prices.push(check.price_amount);
+      } else if (check.availability_state !== 'available' || card.availabilityState !== 'available'
+                 || card.availabilityEvidence !== true || check.sale_confirmed === true || card.saleConfirmed === true
+                 || card.detailAvailability === 'sold' || label || ['매진','예약완료','예매완료','판매완료'].some(s => labels.has(s))) continue;
+      observed.add(check.room);
+    }
+    const raw = r.raw_observation;
+    if (!receipts.length || !names.size || names.size !== entry.rooms.length || observed.size !== names.size || r.room_checks.length !== names.size
+        || (r.physical_room_count != null && r.physical_room_count !== names.size)
+        || (raw && (raw.closed !== prices.length || raw.total !== names.size))) continue;
+    for (const [check,label] of receipts) {
+      check.sale_confirmed = true; check.sale_basis = 'booking_closed'; check.source_status_labels = [label];
+    }
+    const sum = prices.every(p => Number.isSafeInteger(p) && p > 0) ? prices.reduce((a,b) => a+b,0) : null;
+    r.reservation_fact = {reserved:prices.length, total:names.size, revenue:Number.isSafeInteger(sum) ? sum : null};
+    r.booking_labels_revalidated = true;
+    if (raw) raw.confirmed_sold = prices.length;
+    if (r.status === '예약마감 관측 · 실제 매진 미확인') {
+      r.status = sum === null ? '예약 완료 확인 · 마감 객실 단가 확인 필요' : '예약 완료 원본 확인 · 재집계 대기';
+      if (sum === null) entry.review_reason_type = 'pricing';
+    }
+  }
+}
+
 function state_(knownManifest, knownJobs) {
   const snapshot = locked_(() => {
     let job, unreadableActive;
@@ -252,6 +347,7 @@ function state_(knownManifest, knownJobs) {
   // Immutable snapshot files and old job summaries do not need the worker lock.
   const manifest = manifest_(manifestId);
   const state = knownManifest === manifestId ? {not_modified: true} : compactState_(json_(manifest.files['state.json']));
+  if (!state.not_modified) restoreLegacyBookingLabels_(state, manifest.files['workspace.json']);
   state.manifest = manifestId;
   state.display_order = snapshot.order.keys;
   state.order_revision = snapshot.order.revision;
@@ -305,6 +401,7 @@ function deskHistory_(date) {
         'pricing_verified', 'observation_reason', 'review_recollection_pending']);
       if (record.business_adjustment) row.business_adjustment = pick(record.business_adjustment,
         ['policy_version', 'date', 'reason', 'assumed_closed', 'day_type', 'sufficient', 'weekday_rate', 'weekend_rate']);
+      if (record.reservation_fact) row.reservation_fact = pick(record.reservation_fact, ['reserved', 'total', 'revenue']);
       if (record.raw_observation) row.raw_observation = pick(record.raw_observation, ['closed', 'total', 'confirmed_sold']);
       days.set(record.date, row);
     }

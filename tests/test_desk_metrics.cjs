@@ -47,9 +47,9 @@ test('held category masks only the incomplete company, price does not erase a di
   b.result.status = '금액 미확인'; b.result.counting_eligible = b.result.pricing_verified = false;
   let result = metrics([a,b,c]);
   assert.equal(result.groups[0].reservationRate,1/3);
-  assert.equal(result.groups[0].occupancyRate,null);
+  assert.equal(result.groups[0].occupancyRate,1/3);
   assert.equal(result.groups[0].revenue,null);
-  assert.equal(result.totals.occupancyRate,0); assert.equal(result.totals.occupancyCompanies,1);
+  assert.equal(result.totals.occupancyRate,.25); assert.equal(result.totals.occupancyCompanies,2);
   b.result.room_checks[0].availability_state = 'unknown';
   result = metrics([a,b,c]);
   assert.equal(result.groups[0].reservationRate,null);
@@ -118,4 +118,60 @@ test('selected-night history uses the latest saved outcome; no fallback over a f
   a.result.date=prior; a.result.stale=true;
   assert.equal(metrics([a], prior, {historyByKey:{[a.key]:[good]}}).totals.occupancyRate,null);
   assert.equal(metrics([a], '2026-02-30').totals.revenue,null);
+});
+
+test("complete dated booking counts do not depend on the rate or origin of an estimated sale", () => {
+  const e = make("75", ["sold", "available","sold","sold","sold","sold","sold","sold"]);
+  Object.assign(e.result,{status:"객실별 금액 검증 필요",revenue:null,pricing_verified:false,counting_eligible:false});
+  const totals = metrics([e]).totals;
+  assert.equal(totals.reservationRate,.875);
+  assert.equal(totals.occupancyRate,.875);
+  assert.equal(totals.revenue,null);
+  e.result.room_checks[0].detail_availability = "restricted";
+  assert.equal(metrics([e]).totals.reservationRate,null);
+});
+test("historical sales evidence survives missing rates without carrying prices from another day", () => {
+  const e = make("75", ["available"]), prior="2026-12-04";
+  const row={date:prior, occupancy_evidence:"unknown", pricing_verified:false,
+    reservation_fact:{total:8,reserved:7,revenue:null}};
+  const get = () => metrics([e],prior,{historyByKey:{[e.key]:[row]}}).totals;
+  assert.equal(get().reservationRate,.875); assert.equal(get().occupancyRate,.875);
+  assert.equal(get().revenue,null);
+  row.reservation_fact.revenue=136000; assert.equal(get().revenue,136000);
+  row.review_recollection_pending=true; assert.equal(get().reservationRate,null);
+  delete row.review_recollection_pending;
+  row.reservation_fact.reserved=9; assert.equal(get().reservationRate,null);
+});
+
+test("a complete category clears a price-only hold while partial inventory, a competing source or pending changes still need review", () => {
+  const e = make("31",["sold","available"]);
+  e.review_reason_type="pricing"; e.result.pricing_verified=false; e.result.counting_eligible=false;
+  const c=metrics([e]).groups[0].categories[0];
+  assert.equal(c.revenue,null); assert.equal(ctx.deskReservationClearsReview(e,c,day),true);
+  for (const entry of [{...e,review_reason_type:"inventory"}, {...e,proposal:{changed:true}},
+    {...e,proposal:{review:[{room:"old"}]}}, {...e,room_match:{status:"quantity"}},
+    {...e,result:{...e.result,missing:1}}, {...e,proposal:{error:"원본 접근 실패"}}]) {
+    assert.equal(ctx.deskReservationClearsReview(entry,c,day),false);
+  }
+  assert.equal(ctx.deskReservationClearsReview(e,{...c,capacity:null,reservationRate:null},day),false);
+});
+
+test("업체 예약 확인은 전 분류의 예약 근거가 있을 때만 완료하며 충돌·저장 대기는 우선한다", () => {
+  const desk = fs.readFileSync("app/web/desk.js","utf8");
+  const env = vm.createContext({day:() => day, drafts:{conflict:e=>!!e.conflict, has:()=>false},
+    dirty:() => false, pending:g => g.entries.some(e=>e.review_recollection_pending), reasons:g=>g.issues || []});
+  vm.runInContext(desk.slice(desk.indexOf("  function stateOf("),desk.indexOf("  function showKpis(")),env);
+  const e = make("31",["available","sold"]), other = make("31",["sold"]);
+  other.result.pricing_verified = false;
+  const complete = metrics([e,other]).groups[0];
+  assert.equal(complete.revenue,null);
+  assert.equal(env.stateOf(complete)[1],"예약 확인 완료");
+  other.result.room_checks[0].sale_confirmed=false;
+  const partial = metrics([e,other]).groups[0];
+  assert.notEqual(env.stateOf(partial)[1],"예약 확인 완료");
+  assert.equal(env.stateOf({...complete,issues:["객실 중복 확인"]})[1],"객실 중복 확인");
+  e.review_recollection_pending = true;
+  assert.equal(env.stateOf(complete)[1],"저장됨 · 재수집 대기");
+  e.conflict = true;
+  assert.equal(env.stateOf(complete)[1],"원장 변경 · 비교 필요");
 });

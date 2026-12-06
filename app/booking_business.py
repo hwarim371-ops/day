@@ -176,6 +176,9 @@ def history_review_marker(entry):
     return {"date": current["date"], "occupancy_evidence": "closed" if closed else "unknown",
             "counting_eligible": False, "review_recollection_pending": pending,
             "observation_reason": current.get("observation_reason") or current.get("status"),
+            **({"reservation_fact": current["reservation_fact"]} if current.get("reservation_fact")
+               and unchanged and (not current.get("stale") or old_parser and current.get("booking_labels_revalidated"))
+               and not closed else {}),
             **{field: current[field] for field in ("raw_observation", "checked_at", "price")
                if current.get(field) is not None}}
 
@@ -215,6 +218,7 @@ def desk_history(histories, day):
         "business_adjustment": ("policy_version", "date", "reason", "assumed_closed", "day_type",
                                 "sufficient", "weekday_rate", "weekend_rate"),
         "raw_observation": ("closed", "total", "confirmed_sold"),
+        "reservation_fact": ("reserved", "total", "revenue"),
     }
     history_by_key = {}
     for key, records in histories.items():

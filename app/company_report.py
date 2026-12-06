@@ -68,7 +68,7 @@ def _review_type(entry):
     status = str(result.get("previous_status") or result.get("status", ""))
     if entry.get("room_inventory") or result.get("occupancy_scope") == "room_type" or "중복" in status:
         return "inventory"
-    if result.get("raw_observation") or "실제 매진 미확인" in status:
+    if (result.get("raw_observation") and not result.get("reservation_fact")) or "실제 매진 미확인" in status:
         return "availability"
     if any(text in status for text in ("객실 금액", "객실별 금액 검증", "원본에 금액 미표시", "금액 범위·단위 미확인")):
         return "pricing"
@@ -99,18 +99,18 @@ def _previous_booking_reference(entry, checkin):
 
 def _add_review_view(wb, state, protected):
     columns = ["업체번호", "캠핑장", "객실 분류", "조회일", "점검 유형", "등록 객실", "매칭 객실",
-               "예약가능 관측", "마감 관측", "실제 매진 확인", "금액 확인 객실", "금액 미확인 객실명",
+               "예약가능 관측", "마감 관측", "예약 완료 확인", "금액 확인 객실", "금액 미확인 객실명",
                "원본에서 미확인 객실명", "현재 상태", "점검 사유", "다음 조치", "예약 원본", "과거 예약상품 참고(현재 미검증)",
                "객실 목록 판정", "날짜·상품 ID 대조 수", "대조 대상 수", "별도 판매상품 제외 수",
                "과거 원본 포함 상품 ID 대조", "상품 ID 근거 확인 수", "ID만 저장된 수", "가장 최근 상품 근거 시각",
                "구역별 연결 구역 수", "구역 내 개별 상품 수", "구역별 상품 확인 시각"]
     ws = _sheet(wb, "점검 목록", columns, [17, 30, 32, 15, 20, 12, 12, 15, 14, 16, 16, 48, 48, 28, 48, 62, 16, 24, 24, 19, 14, 18, 30, 22, 20, 26, 20, 20, 26], protected)
-    ws["I1"].comment = Comment("예약마감 표시는 관측값이며 실제 예약 완료를 뜻하지 않습니다.", "Camping Insights")
-    ws["J1"].comment = Comment("원본이 명시적으로 매진을 확인한 객실 수입니다. 근거가 기록되지 않으면 미확인으로 표시합니다.", "Camping Insights")
+    ws["I1"].comment = Comment("선택 날짜에 객실별 예약 상품에서 관측된 마감 수입니다.", "Camping Insights")
+    ws["J1"].comment = Comment("선택 날짜·상품이 확인된 마감, 예약마감, 매진 및 판매 완료 표시를 예약 완료로 집계합니다. 휴장·판매 제한·원본 미확인은 제외합니다.", "Camping Insights")
     labels = {"pricing": "금액 확인", "availability": "마감 원인 확인", "inventory": "객실 구성 확인", "source": "예약 원본 확인"}
     actions = {
         "pricing": "금액 미확인 객실의 원본 금액 확인·입력 → DB 저장 → 수정 캠핑장 일괄 재집계",
-        "availability": "예약마감의 실제 매진·휴장·판매중지 여부 확인 → 필요한 DB 수정·저장 → 일괄 재집계",
+        "availability": "객실별 예약 상태와 휴장·판매중지 등 충돌 여부 확인 → 필요한 DB 수정·저장 → 일괄 재집계",
         "inventory": "실물 객실 수·판매상품 중복 확인 → 객실 목록 수정·저장 → 일괄 재집계",
         "source": "예약 원본 경로·누락 객실 확인 → DB 대조 및 필요한 수정·저장 → 일괄 재집계",
     }
@@ -195,8 +195,9 @@ def add_company_views(wb, state, histories):
             groups[e.get("company_id") or e["key"]].append(e)
     header = ["체크인", "업체번호", "업체 / 대표 분류", "구분", "객실 분류", "확인 분류", "등록 분류",
               "원본 마감", "원본 객실", "원본 가동률", "원본 예상매출", "원본 금액확인",
-              "보정 마감", "영업 객실", "보정 가동률", "보정 예상매출", "보정 금액확인", "관측 범위"]
-    widths = [15,17,38,14,34,12,12,12,12,15,19,15,12,12,15,19,15,44]
+              "보정 마감", "영업 객실", "보정 가동률", "보정 예상매출", "보정 금액확인", "관측 범위",
+              "예약 완료 확인 수", "예약 상태 확인 객실 수", "예약률"]
+    widths = [15,17,38,14,34,12,12,12,12,15,19,15,12,12,15,19,15,44,18,20,14]
     current = _sheet(wb, "업체별 현황", header, widths, protected)
     trend = _sheet(wb, "업체별 일별 추이", header, widths, protected)
     detail = _sheet(wb, "동별 단가", ["업체번호","업체 / 대표 분류","객실 분류","등록 객실·사이트","객실별 적용금액","최근 체크인","집계 상태","보정 예상매출",
@@ -234,8 +235,14 @@ def add_company_views(wb, state, histories):
             empty = [None, None, None, None, 0]
             raw = empty if incomplete_company else _summary(rows, False)
             adjusted = empty if incomplete_company else _summary(rows, True)
-            _append(ws, [d,str(cid),name,label,title,len(measured),count,*raw,*adjusted," · ".join(coverage)],
-                    (10,15),(11,16))
+            facts = [r["reservation_fact"] for r in rows if r.get("reservation_fact")
+                     and r.get("occupancy_evidence") != "closed" and not r.get("review_recollection_pending")]
+            confirmed = [None, None, None]
+            if facts and len(facts) + closed == count:
+                sold, units = sum(f["reserved"] for f in facts), sum(f["total"] for f in facts)
+                confirmed = [sold, units, sold / units]
+            _append(ws, [d,str(cid),name,label,title,len(measured),count,*raw,*adjusted," · ".join(coverage),*confirmed],
+                    (10,15,21),(11,16))
         days = defaultdict(list)
         sections = []
         for e in entries:
@@ -258,6 +265,9 @@ def add_company_views(wb, state, histories):
             # representative maximum price multiplied by its reservation count.
             raw = dict(r, revenue=r.get("revenue"), business_adjustment=a) if ok else None
             observation = raw if ok else {"occupancy_evidence": "closed"} if explicit_closure else None
+            if (observation is None and r.get("reservation_fact") and not pending and not e.get("changed")
+                    and not r.get("superseded") and (not r.get("stale") or r.get("booking_labels_revalidated"))):
+                observation = {"occupancy_evidence": "unknown", "reservation_fact": r["reservation_fact"]}
             sections.append((e["sheet_title"], [observation] if observation and r.get("date") == day else []))
             booked = set(r.get("reserved_rooms") or [])
             physical_count = r["physical_room_count"] if r.get("physical_room_count") is not None else len(e["rooms"])
@@ -297,7 +307,15 @@ def add_company_views(wb, state, histories):
                 if check.get("detail_availability") == "conflict":
                     display = "목록·상세 상태 불일치"
                 elif check.get("sale_confirmed") is True:
-                    display = "매진 확인"
+                    display = "예약 완료 · 마감" if check.get("sale_basis") == "booking_closed" else "예약 완료"
+                proof = r.get("reservation_fact") or {}
+                if (proof and not pending and not e.get("changed") and not r.get("superseded")
+                        and (not r.get("stale") or r.get("booking_labels_revalidated"))
+                        and check.get("matched") and check.get("detail_availability") not in {"restricted", "conflict"}):
+                    if check.get("sale_confirmed") is True and check.get("availability_state") == "closed":
+                        status, room_identifiable, sold, closed = "예약 완료", True, True, False
+                    elif check.get("availability_state") == "available":
+                        status, room_identifiable, sold, closed = "예약 가능", True, False, False
                 source = {"manual": "DB 직접 입력", "selected_date": "선택 날짜 예약 원본"}.get(check.get("price_source"))
                 if source and check.get("price_source") == "selected_date" and check.get("observed_price_origin") == "detail":
                     source = "선택 날짜 상품 상세"

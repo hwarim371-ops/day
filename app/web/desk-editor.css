@@ -94,10 +94,22 @@
   }
   .desk-room-head { grid-template-areas: "name price remove"; }
   .desk-room-head > :nth-child(2) { display: none; }
-  .desk-room-line [data-desk-room-name] { grid-area: name; }
+  .desk-room-name-cell { grid-area: name; }
   .desk-room-head > :nth-child(3), .desk-room-line [data-desk-room-price] { grid-area: price; }
   .desk-editor .desk-room-remove { grid-area: remove; width: 26px; }
   .desk-room-source { grid-area: source; }
   .desk-room-source::before { content: "선택일"; font-size: 11px; color: var(--edit-muted); }
   .desk-editor input:not([type="checkbox"]), .desk-editor textarea { font-size: 16px; }
 }
+
+.desk-category-figures { margin: 0 0 10px; color: var(--edit-muted); font-size: 13px; }
+.desk-category-figures b { color: var(--edit-green); font-variant-numeric: tabular-nums; }
+
+.desk-room-name-cell { min-width: 0; display: flex; align-items: center; gap: 5px; }
+.desk-room-name-cell [data-desk-read-name], .desk-room-name-cell [data-desk-room-name] { flex: 1; min-width: 0; }
+.desk-room-name-cell [data-desk-read-name] { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.desk-room-name-cell a { color: var(--edit-green); text-decoration: underline; text-underline-offset: 3px; }
+.desk-room-name-cell [data-desk-facility-link] { display: block; width: fit-content; font-size: 11px; }
+.desk-editor .desk-room-name-cell button { padding: 4px; width: 28px; height: 28px; flex: none; min-height: 28px; border-color: transparent; color: var(--edit-muted); background: transparent; }
+.desk-editor .desk-room-name-cell button:hover, .desk-editor .desk-room-name-cell button:focus-visible { color: var(--edit-green); border-color: #a3b7ad; }
+.desk-room-name-cell button svg { width: 15px; height: 15px; }

@@ -236,12 +236,17 @@ body {
 .desk-table .desk-company:last-child > td { border-bottom: 0; }
 .desk-company:hover > td { background: #f6f9f7; }
 .desk-company.is-open > td { background: #e9f4ef; border-color: #ccdfd6; }
-.desk-company > td > small, .desk-expand small { display: block; color: var(--desk-muted); font-size: 11px; font-weight: 450; }
+.desk-company-cell { display:flex; align-items:center; gap:4px; }
+.desk-company-cell > div { min-width:0; }
+.desk-place-link { display:inline; color:var(--desk-green); font-weight:680; font-size:14px; text-decoration:underline; text-decoration-color:#8eafa2; text-underline-offset:3px; }
+.desk-place-link:hover, .desk-place-link:focus-visible { text-decoration-color:currentColor; }
+.desk-place-link svg { width:12px; height:12px; vertical-align:baseline; margin-left:4px; }
+.desk-company-cell small { display: block; color: var(--desk-muted); font-size: 11px; font-weight: 450; }
 .desk-expand {
   display: inline-flex;
   align-items: center;
-  justify-content: start;
-  width: 100%;
+  justify-content: center;
+  flex: 0 0 32px;
   min-height: 32px;
   min-width: 0;
   gap: 10px;
@@ -254,7 +259,6 @@ body {
   white-space: normal;
 }
 .desk-expand:hover { color: var(--desk-green); background: transparent; }
-.desk-expand strong { font-size: 14px; font-weight: 680; }
 .desk-expand svg { width: 16px; height: 16px; }
 .desk-status { display: inline-flex; align-items: center; gap: 7px; color: #34473f; font-size: 12px; font-weight: 650; }
 .desk-status::before { content: ""; width: 8px; height: 8px; flex: none; border-radius: 50%; background: #7c8986; }
@@ -378,8 +382,8 @@ body {
   .desk-company .desk-status { font-size: 11px; gap: 4px; }
   .desk-company .desk-status::before { width: 6px; height: 6px; }
   .desk-expand { min-height: 24px; gap: 6px; }
-  .desk-expand strong { font-size: 13px; }
-  .desk-expand small { font-size: 10px; }
+  .desk-place-link { font-size: 13px; }
+  .desk-company-cell small { font-size: 10px; }
   .desk-table .desk-row-detail, .desk-row-detail > td, .desk-table tbody > tr:has(> td[colspan="6"]) { display: block; max-width: none; width: 100%; }
   .desk-row-detail > td { padding: 10px 8px 14px; }
   .desk-empty { display: block; width: 100%; }

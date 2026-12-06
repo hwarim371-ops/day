@@ -2003,13 +2003,25 @@ dialog::backdrop {
   }
   .desk-room-head { grid-template-areas: "name price remove"; }
   .desk-room-head > :nth-child(2) { display: none; }
-  .desk-room-line [data-desk-room-name] { grid-area: name; }
+  .desk-room-name-cell { grid-area: name; }
   .desk-room-head > :nth-child(3), .desk-room-line [data-desk-room-price] { grid-area: price; }
   .desk-editor .desk-room-remove { grid-area: remove; width: 26px; }
   .desk-room-source { grid-area: source; }
   .desk-room-source::before { content: "선택일"; font-size: 11px; color: var(--edit-muted); }
   .desk-editor input:not([type="checkbox"]), .desk-editor textarea { font-size: 16px; }
 }
+
+.desk-category-figures { margin: 0 0 10px; color: var(--edit-muted); font-size: 13px; }
+.desk-category-figures b { color: var(--edit-green); font-variant-numeric: tabular-nums; }
+
+.desk-room-name-cell { min-width: 0; display: flex; align-items: center; gap: 5px; }
+.desk-room-name-cell [data-desk-read-name], .desk-room-name-cell [data-desk-room-name] { flex: 1; min-width: 0; }
+.desk-room-name-cell [data-desk-read-name] { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.desk-room-name-cell a { color: var(--edit-green); text-decoration: underline; text-underline-offset: 3px; }
+.desk-room-name-cell [data-desk-facility-link] { display: block; width: fit-content; font-size: 11px; }
+.desk-editor .desk-room-name-cell button { padding: 4px; width: 28px; height: 28px; flex: none; min-height: 28px; border-color: transparent; color: var(--edit-muted); background: transparent; }
+.desk-editor .desk-room-name-cell button:hover, .desk-editor .desk-room-name-cell button:focus-visible { color: var(--edit-green); border-color: #a3b7ad; }
+.desk-room-name-cell button svg { width: 15px; height: 15px; }
 
 :root {
   --desk-forest: #133e32;
@@ -2249,12 +2261,17 @@ body {
 .desk-table .desk-company:last-child > td { border-bottom: 0; }
 .desk-company:hover > td { background: #f6f9f7; }
 .desk-company.is-open > td { background: #e9f4ef; border-color: #ccdfd6; }
-.desk-company > td > small, .desk-expand small { display: block; color: var(--desk-muted); font-size: 11px; font-weight: 450; }
+.desk-company-cell { display:flex; align-items:center; gap:4px; }
+.desk-company-cell > div { min-width:0; }
+.desk-place-link { display:inline; color:var(--desk-green); font-weight:680; font-size:14px; text-decoration:underline; text-decoration-color:#8eafa2; text-underline-offset:3px; }
+.desk-place-link:hover, .desk-place-link:focus-visible { text-decoration-color:currentColor; }
+.desk-place-link svg { width:12px; height:12px; vertical-align:baseline; margin-left:4px; }
+.desk-company-cell small { display: block; color: var(--desk-muted); font-size: 11px; font-weight: 450; }
 .desk-expand {
   display: inline-flex;
   align-items: center;
-  justify-content: start;
-  width: 100%;
+  justify-content: center;
+  flex: 0 0 32px;
   min-height: 32px;
   min-width: 0;
   gap: 10px;
@@ -2267,7 +2284,6 @@ body {
   white-space: normal;
 }
 .desk-expand:hover { color: var(--desk-green); background: transparent; }
-.desk-expand strong { font-size: 14px; font-weight: 680; }
 .desk-expand svg { width: 16px; height: 16px; }
 .desk-status { display: inline-flex; align-items: center; gap: 7px; color: #34473f; font-size: 12px; font-weight: 650; }
 .desk-status::before { content: ""; width: 8px; height: 8px; flex: none; border-radius: 50%; background: #7c8986; }
@@ -2391,8 +2407,8 @@ body {
   .desk-company .desk-status { font-size: 11px; gap: 4px; }
   .desk-company .desk-status::before { width: 6px; height: 6px; }
   .desk-expand { min-height: 24px; gap: 6px; }
-  .desk-expand strong { font-size: 13px; }
-  .desk-expand small { font-size: 10px; }
+  .desk-place-link { font-size: 13px; }
+  .desk-company-cell small { font-size: 10px; }
   .desk-table .desk-row-detail, .desk-row-detail > td, .desk-table tbody > tr:has(> td[colspan="6"]) { display: block; max-width: none; width: 100%; }
   .desk-row-detail > td { padding: 10px 8px 14px; }
   .desk-empty { display: block; width: 100%; }
@@ -3250,6 +3266,16 @@ function deskCombine(rows, partial = false) {
   return out;
 }
 
+function deskReservationClearsReview(entry, category, day) {
+  const r = entry.result, p = entry.proposal;
+  return r?.date === day && category?.capacity > 0 && category.reservationRate != null
+    && category.occupancyRate != null && ["availability", "pricing"].includes(entry.review_reason_type)
+    && !r.superseded && !r.missing && !r.collection_review && !r.status?.startsWith("오류")
+    && !p?.error && !p?.changed && !p?.review?.length && !p?.collection_review && !p?.manual_missing?.length
+    && !p?.manual_new_review && !entry.room_inventory?.length && r.occupancy_scope !== "room_type"
+    && entry.room_match?.status !== "quantity";
+}
+
 function deskCategory(entry, day, historyByKey, mode, parserVersion) {
   const r = entry.result;
   const category = {entry, key:entry.key, ...deskUnknownFigures(), off:false, unitNames:[], itemIds:[],
@@ -3263,9 +3289,10 @@ function deskCategory(entry, day, historyByKey, mode, parserVersion) {
   }
 
   category.reason = r.status || "해당 날짜의 예약 원본 미확인";
-  if (entry.changed || entry.pending_collection || entry.review_recollection_pending || r.stale
-      || r.superseded || r.parser_stale_only || entry.proposal?.changed || r.legacy
-      || (parserVersion && r.parser_version && r.parser_version !== parserVersion)) return category;
+  const rechecked = r.booking_labels_revalidated === true && !!r.reservation_fact;
+  const parserChanged = r.parser_stale_only || (parserVersion && r.parser_version && r.parser_version !== parserVersion);
+  if (entry.changed || entry.pending_collection || entry.review_recollection_pending || r.superseded || entry.proposal?.changed
+      || r.legacy || (r.stale && !r.parser_stale_only) || (parserChanged && !rechecked)) return category;
   if (confirmedClosure(entry)) {
     category.off = true;
     return category;
@@ -3279,10 +3306,7 @@ function deskCategory(entry, day, historyByKey, mode, parserVersion) {
   const checks = new Map();
   for (const c of r.room_checks || []) {
     if (!c || excluded.has(c.room) || !included.includes(c.room)) continue;
-    const id = datedBookingItem(c.source_url, day, next);
-    const binding = Object.hasOwn(c, "identity_item_key") ? c.identity_item_key
-      : r.diagnosis?.bindings?.[c.room.replace(/[\s\u200b]/g, "").toLowerCase()];
-    const proven = id && binding === id;
+    const id = deskCheckedItem(entry, c, day, next), proven = !!id;
     if (proven) category.itemIds.push(id);
     if (!proven || !c.matched || checks.has(c.room) || ["restricted", "conflict"].includes(c.detail_availability)) {
       checks.set(c.room, null);
@@ -3297,19 +3321,24 @@ function deskCategory(entry, day, historyByKey, mode, parserVersion) {
       || [...excluded].some(name => !rooms.includes(name)) || Object.values(ratePlans).some(base => !included.includes(base))
       || (r.physical_room_count != null && r.physical_room_count !== included.length)) return category;
 
-  if (r.checked_at && included.every(name => Number.isInteger(checks.get(name)))) {
-    category.reserved = included.reduce((sum, name) => sum + checks.get(name), 0);
-    category.capacity = included.length;
-    category.reservationRate = category.reserved / category.capacity;
-  }
-  if (r.status !== "정상" || r.occupancy_evidence !== "verified" || r.pricing_verified !== true
-      || r.counting_eligible !== true || needsAttention(entry) || r.total !== included.length
-      || !deskQuantity(r.total, r.reserved)) return category;
-  if (category.reserved !== r.reserved || category.capacity !== r.total) {
+  if (!r.checked_at || !included.every(name => Number.isInteger(checks.get(name)))) return category;
+  const booked = included.filter(name => checks.get(name) === 1);
+  category.reserved = booked.length;
+  category.capacity = included.length;
+  category.reservationRate = booked.length / included.length;
+  if (r.status === "정상" && (r.reserved !== booked.length || r.total !== included.length)) {
     category.reason = "객실별 판매 근거와 집계 수량 대조 필요";
     return category;
   }
-  return deskApplyOperation(category, r, entry.business_adjustment, mode);
+  // Prices remain the collector's stored estimates; availability has its own evidence.
+  const fact = r.reservation_fact;
+  const sameFact = fact?.total === included.length && fact.reserved === booked.length;
+  const estimate = sameFact ? fact.revenue : r.status === "정상" && r.pricing_verified === true && r.counting_eligible === true ? r.revenue : null;
+  const revenue = Number.isSafeInteger(estimate) && estimate >= 0 ? estimate : null;
+  if (revenue === null) category.reason = "예약 완료 객실의 단가 확인";
+  return deskApplyOperation(category, {date:day, reserved:booked.length, total:included.length, revenue},
+    entry.business_adjustment, mode);
+
 }
 
 function deskHistoryCategory(category, row, mode) {
@@ -3318,8 +3347,17 @@ function deskHistoryCategory(category, row, mode) {
     category.off = true;
     return category;
   }
+  if (row.review_recollection_pending || row.occupancy_evidence === "closed") return category;
+  const fact = row.reservation_fact;
+  if (fact && deskQuantity(fact.total, fact.reserved) &&
+      (fact.revenue === null || Number.isSafeInteger(fact.revenue) && fact.revenue >= 0)) {
+    category.capacity = fact.total;
+    category.reserved = fact.reserved;
+    category.reservationRate = fact.reserved / fact.total;
+    return deskApplyOperation(category, {...fact, date:row.date}, row.business_adjustment, mode);
+  }
   if (row.occupancy_evidence !== "verified" || row.counting_eligible === false || row.pricing_verified === false
-      || row.review_recollection_pending || !deskQuantity(row.total, row.reserved)) return category;
+      || !deskQuantity(row.total, row.reserved)) return category;
   // Most historical rows only contain an occupancy estimate. Keep the
   // reservation rate empty unless the same stored observation confirms every sale.
   const proof = row.raw_observation;
@@ -3350,6 +3388,8 @@ function deskApplyOperation(category, result, adjustment, mode) {
   category.operatingOff = value.closed;
   return category;
 }
+
+if (typeof module === "object" && module.exports) module.exports = {deskReservationClearsReview};
 </script><script>/* Inline editor. The parent owns draft storage and the single explicit submission. */
 "use strict";
 var BookingDeskEditor = (() => {
@@ -3376,14 +3416,22 @@ var BookingDeskEditor = (() => {
   }
   function sameDate(entry, day) {
     const r = entry.result;
-    return !!r && r.date === day && !r.stale && !r.superseded && !entry.changed && !entry.pending_collection
+    const restored = r?.parser_stale_only && r.booking_labels_revalidated === true && r.reservation_fact;
+    return !!r && r.date === day && (!r.stale || restored) && !r.superseded && !entry.changed && !entry.pending_collection
       && (!entry.review_recollection_pending || entry.review_recollection_attempted === true);
   }
   function selectedChecks(entry, day) {
     if (!sameDate(entry, day)) return new Map();
     const checks = new Map();
+    const date = new Date(day + "T00:00:00Z");
+    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0,10) !== day) return checks;
+    date.setUTCDate(date.getUTCDate() + 1);
+    const next = date.toISOString().slice(0,10);
     for (const c of entry.result.room_checks || []) {
-      if (c?.room) checks.set(c.room, checks.has(c.room) ? null : c);
+      if (!c?.room) continue;
+      const sameProduct = deskCheckedItem(entry, c, day, next);
+      const observation = sameProduct && c.matched ? c : null;
+      checks.set(c.room, checks.has(c.room) ? null : observation);
     }
     return checks;
   }
@@ -3398,7 +3446,7 @@ var BookingDeskEditor = (() => {
     else if (check.matched === true && (check.detail_availability === "restricted" || check.availability_state === "unavailable")) label = "운영 제한";
     else if (check.matched === true && check.availability_state === "available") { label = "예약 가능"; tone = "available"; }
     else if (check.matched === true && check.availability_state === "closed") {
-      if (check.sale_confirmed === true) { label = "매진 확인"; tone = "confirmed"; }
+      if (check.sale_confirmed === true) { label = "예약 완료"; tone = "confirmed"; }
       else label = "마감 · 사유 미확인";
     }
     return {label, tone, amount:observed(check), note:check.issue || ""};
@@ -3415,6 +3463,54 @@ var BookingDeskEditor = (() => {
       }
     }
     return url.href;
+  }
+  function nextNight(day) {
+    const date = new Date(day + "T00:00:00Z");
+    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0,10) !== day) return "";
+    date.setUTCDate(date.getUTCDate() + 1);
+    return date.toISOString().slice(0,10);
+  }
+  function productUrl(item, day, next) {
+    const product = /^product:(\/booking\/\d+\/bizes\/\d+\/items\/\d+)$/.exec(item || "");
+    if (!product || !next) return "";
+    const url = new URL("https://m.booking.naver.com" + product[1]);
+    url.search = new URLSearchParams({startDate:day, endDate:next});
+    return url.href;
+  }
+  function rangeProducts(entry, ranges) {
+    const catalog = entry.catalog_group_match;
+    const byName = new Map();
+    if (!catalog?.source_checked_at || !["matched","partial"].includes(catalog.status)) return byName;
+    for (const group of catalog.groups || []) {
+      const names = ranges.get(group.room);
+      const units = group.units;
+      if (!entry.rooms?.includes(group.room) || !names || !group.checked_at || !nextNight(group.checkin)
+          || !Array.isArray(units) || units.length !== names.length
+          || new Set(units.map(u => u?.item_key)).size !== units.length
+          || !names.every(name => units.filter(u => u?.unit === name).length === 1)) continue;
+      for (const unit of units) {
+        byName.set(unit.unit, byName.has(unit.unit) ? null : unit.item_key);
+      }
+    }
+    return byName;
+  }
+  function productAnchor(name, url, attribute) {
+    return `<a ${attribute} href="${escape(url)}" target="_blank" rel="noopener noreferrer" aria-label="${escape(name)} 개별 예약상품 열기">${escape(name)}</a>`;
+  }
+  function roomNameLinks(entry, name, check, day) {
+    const next = nextNight(day), ranges = groupRanges(entry);
+    let exact = "";
+    if (entry.rooms?.includes(name) && !ranges.has(name)) {
+      const current = check && deskCheckedItem(entry, check, day, next);
+      const catalogue = entry.catalog_match?.rooms?.[name];
+      const verified = catalogue?.source_checked_at && nextNight(catalogue.checkin) ? catalogue.item_key : "";
+      if (!current || !verified || current === verified) exact = productUrl(current || verified, day, next);
+    } else if (!ranges.has(name)) {
+      exact = productUrl(rangeProducts(entry, ranges).get(name), day, next);
+    }
+    if (exact) return productAnchor(name, exact, "data-desk-room-link");
+    const shop = typeof deskVenueUrl === "function" ? deskVenueUrl([entry], day) : sourceUrl(entry, day);
+    return `<span>${escape(name)}</span>` + (shop ? `<a data-desk-facility-link href="${escape(shop)}" target="_blank" rel="noopener noreferrer" aria-label="${escape(name)} · 업체 예약 원본 열기">업체 예약 원본</a>` : "");
   }
   function validation(entry, form) {
     const lines = roomLines(form);
@@ -3439,7 +3535,7 @@ var BookingDeskEditor = (() => {
   function evidenceCell(check) {
     const o = observation(check);
     return `<span class="desk-room-observed desk-room-${o.tone}" title="${escape(o.note || o.label)}">${escape(o.label)}</span>
-      <span class="desk-room-quoted ${o.amount === null ? "desk-unquoted" : ""}">${o.amount === null ? "금액 미확인" : o.amount.toLocaleString("ko-KR") + "원"}</span>`;
+      <span class="desk-room-quoted ${o.amount === null ? "desk-unquoted" : ""}">${o.amount === null ? "표시가 미확인" : "표시가 " + o.amount.toLocaleString("ko-KR") + "원"}</span>`;
   }
   function nameCounts(rows) {
     const counts = new Map();
@@ -3452,11 +3548,16 @@ var BookingDeskEditor = (() => {
   function invalidName(name, counts) {
     return !normalize(name) || counts.get(normalize(name)) > 1 || [...name.trim()].length > 180;
   }
-  function line(row, check, i, counts) {
+  function line(row, check, i, counts, entry, day) {
     const name = escape(row.name), index = i + 1;
     const sourceName = invalidName(row.name, counts) ? "" : row.name.trim();
+    const editing = !sourceName;
     return `<div class="desk-room-line">
-      <input data-desk-room-name aria-label="${index}번째 객실명" aria-invalid="${invalidName(row.name, counts)}" type="text" value="${name}" maxlength="180" placeholder="객실명" autocomplete="off">
+      <div class="desk-room-name-cell">
+      <span data-desk-read-name ${editing ? "hidden" : ""}>${sourceName ? roomNameLinks(entry, sourceName, check, day) : ""}</span>
+      <input data-desk-room-name ${editing ? "" : "hidden"} aria-label="${index}번째 객실명" aria-invalid="${invalidName(row.name, counts)}" type="text" value="${name}" maxlength="180" placeholder="객실명" autocomplete="off">
+      <button type="button" data-desk-rename aria-label="${escape(row.name || index + "번째")} 객실명 수정" aria-expanded="${editing}" title="객실명 수정"><i data-lucide="pencil" aria-hidden="true"></i></button>
+      </div>
       <div class="desk-room-source" data-desk-room-observation="${escape(sourceName)}">${evidenceCell(sourceName ? check : null)}</div>
       <input data-desk-room-price aria-label="${index}번째 객실 직접 단가 (원)" aria-invalid="${invalidPrice(row.price)}" type="text" inputmode="numeric" value="${escape(row.price)}" placeholder="미입력" autocomplete="off">
       <button data-desk-remove type="button" class="desk-room-remove" aria-label="${index}번째 객실 목록에서 빼기" title="객실 목록에서 빼기">×</button>
@@ -3474,12 +3575,14 @@ var BookingDeskEditor = (() => {
       typeof group?.room === "string" && Array.isArray(group.units) && group.units.length > 1 &&
       group.units.every(unit => typeof unit === "string" && unit.trim())).map(group => [group.room, group.units]));
   }
-  function render(entry, draft, {day = "", locked = false} = {}) {
+  function render(entry, draft, {day = "", locked = false, category} = {}) {
     const form = currentForm(entry, draft), rows = roomLines(form), checks = selectedChecks(entry, day);
     const counts = nameCounts(rows);
     const result = entry.result || {}, proposal = entry.proposal || {};
     const ranges = groupRanges(entry);
-    const link = sourceUrl(entry, day), issue = [result.status !== "정상" ? result.status : "", proposal.error].find(Boolean);
+    const rangeLinks = rangeProducts(entry, ranges), next = nextNight(day);
+    const link = sourceUrl(entry, day);
+    const issue = proposal.error || (result.status === "정상" || deskReservationClearsReview(entry, category, day) ? "" : result.status);
     const sourceItems = Object.values(entry.item_groups || {}).some(items => Array.isArray(items) && items.length);
     const proposalReadyNow = typeof proposalReady === "function" && proposalReady(entry);
     const err = draft ? validation(entry, form) : "";
@@ -3489,6 +3592,7 @@ var BookingDeskEditor = (() => {
     const html = `<section class="desk-editor" data-desk-editor="${escape(entry.key)}" aria-labelledby="${slug}">
       <header class="desk-edit-header"><h3 id="${slug}">${escape(entry.sheet_title)} <span>객실 편집</span></h3>
         ${link ? `<a href="${escape(link)}" target="_blank" rel="noopener noreferrer">예약 원본 열기 ↗</a>` : ""}</header>
+      ${category?.capacity > 0 ? `<p class="desk-category-figures">선택일 분류 집계 · 저장 기준　예약 완료 <b>${category.reserved}/${category.capacity}실</b> · 예약률 <b>${(category.reservationRate * 100).toLocaleString("ko-KR", {maximumFractionDigits:1})}%</b> · 가동률 <b>${category.occupancyRate === null ? "미확인" : (category.occupancyRate * 100).toLocaleString("ko-KR", {maximumFractionDigits:1}) + "%"}</b></p>` : ""}
       ${issue ? `<div class="desk-edit-issue"><strong>점검 사유</strong><span>${escape(issue)}</span></div>` : ""}
       <fieldset class="desk-edit-fields" aria-describedby="${slug}-error" ${locked || entry.archived ? "disabled" : ""}>
         <legend class="desk-sr">${escape(entry.sheet_title)} 수정 내용</legend>
@@ -3496,13 +3600,16 @@ var BookingDeskEditor = (() => {
           <details class="desk-meta" ${draft && invalidMeta ? "open" : ""}><summary>업체·분류 정보</summary><div>${Object.entries(fieldLabels).map(([key,label]) =>
               `<label>${label}<input data-desk-field="${key}" maxlength="${key === "major" ? 120 : key === "region" ? 150 : 31}" aria-invalid="${invalidMetadata(key, form[key] ?? entry[key])}" value="${escape(form[key] ?? entry[key])}"></label>`).join("")}</div></details></div>
         <div class="desk-room-grid"><div class="desk-room-head" aria-hidden="true"><span>등록 객실명</span><span>선택일 예약 상태 · 표시가</span><span>직접 단가 (원)</span><span></span></div>
-          <div data-desk-lines>${rows.map((row, i) => line(row, checks.get(row.name.trim()), i, counts)).join("")}</div></div>
+          <div data-desk-lines>${rows.map((row, i) => line(row, checks.get(row.name.trim()), i, counts, entry, day)).join("")}</div></div>
         <div class="desk-edit-actions"><button type="button" data-desk-add>＋ 객실 추가</button><button type="button" data-desk-toggle-text aria-expanded="false">여러 이름 붙여넣기</button>
           ${proposalReadyNow ? '<button type="button" data-desk-proposal>검증된 객실 목록 가져오기</button>' : ""}
           ${sourceItems ? '<button type="button" data-desk-advanced>상품 포함·제외 편집</button>' : ""}</div>
         <div class="desk-edit-paste" hidden><label>객실명 한 줄에 하나<textarea rows="5" data-desk-names></textarea></label><button type="button" data-desk-paste>편집 목록에 적용</button></div>
-        ${ranges.size ? `<details class="desk-group-ranges"><summary>등록 구역의 개별 객실 후보</summary><ul>${[...ranges].map(([room,units]) =>
-            `<li><strong>${escape(room)}</strong> · ${escape(units.join(", "))}</li>`).join("")}</ul><button type="button" data-desk-expand-ranges>확인한 구역을 개별 객실명으로 펼치기</button></details>` : ""}
+        ${ranges.size ? `<details class="desk-group-ranges" ${rangeLinks.size ? "open" : ""}><summary>등록 구역의 개별 객실 후보</summary><ul>${[...ranges].map(([room,units]) =>
+            `<li><strong>${escape(room)}</strong> · ${units.map(unit => {
+              const target = productUrl(rangeLinks.get(unit), day, next);
+              return target ? productAnchor(unit, target, "data-desk-unit-link") : escape(unit);
+            }).join(", ")}</li>`).join("")}</ul><button type="button" data-desk-expand-ranges>확인한 구역을 개별 객실명으로 펼치기</button></details>` : ""}
         <div data-desk-removed>${removal(entry, rows, form.removed_confirmed)}</div>
         <p data-desk-validation id="${slug}-error" aria-live="polite" ${err ? "" : "hidden"}>${escape(err)}</p>
       </fieldset>
@@ -3561,7 +3668,7 @@ var BookingDeskEditor = (() => {
     }
     function replaceRows(editor, entry, rows) {
       const checks = selectedChecks(entry, selectedDay()), counts = nameCounts(rows);
-      editor.querySelector("[data-desk-lines]").innerHTML = rows.map((r,i) => line(r, checks.get(r.name.trim()), i, counts)).join("");
+      editor.querySelector("[data-desk-lines]").innerHTML = rows.map((r,i) => line(r, checks.get(r.name.trim()), i, counts, entry, selectedDay())).join("");
       capture(editor, entry, true);
     }
     function onInput(event) {
@@ -3573,9 +3680,39 @@ var BookingDeskEditor = (() => {
       const {editor, entry} = find(event);
       if (entry && event.target.matches("[data-desk-removal]")) capture(editor, entry, false);
     }
+    function toggleName(cell, entry) {
+      const input = cell.querySelector("[data-desk-room-name]");
+      const button = cell.querySelector("[data-desk-rename]");
+      const read = cell.querySelector("[data-desk-read-name]");
+      const opening = input.hidden;
+      if (!opening && input.getAttribute("aria-invalid") === "true") {input.focus(); return;}
+      if (opening) {
+        input.dataset.beforeRename = input.value;
+      } else {
+        const name = input.value.trim(), day = selectedDay(), check = selectedChecks(entry, day).get(name);
+        read.innerHTML = roomNameLinks(entry, name, check, day);
+      }
+      input.hidden = !opening; read.hidden = opening;
+      button.setAttribute("aria-expanded", String(opening));
+      button.setAttribute("aria-label", (input.value || "객실") + (opening ? " 이름 입력 마침" : " 객실명 수정"));
+      if (opening) {input.focus(); input.select();} else button.focus();
+    }
+    function onKeyDown(event) {
+      if (!event.target.matches("[data-desk-room-name]") || !["Enter","Escape"].includes(event.key) || event.isComposing) return;
+      const {editor, entry} = find(event);
+      if (!entry) return;
+      event.preventDefault();
+      const cell = event.target.closest(".desk-room-name-cell");
+      if (event.key === "Escape" && event.target.dataset.beforeRename !== undefined && event.target.value !== event.target.dataset.beforeRename) {
+        event.target.value = event.target.dataset.beforeRename;
+        capture(editor, entry, true);
+      }
+      toggleName(cell, entry);
+    }
     function onClick(event) {
       const {editor, entry} = find(event), action = event.target.closest("button");
       if (!entry || !action || !editor.contains(action) || action.matches(":disabled")) return;
+      if (action.hasAttribute("data-desk-rename")) { toggleName(action.closest(".desk-room-name-cell"), entry); return; }
       if (action.hasAttribute("data-desk-advanced")) { onAdvanced?.(entry); return; }
       const rows = inputs(editor);
       if (action.hasAttribute("data-desk-add")) {
@@ -3585,7 +3722,8 @@ var BookingDeskEditor = (() => {
         const index = [...editor.querySelectorAll(".desk-room-line")].indexOf(action.closest(".desk-room-line"));
         rows.splice(index, 1);
         replaceRows(editor, entry, rows.length ? rows : [{name:"",price:""}]);
-        editor.querySelectorAll("[data-desk-room-name]")[Math.min(index, Math.max(0, rows.length - 1))]?.focus();
+        const next = editor.querySelectorAll(".desk-room-name-cell")[Math.min(index, Math.max(0, rows.length - 1))];
+        next?.querySelector("[data-desk-room-name]:not([hidden]), [data-desk-rename]")?.focus();
       } else if (action.hasAttribute("data-desk-expand-ranges")) {
         const ranges = groupRanges(entry);
         const next = rows.flatMap(row => ranges.has(row.name.trim())
@@ -3617,11 +3755,13 @@ var BookingDeskEditor = (() => {
     container.addEventListener("input", onInput);
     container.addEventListener("change", onChange);
     container.addEventListener("click", onClick);
+    container.addEventListener("keydown", onKeyDown);
     container.addEventListener("toggle", onToggle, true);
     return () => {
       container.removeEventListener("input", onInput);
       container.removeEventListener("change", onChange);
       container.removeEventListener("click", onClick);
+      container.removeEventListener("keydown", onKeyDown);
       container.removeEventListener("toggle", onToggle, true);
     };
   }
@@ -3629,6 +3769,27 @@ var BookingDeskEditor = (() => {
 })();
 if (typeof module !== "undefined" && module.exports) module.exports = BookingDeskEditor;
 </script><script>"use strict";
+function deskVenueUrl(entries, checkin) {
+  const place = entries[0]?.company_id;
+  if (!/^\d+$/.test(String(place)) || entries.some(entry => entry.company_id !== place)) return "";
+  const merchants = new Set();
+  for (const entry of entries) {
+    for (const proof of Object.values(entry.catalog_match?.rooms || {})) {
+      if (!proof?.source_checked_at || historyStamp(proof.checkin) === null) continue;
+      const path = /^product:(\/booking\/\d+\/bizes\/\d+)\/items\/\d+$/.exec(proof.item_key);
+      if (path) merchants.add(path[1]);
+    }
+  }
+  if (merchants.size !== 1) return reviewSourceUrl(entries[0], checkin);
+  const url = new URL("https:\x2f\x2fm.booking.naver.com" + [...merchants][0]);
+  const start = historyStamp(checkin);
+  if (start !== null) {
+    url.searchParams.set("startDate", checkin);
+    url.searchParams.set("endDate", new Date(start + 86400000).toISOString().slice(0, 10));
+  }
+  return url.href;
+}
+
 const CampingDesk = (() => {
   let drafts, scope, filterName = "all", query = "", message = "", errorMessage = false;
   let historyKey = "", historyResponse, historyError = "", generation = 0, renderFrame = 0;
@@ -3641,12 +3802,16 @@ const CampingDesk = (() => {
   const entryByKey = key => data?.entries.find(e => e.key === key);
   const dirty = group => group.entries.some(e => drafts.has(e.key));
   const pending = group => group.entries.some(pendingCollection);
-  function issueKind(entry) {
+  function issueKind(category) {
+    const entry = category.entry;
     if (pendingCollection(entry)) return "";
     const r = entry.result, p = entry.proposal;
     if (!r && !p?.changed && !p?.error) return "";
-    if (r?.status === "정상" && r.parser_stale_only && !p?.changed && !p?.error) return "";
-    if (r?.status?.startsWith("오류") || p?.error && !r?.matched) return "수집 오류";
+    if (r?.status?.startsWith("오류") || p?.error) return "수집 오류";
+    if (r?.missing > 0 || r?.collection_review || p?.collection_review) return "예약 원본 확인";
+    if (p?.review?.length || p?.manual_missing?.length || p?.manual_new_review) return "객실 구성 확인";
+    if (r?.status === "정상" && r.parser_stale_only && !p?.changed) return "";
+    if (deskReservationClearsReview(entry, category, day())) return "";
     if (!needsAttention(entry) && !p?.changed) return "";
     if (savedMatch(entry)?.status === "quantity" || entry.room_inventory?.length || r?.occupancy_scope === "room_type") return "실물 수량 확인";
     const kind = entry.review_reason_type || reviewKind(entry);
@@ -3656,7 +3821,7 @@ const CampingDesk = (() => {
     return "예약 원본 확인";
   }
   function reasons(group) {
-    const known = new Set(group.entries.map(issueKind).filter(Boolean));
+    const known = new Set(group.categories.map(issueKind).filter(Boolean));
     if (group.categories.some(c => c.reason === "동일 객실·판매상품의 분류 배정 확인")) known.add("객실 중복 확인");
     if (group.categories.some(c => c.reason === "객실별 판매 근거와 집계 수량 대조 필요")) known.add("예약 수량 확인");
     return [...known];
@@ -3738,10 +3903,13 @@ const CampingDesk = (() => {
       const label = issues[0] + (issues.length > 1 ? " 외 " + (issues.length - 1) + "건" : "");
       return [issues.includes("수집 오류") ? "conflict" : "review", label];
     }
-    if (group.entries.some(e => e.result?.parser_stale_only && e.result?.date === day())) return ["missing","새 기준 재수집"];
+    if (group.categories.some(c => c.entry.result?.parser_stale_only && c.entry.result?.date === day() && c.reservationRate == null)) return ["missing","새 기준 재수집"];
     if (group.off) return ["missing", "휴장"];
     if (group.reservationRate == null && group.occupancyRate == null && group.revenue == null)
       return ["missing", group.categories.every(c => c.reason === "선택일 수집 기록 없음") ? "선택일 미수집" : "근거 미확인"];
+    if (group.reservationRate != null && group.categories.every(c => c.off || c.reservationRate != null && c.capacity > 0)) {
+      return ["ok", "예약 확인 완료"];
+    }
     if ([group.reservationRate,group.occupancyRate,group.revenue].some(v => v == null)) return ["missing", "일부 지표 확인"];
     return ["ok", "정상"];
   }
@@ -3807,9 +3975,11 @@ const CampingDesk = (() => {
   function displayGroup(group) {
     const state = stateOf(group), isOpen = opened.has(group.id), n = group.entries.reduce((sum,e) => sum + e.rooms.length, 0);
     const categoryHint = group.entries.length > 1 ? `${group.entries.length}개 분류` : group.entries[0].region || "";
-    const toggle = `<button type="button" data-desk-company="${esc(group.id)}" class="desk-expand" aria-expanded="${isOpen}" aria-controls="desk-detail-${esc(group.id)}">${icon(isOpen ? "chevron-down" : "chevron-right")}<span><strong>${esc(group.label)}</strong>${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}</span></button>`;
+    const source = deskVenueUrl(group.entries, day());
+    const companyName = source ? `<a class="desk-place-link" data-desk-company-link="${esc(group.id)}" href="${esc(source)}" target="_blank" rel="noopener noreferrer" aria-label="${esc(group.label)} 예약 사이트 열기 (새 탭)">${esc(group.label)}${icon("external-link")}</a>` : `<strong>${esc(group.label)}</strong>`;
+    const toggle = `<button type="button" data-desk-company="${esc(group.id)}" class="desk-expand" aria-label="${esc(group.label)} 객실 편집 ${isOpen ? "접기" : "펼치기"}" title="객실 편집 ${isOpen ? "접기" : "펼치기"}" aria-expanded="${isOpen}" aria-controls="desk-detail-${esc(group.id)}">${icon(isOpen ? "chevron-down" : "chevron-right")}</button>`;
     const cell = v => `<td${v === "미확인" ? ' class="desk-unmeasured"' : ""}>${esc(v)}</td>`;
-    return `<td>${toggle}</td><td>${formatNumber(n)}</td>${cell(rate(group.reservationRate))}${cell(rate(group.occupancyRate))}${cell(won(group.revenue))}<td>${tone(...state)}</td>`;
+    return `<td><div class="desk-company-cell">${toggle}<div>${companyName}${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}</div></div></td><td>${formatNumber(n)}</td>${cell(rate(group.reservationRate))}${cell(rate(group.occupancyRate))}${cell(won(group.revenue))}<td>${tone(...state)}</td>`;
   }
   function editorFor(group) {
     const e = group.entries.find(item => item.key === openedCategory.get(group.id)) || group.entries[0];
@@ -4242,6 +4412,12 @@ function datedBookingItem(link, day, nextDay) {
   } catch { /* An unreadable source cannot identify a room. */ }
   return null;
 }
+function deskCheckedItem(entry, check, day, nextDay) {
+  const name = check.room.replace(/[\s\u200b]/g, "").toLowerCase();
+  const id = datedBookingItem(check.source_url, day, nextDay);
+  const binding = Object.hasOwn(check, "identity_item_key") ? check.identity_item_key : entry.result?.diagnosis?.bindings?.[name];
+  return id && binding === id ? id : null;
+}
 function savedRoomIdentities(e) {
   const r = e.result || {}, day = r.date;
   const reviewedSave = e.review_recollection_pending && e.review_recollection_attempted;
@@ -4569,7 +4745,7 @@ async function refresh(force = false) {
     );
     $("#connection").dataset.status = data.preview ? "preview" : "ok";
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.18.0 · 수집기 " + data.version;
+    $("#version").textContent = "화면 2.18.1 · 수집기 " + data.version;
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -5943,8 +6119,7 @@ function reviewAction(e) {
   if (/경로 변경|예약 탭/.test(reason)) return {title: "예약 페이지에서 객실 상품을 찾지 못했습니다", action: "예약 페이지의 운영 여부를 확인하세요. 객실과 금액을 확인해 DB에 저장하세요. 원본 조회가 해결되기 전에는 통계에서 제외됩니다."};
   return {title: reason, action: "예약 사이트의 객실 수·예약 상태·금액을 대조하고 DB를 수정·저장하세요. 미확인 내용이 남으면 재집계 후에도 점검에 유지됩니다."};
 }
-function reviewSourceUrl(e) {
-  const day = $("#checkin").value;
+function reviewSourceUrl(e, day = $("#checkin").value) {
   const base = `https:\x2f\x2fm.place.naver.com/accommodation/${encodeURIComponent(e.company_id)}/room`;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return base;
   const checkout = new Date(day + "T00:00:00Z");

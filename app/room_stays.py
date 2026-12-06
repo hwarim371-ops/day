@@ -2,8 +2,8 @@
 import copy
 import re
 from collections import defaultdict
-from datetime import timedelta
-from urllib.parse import parse_qs, urlparse
+from datetime import date, timedelta
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 from room_classifier import classify, grouped_room_inventory, item_key, normalize
 
@@ -11,27 +11,61 @@ STAY_TAG = re.compile(r"[\[(]\s*(\d+)\s*박(?:\s*전용)?\s*[\])]")
 NUMBERED_UNIT = re.compile(r"(?:사이트|객실|글램핑|카라반|캐빈)\s*[-_]?\s*\d+|[a-z가-힣]+[-_]\d+|\d+\s*(?:번|호|동)", re.I)
 MAX_NIGHTS = 7
 BOOKING_ITEM = re.compile(r"product:(/booking/\d+/bizes/\d+)/items/\d+")
+BOOKING_CLOSED_LABELS = {"마감", "예약마감"}
 CONFIRMED_SALE_LABELS = {"예매완료", "예약완료", "판매완료", "매진"}
 DETAIL_NON_OPERATING = {"휴무", "휴장", "미운영", "운영중단", "운영중지"}
 DETAIL_UNAVAILABLE = {"판매중지", "예약불가", "예약접수종료", "예약접수마감", "판매종료"}
 
 
-def apply_detail_availability(card, status_labels):
+def dated_item_url(url, identity, checkin):
+    if not isinstance(url, str) or not isinstance(identity, str) or not BOOKING_ITEM.fullmatch(identity):
+        return False
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    params = parse_qs(parsed.query)
+    return (parsed.scheme == "https" and parsed.netloc in {"booking.naver.com", "m.booking.naver.com"}
+            and "product:" + parsed.path == identity
+            and params.get("startDate") == [checkin.isoformat()]
+            and params.get("endDate") == [(checkin + timedelta(days=1)).isoformat()])
+
+
+def booking_closed_label(card, checkin):
+    """Return the operator's booking-complete indicator for one dated sales item."""
+    if (not card or not isinstance(checkin, date) or checkin == date.max or card.get("schemaVersion") != 3
+            or card.get("unitEvidence") is not True or card.get("overnightEvidence") is not True
+            or card.get("stayEvidence") or card.get("ratePlanEvidence") or card.get("occupancyScope") == "room_type"
+            or grouped_room_inventory(card.get("title")) or stay_length(card) != 1
+            or card.get("availabilityState") not in {None, "closed"} or card.get("availabilityEvidence") is True
+            or card.get("detailAvailability") in {"restricted", "conflict"}
+            or not dated_item_url(card.get("itemUrl"), card.get("itemKey"), checkin)):
+        return None
+    raw = list(card.get("statusLabels") or [])
+    if card.get("detailCheck") == "verified":
+        raw.extend(card.get("detailStatusLabels") or [])
+    labels = {normalize(label) for label in raw if isinstance(label, str)}
+    if labels & (DETAIL_NON_OPERATING | DETAIL_UNAVAILABLE | {"예약가능"}):
+        return None
+    return next((label for label in ("예약마감", "마감") if label in labels), None)
+
+
+def apply_detail_availability(card, status_labels, checkin=None):
     """Corroborate a single unit using controls for its verified selected stay."""
     if (card.get("stayEvidence") or card.get("ratePlanEvidence") or card.get("occupancyScope") == "room_type"
             or grouped_room_inventory(card.get("title"))):
         return card
     labels = {normalize(label) for label in status_labels or () if isinstance(label, str)}
-    labels &= CONFIRMED_SALE_LABELS | DETAIL_NON_OPERATING | DETAIL_UNAVAILABLE | {"예약가능", "예약마감"}
+    labels &= CONFIRMED_SALE_LABELS | DETAIL_NON_OPERATING | DETAIL_UNAVAILABLE | BOOKING_CLOSED_LABELS | {"예약가능"}
     if not labels:
         return card
     detail = {**card, "detailStatusLabels": sorted(labels)}
-    sold = bool(labels & CONFIRMED_SALE_LABELS)
+    sold = bool(labels & CONFIRMED_SALE_LABELS) or bool(labels & BOOKING_CLOSED_LABELS and booking_closed_label(detail, checkin))
     open_now = "예약가능" in labels
     restricted = bool(labels & (DETAIL_NON_OPERATING | DETAIL_UNAVAILABLE))
     list_state = card.get("availabilityState")
-    conflict = ((open_now and ("예약마감" in labels or list_state == "closed"))
-                or (list_state == "available" and (sold or restricted or "예약마감" in labels))
+    conflict = ((open_now and (labels & BOOKING_CLOSED_LABELS or list_state == "closed"))
+                or (list_state == "available" and (sold or restricted or labels & BOOKING_CLOSED_LABELS))
                 or (restricted and confirmed_sale(card))
                 or sum((sold, open_now, restricted)) > 1)
     if conflict:
@@ -116,7 +150,9 @@ def snapshot_occupancy_evidence(snapshot, checkin, nights):
     return "verified", ""
 
 
-def confirmed_sale(card):
+def confirmed_sale(card, checkin=None):
+    if booking_closed_label(card, checkin):
+        return True
     if "saleConfirmed" in card:
         return card["saleConfirmed"] is True
     return any(normalize(label) in CONFIRMED_SALE_LABELS for label in card.get("statusLabels", []))
@@ -126,7 +162,12 @@ def _state(card, snapshot, nights, checkin, status_words):
     if (card is None or snapshot_occupancy_evidence(snapshot, checkin, nights)[0] != "verified"
             or card.get("availabilityState") in {"unknown", "not_operating"}):
         return "unknown"
-    if any(normalize(label) in {normalize(w) for w in status_words} for label in card.get("statusLabels", [])):
+    labels = {normalize(label) for label in card.get("statusLabels", [])}
+    if labels & (DETAIL_UNAVAILABLE | DETAIL_NON_OPERATING):
+        return "unknown"
+    if labels & ({normalize(w) for w in status_words} | BOOKING_CLOSED_LABELS):
+        if "예약가능" in labels or card.get("availabilityState") == "available" or card.get("availabilityEvidence") is True:
+            return "unknown"
         return "closed"
     # A missing sold-out label alone is not evidence that an alternative tariff is open.
     return "available" if card.get("availabilityEvidence") is True else "unknown"
@@ -167,7 +208,7 @@ def combine_stays(base, views, checkin, status_words, known=(), rules=None, conf
                 observed = observations.get((item_key(card), 1))
                 state = _state(observed, views.get(1), 1, checkin, status_words)
                 cards.append({**card, "availabilityState": state, "reserved": state == "closed",
-                              "saleConfirmed": state == "closed" and confirmed_sale(observed)})
+                              "saleConfirmed": state == "closed" and confirmed_sale(observed, checkin)})
             continue
         # Equal names alone are not enough to combine multiple products of the same tariff.
         ambiguous = (len(set(durations)) != len(durations)
@@ -196,7 +237,7 @@ def combine_stays(base, views, checkin, status_words, known=(), rules=None, conf
                         state = "not_offered"
             evidence.append({"itemKey": item_key(product), "title": product["title"], "nights": nights,
                 "checkin": checkin.isoformat(), "checkout": (checkin + timedelta(days=nights)).isoformat(),
-                "state": state, "saleConfirmed": state == "closed" and confirmed_sale(observed),
+                "state": state, "saleConfirmed": state == "closed" and confirmed_sale(observed, checkin),
                 "url": snapshot.get("url", "") if snapshot else "", **proof})
         active = [(p, e["state"]) for p, e in zip(products, evidence) if e["state"] != "not_offered"]
         primary = active[0][0] if active else products[0]

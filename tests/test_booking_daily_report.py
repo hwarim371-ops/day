@@ -50,7 +50,7 @@ class BookingDailyReport(unittest.TestCase):
         self.assertEqual(summary['미확인·제한'], 2)
         self.assertAlmostEqual(summary['마감표시 비율'], 2/3)
         self.assertEqual(summary['마감 상품 표시가 합계(원)'], 65000)
-        self.assertEqual(summary['원본 매진·판매완료 표시'], 1)
+        self.assertEqual(summary['예약 완료 판정 수'], 1)
         self.assertEqual(summary['관측 범위'], '일부 관측 3/5')
         self.assertIn('2개 중 1개', summary['금액 확인 범위'])
         self.assertEqual(summary['캠핑장·원장 분류'], '야영장 / 글램핑')
@@ -59,6 +59,15 @@ class BookingDailyReport(unittest.TestCase):
         details = rows(wb, '당일 객실 근거')
         self.assertIn('객실형', details[0]['집계·점검 사유'])
         self.assertIsNone(details[1]['당일 표시가(원)'])
+
+    def test_dated_room_link_and_confirmed_booking(self):
+        check = product('A1', 77, 'closed', sale_confirmed=True)
+        entry = section('구역', ['A1'], [check])
+        wb = Workbook()
+        add_daily_report(wb, {'entries': [entry]}, {})
+        self.assertEqual(rows(wb, '당일 객실 근거')[0]['예약 완료 판정'], '예약 완료')
+        self.assertEqual(wb['당일 객실 근거']['M2'].hyperlink.target, check['source_url'])
+        self.assertEqual(rows(wb, '당일 업체 집계')[0]['예약 완료 판정 수'], 1)
 
     def test_deduplicates_across_sections_skips_archived_and_rate_plans(self):
         a = section('구역1', ['사이트1', '2번', '2번[2박]', '묶음', '확정'], [
@@ -76,7 +85,7 @@ class BookingDailyReport(unittest.TestCase):
         self.assertEqual(summary['명시 제외'], 6)
         self.assertEqual(summary['마감표시 비율'], .5)
         self.assertEqual(summary['마감 상품 표시가 합계(원)'], 60000)
-        self.assertIsNone(summary['원본 매진·판매완료 표시'])
+        self.assertIsNone(summary['예약 완료 판정 수'])
 
     def test_no_observation_dates_identity_and_stale_or_prior_results(self):
         a = section('구역', ['A','B','C'], [product('A', 10, 'available', 88000, day='2026-12-05'),

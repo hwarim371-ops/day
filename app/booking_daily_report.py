@@ -115,13 +115,13 @@ def add_daily_report(wb, state, histories):
     protected = {e["sheet_title"] for e in state["entries"]}
     summary = _sheet(wb, "당일 업체 집계",
                      ["체크인", "체크아웃", "업체 ID", "캠핑장·원장 분류", "총 등록명", "명시 제외", "예약가능 표시",
-                      "예약마감 표시", "원본 매진·판매완료 표시", "미확인·제한", "마감표시 비율",
+                      "예약마감 표시", "예약 완료 판정 수", "미확인·제한", "마감표시 비율",
                       "마감 표시가 확인 상품", "마감 상품 표시가 합계(원)", "관측 범위", "금액 확인 범위",
                       "실물 가동률", "결제 매출(원)"],
                      [14, 14, 19, 30, 11, 12, 16, 16, 25, 16, 17, 21, 28, 18, 29, 15, 18], protected)
     detail = _sheet(wb, "당일 객실 근거",
                     ["체크인", "체크아웃", "업체 ID", "캠핑장", "원장 분류", "등록 객실·사이트명",
-                     "원본 조회 시각", "공개 판매 표시", "원본 매진·판매완료 표시", "당일 표시가(원)",
+                     "원본 조회 시각", "공개 판매 표시", "예약 완료 판정", "당일 표시가(원)",
                      "금액 근거", "상품 ID", "날짜 지정 원본 URL", "집계·점검 사유"],
                     [14, 14, 19, 28, 31, 46, 24, 19, 25, 18, 18, 47, 70, 55], protected)
     summary["K1"].comment = Comment("마감 표시 ÷ (예약가능 표시 + 마감 표시). 공개 상태가 확인된 고유 상품만 포함합니다.", "Camping Insights")
@@ -157,8 +157,12 @@ def add_daily_report(wb, state, histories):
                 row.excluded, row.reason = True, "동일 객실명·판매상품 중복 · 배정 확인"
             state_label = {"available": "예약가능", "closed": "예약마감", "unavailable": "판매 제한"}.get(row.status, "미확인")
             _append(detail, [*dates, company, row.branch, row.section, row.name, row.checked or None, state_label,
-                             ("명시" if row.confirmed else "명시 없음") if row.confirmed is not None else None,
+                             ("예약 완료" if row.confirmed else "미확인") if row.confirmed is not None else None,
                              row.price, row.origin or None, row.identifier or None, row.url or None, row.reason or None], (), (10,))
+            if row.url:
+                cell = detail.cell(detail.max_row, 13)
+                cell.hyperlink = row.url
+                cell.style = "Hyperlink"
         included = [row for row in rows if not row.excluded]
         available = sum(r.status == "available" for r in included)
         closed = [r for r in included if r.status == "closed"]

@@ -73,6 +73,16 @@ function deskCombine(rows, partial = false) {
   return out;
 }
 
+function deskReservationClearsReview(entry, category, day) {
+  const r = entry.result, p = entry.proposal;
+  return r?.date === day && category?.capacity > 0 && category.reservationRate != null
+    && category.occupancyRate != null && ["availability", "pricing"].includes(entry.review_reason_type)
+    && !r.superseded && !r.missing && !r.collection_review && !r.status?.startsWith("오류")
+    && !p?.error && !p?.changed && !p?.review?.length && !p?.collection_review && !p?.manual_missing?.length
+    && !p?.manual_new_review && !entry.room_inventory?.length && r.occupancy_scope !== "room_type"
+    && entry.room_match?.status !== "quantity";
+}
+
 function deskCategory(entry, day, historyByKey, mode, parserVersion) {
   const r = entry.result;
   const category = {entry, key:entry.key, ...deskUnknownFigures(), off:false, unitNames:[], itemIds:[],
@@ -86,9 +96,10 @@ function deskCategory(entry, day, historyByKey, mode, parserVersion) {
   }
 
   category.reason = r.status || "해당 날짜의 예약 원본 미확인";
-  if (entry.changed || entry.pending_collection || entry.review_recollection_pending || r.stale
-      || r.superseded || r.parser_stale_only || entry.proposal?.changed || r.legacy
-      || (parserVersion && r.parser_version && r.parser_version !== parserVersion)) return category;
+  const rechecked = r.booking_labels_revalidated === true && !!r.reservation_fact;
+  const parserChanged = r.parser_stale_only || (parserVersion && r.parser_version && r.parser_version !== parserVersion);
+  if (entry.changed || entry.pending_collection || entry.review_recollection_pending || r.superseded || entry.proposal?.changed
+      || r.legacy || (r.stale && !r.parser_stale_only) || (parserChanged && !rechecked)) return category;
   if (confirmedClosure(entry)) {
     category.off = true;
     return category;
@@ -102,10 +113,7 @@ function deskCategory(entry, day, historyByKey, mode, parserVersion) {
   const checks = new Map();
   for (const c of r.room_checks || []) {
     if (!c || excluded.has(c.room) || !included.includes(c.room)) continue;
-    const id = datedBookingItem(c.source_url, day, next);
-    const binding = Object.hasOwn(c, "identity_item_key") ? c.identity_item_key
-      : r.diagnosis?.bindings?.[c.room.replace(/[\s\u200b]/g, "").toLowerCase()];
-    const proven = id && binding === id;
+    const id = deskCheckedItem(entry, c, day, next), proven = !!id;
     if (proven) category.itemIds.push(id);
     if (!proven || !c.matched || checks.has(c.room) || ["restricted", "conflict"].includes(c.detail_availability)) {
       checks.set(c.room, null);
@@ -120,19 +128,24 @@ function deskCategory(entry, day, historyByKey, mode, parserVersion) {
       || [...excluded].some(name => !rooms.includes(name)) || Object.values(ratePlans).some(base => !included.includes(base))
       || (r.physical_room_count != null && r.physical_room_count !== included.length)) return category;
 
-  if (r.checked_at && included.every(name => Number.isInteger(checks.get(name)))) {
-    category.reserved = included.reduce((sum, name) => sum + checks.get(name), 0);
-    category.capacity = included.length;
-    category.reservationRate = category.reserved / category.capacity;
-  }
-  if (r.status !== "정상" || r.occupancy_evidence !== "verified" || r.pricing_verified !== true
-      || r.counting_eligible !== true || needsAttention(entry) || r.total !== included.length
-      || !deskQuantity(r.total, r.reserved)) return category;
-  if (category.reserved !== r.reserved || category.capacity !== r.total) {
+  if (!r.checked_at || !included.every(name => Number.isInteger(checks.get(name)))) return category;
+  const booked = included.filter(name => checks.get(name) === 1);
+  category.reserved = booked.length;
+  category.capacity = included.length;
+  category.reservationRate = booked.length / included.length;
+  if (r.status === "정상" && (r.reserved !== booked.length || r.total !== included.length)) {
     category.reason = "객실별 판매 근거와 집계 수량 대조 필요";
     return category;
   }
-  return deskApplyOperation(category, r, entry.business_adjustment, mode);
+  // Prices remain the collector's stored estimates; availability has its own evidence.
+  const fact = r.reservation_fact;
+  const sameFact = fact?.total === included.length && fact.reserved === booked.length;
+  const estimate = sameFact ? fact.revenue : r.status === "정상" && r.pricing_verified === true && r.counting_eligible === true ? r.revenue : null;
+  const revenue = Number.isSafeInteger(estimate) && estimate >= 0 ? estimate : null;
+  if (revenue === null) category.reason = "예약 완료 객실의 단가 확인";
+  return deskApplyOperation(category, {date:day, reserved:booked.length, total:included.length, revenue},
+    entry.business_adjustment, mode);
+
 }
 
 function deskHistoryCategory(category, row, mode) {
@@ -141,8 +154,17 @@ function deskHistoryCategory(category, row, mode) {
     category.off = true;
     return category;
   }
+  if (row.review_recollection_pending || row.occupancy_evidence === "closed") return category;
+  const fact = row.reservation_fact;
+  if (fact && deskQuantity(fact.total, fact.reserved) &&
+      (fact.revenue === null || Number.isSafeInteger(fact.revenue) && fact.revenue >= 0)) {
+    category.capacity = fact.total;
+    category.reserved = fact.reserved;
+    category.reservationRate = fact.reserved / fact.total;
+    return deskApplyOperation(category, {...fact, date:row.date}, row.business_adjustment, mode);
+  }
   if (row.occupancy_evidence !== "verified" || row.counting_eligible === false || row.pricing_verified === false
-      || row.review_recollection_pending || !deskQuantity(row.total, row.reserved)) return category;
+      || !deskQuantity(row.total, row.reserved)) return category;
   // Most historical rows only contain an occupancy estimate. Keep the
   // reservation rate empty unless the same stored observation confirms every sale.
   const proof = row.raw_observation;
@@ -173,3 +195,5 @@ function deskApplyOperation(category, result, adjustment, mode) {
   category.operatingOff = value.closed;
   return category;
 }
+
+if (typeof module === "object" && module.exports) module.exports = {deskReservationClearsReview};

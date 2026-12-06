@@ -48,14 +48,14 @@ class DetailTest(unittest.TestCase):
             self.assertIsNone(result["detailPriceAmount"])
             self.assertEqual(result["detailStatusLabels"], [])
 
-    def test_enrichment_preserves_card_status_and_refuses_conflicting_amounts(self):
+    def test_enrichment_confirms_dated_booking_close_and_refuses_conflicting_amounts(self):
         collector = BrowserCollector(DAY, ["예약마감"], False, 5, lambda _: None)
         quote = proof(PERIOD + "\n객실 요금 70000원", ["예약 마감"])
         collector._detail_reader.read = Mock(return_value={ID: quote})
         snapshot = {"roomCards": [CARD], "occupancy_evidence": "verified", "listingStable": True}
         enriched, matches = collector.enrich_matched_details(snapshot, ["A-1"], [CARD], {})
         self.assertEqual(nightly_price_check(matches[0], confirmed_room=True)["amount"], 70000)
-        self.assertFalse(matches[0].get("saleConfirmed"))
+        self.assertTrue(matches[0]["saleConfirmed"])
         self.assertNotIn("detailCheck", CARD)
         self.assertEqual(matches, enriched["roomCards"])
         listing_quote = {**CARD, "text": CARD["text"] + "\n60000원"}
@@ -112,6 +112,23 @@ class DetailTest(unittest.TestCase):
             page.context.route("**/*", lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=dynamic))
             read = DetailReader().read(page.context, [CARD], DAY)[ID]
             self.assertEqual((read.get("detailPriceAmount"), read.get("detailStatusLabels")), (60000, ["매진"]))
+            browser.close()
+
+    @unittest.skipUnless(shutil.which("chromium") and find_spec("playwright"), "requires local Chromium and Playwright")
+    def test_listing_booking_closure_badge_is_scoped_to_its_room(self):
+        from playwright.sync_api import sync_playwright
+        from naver_room_booking_upgraded import EXTRACT_SCRIPT
+        with sync_playwright() as browser_api:
+            browser = browser_api.chromium.launch(executable_path=shutil.which("chromium"), args=["--no-sandbox"])
+            page = browser.new_page()
+            badges = ["<span>마감</span>", "<span>예약 마감</span>", "<div class=coupon><span>마감</span></div>",
+                      "<div><span>예약접수</span><span>마감</span></div>", "<div>마감 임박</div>"]
+            page.set_content("".join(
+                f'<article>{badge}<a href="{URL.replace("/items/1?",f"/items/{index}?")}"><strong>객실 {index}</strong></a>'
+                f'<span>캠핑사이트, 기준 2인</span></article>' for index, badge in enumerate(badges)))
+            cards = page.evaluate(EXTRACT_SCRIPT, {"statusKeys":["매진"]})["roomCards"]
+            self.assertEqual([c["reserved"] for c in cards], [True, True, False, False, False])
+            self.assertEqual(cards[3]["availabilityState"], "not_operating")
             browser.close()
 
     def test_cloud_collection_uses_detail_before_counting_and_writes_evidence(self):

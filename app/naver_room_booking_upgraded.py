@@ -23,7 +23,7 @@ from booking_business import percent_number_format
 from booking_detail import DetailReader
 from booking_pricing import nightly_exact
 from room_classifier import filtered_snapshot, grouped_room_inventory, item_key, non_booking_card, partition
-from room_stays import BOOKING_ITEM, CONFIRMED_SALE_LABELS, MAX_NIGHTS, apply_detail_availability, combine_stays, confirmed_sale, required_stays, snapshot_occupancy_evidence, unit_title, verified_dates
+from room_stays import BOOKING_CLOSED_LABELS, BOOKING_ITEM, CONFIRMED_SALE_LABELS, MAX_NIGHTS, apply_detail_availability, combine_stays, confirmed_sale, required_stays, snapshot_occupancy_evidence, unit_title, verified_dates
 
 
 APP_TITLE = "네이버 객실 예약현황 자동화 Upgrade"
@@ -525,11 +525,14 @@ def get_or_create_result_sheet(wb, title: str):
     return ws
 
 
+RESERVATION_COLUMNS = {"예약 완료 확인 수": "reserved", "예약 상태 확인 객실 수": "total", "예약 완료 객실 예상매출": "revenue"}
+
+
 def occupancy_columns(ws) -> dict[str, int]:
     headers = next(ws.iter_rows(min_row=1, max_row=1, values_only=True), ())
     columns = {}
     for column, label in enumerate(headers, 1):
-        if label in (OCCUPANCY_EVIDENCE_HEADER, OCCUPANCY_REASON_HEADER, RAW_OCCUPANCY_HEADER):
+        if label in (OCCUPANCY_EVIDENCE_HEADER, OCCUPANCY_REASON_HEADER, RAW_OCCUPANCY_HEADER) or label in RESERVATION_COLUMNS:
             columns.setdefault(label, column)
     return columns
 
@@ -572,7 +575,7 @@ def read_raw_occupancy(value: object) -> dict[str, int] | None:
     return result if format_raw_occupancy(result) == value else None
 
 
-def write_result_row(wb, result: EntryResult, target_date: date) -> bool:
+def write_result_row(wb, result: EntryResult, target_date: date, *, reservation_fact=None) -> bool:
     observed_closed = result.occupancy_evidence == "closed"
     observed_unknown = result.occupancy_evidence == "unknown"
     has_counts = not observed_closed and not observed_unknown
@@ -625,6 +628,14 @@ def write_result_row(wb, result: EntryResult, target_date: date) -> bool:
         cell.value = value
         if value is not None:
             cell.data_type = "s"
+    for header, field in RESERVATION_COLUMNS.items():
+        column = columns.get(header)
+        if not column and reservation_fact is None:
+            continue
+        if not column:
+            column = ws.max_column + 1
+            ws.cell(1, column, header)
+        ws.cell(write_row, column).value = reservation_fact.get(field) if reservation_fact else None
     return True
 
 
@@ -637,6 +648,13 @@ def read_result_history_from_ws(ws) -> list[dict[str, object]]:
             continue
         date_text = format_date_text(day)
         evidence = values[columns[OCCUPANCY_EVIDENCE_HEADER] - 1] if OCCUPANCY_EVIDENCE_HEADER in columns else None
+        fact = {}
+        if evidence in {"verified", "unknown"} and all(header in columns for header in RESERVATION_COLUMNS):
+            candidate = {field: values[columns[header] - 1] for header, field in RESERVATION_COLUMNS.items()}
+            reserved, total, amount = (candidate[field] for field in ("reserved", "total", "revenue"))
+            if (type(total) is int and type(reserved) is int and total > 0 and 0 <= reserved <= total
+                    and (amount is None or type(amount) is int and amount >= 0)):
+                fact = {"reservation_fact": candidate}
         if evidence in {"closed", "unknown"}:
             if evidence == "closed" or date_text not in days:
                 point = {
@@ -651,7 +669,7 @@ def read_result_history_from_ws(ws) -> list[dict[str, object]]:
                     raw = read_raw_occupancy(values[columns[RAW_OCCUPANCY_HEADER] - 1])
                     if raw:
                         point["raw_observation"] = raw
-                days[date_text] = point
+                days[date_text] = {**point, **fact}
             continue
         # An unanswered count is unknown. Only completed whole-room counts
         # contribute to occupancy, revenue and operating-day assumptions.
@@ -668,7 +686,7 @@ def read_result_history_from_ws(ws) -> list[dict[str, object]]:
         days[date_text] = {
             "date": day, "date_text": date_text, "reserved": reserved,
             "total": total, "rate": rate, "price": price, "revenue": revenue,
-            **({"occupancy_evidence": "verified"} if evidence == "verified" else {}),
+            **({"occupancy_evidence": "verified"} if evidence == "verified" else {}), **fact,
         }
     return [days[key] for key in sorted(days)]
 
@@ -1033,6 +1051,7 @@ EXTRACT_SCRIPT = r"""
     regionCache.set(el, excluded);
     return excluded;
   };
+  const roomStatusKeys = new Set([...statusKeys, '마감', '예약마감']);
   const hasStatus = (key) => statusKeys.some((status) => key.includes(status));
   const pickTitle = (el, fallbackText, productLinks) => {
     const productImage = productLinks.map(link => link.querySelector("img[alt]")).find(img => img?.alt.trim());
@@ -1053,12 +1072,12 @@ EXTRACT_SCRIPT = r"""
       for (const item of items) {
         if (!isVisible(item)) continue;
         const value = textOf(item).split("\n").map((line) => line.trim()).filter(Boolean)[0] || "";
-        if (value && !/^[0-9,]+원$/.test(normalize(value)) && !statusKeys.includes(normalize(value))) return value.trim();
+        if (value && !/^[0-9,]+원$/.test(normalize(value)) && !roomStatusKeys.has(normalize(value))) return value.trim();
       }
     }
 
     for (const line of fallbackText.split("\n").map((line) => line.trim()).filter(Boolean)) {
-      if (line && !/^[0-9,]+원$/.test(normalize(line)) && !statusKeys.includes(normalize(line))) return line;
+      if (line && !/^[0-9,]+원$/.test(normalize(line)) && !roomStatusKeys.has(normalize(line))) return line;
     }
     return "";
   };
@@ -1102,16 +1121,22 @@ EXTRACT_SCRIPT = r"""
       const title = pickTitle(el, text, productLinks);
       const titleKey = normalize(title);
       const productKey = productIds[0] ? 'product:' + productIds[0] : 'name:' + titleKey.toLowerCase();
-      const visibleLabels = Array.from(el.querySelectorAll('*')).filter(n=>!n.children.length && isVisible(n)).map(textOf);
-      const statuses = visibleLabels.filter(t=>statusKeys.includes(normalize(t)));
-      const notOperating = visibleLabels.some(t => /^(?:휴장|휴무|미운영|운영중단|운영중지|판매중지|예약불가|예약접수종료)$/.test(normalize(t)));
-      const explicitlyOpen = visibleLabels.some(t => normalize(t) === "예약가능");
+      const leaves = Array.from(el.querySelectorAll('*')).filter(n => !n.children.length && isVisible(n));
+      const visibleLabels = leaves.map(textOf);
+      const badgeNodes = leaves.filter(n => !unrelated(n) && !n.closest('[class*="coupon" i],[class*="countdown" i],[class*="promotion" i],[class*="policy" i],[class*="notice" i]'));
+      const statuses = badgeNodes.map(textOf).filter(t => roomStatusKeys.has(normalize(t)));
+      // A top-level text badge may precede the link. A coupon/notice's first line is not its room's status.
+      const directLabels = Array.from(el.childNodes).filter(n => n.nodeType === Node.TEXT_NODE)
+        .flatMap(n => n.textContent.split('\n')).map(t => t.trim());
+      statuses.push(...directLabels.filter(t => roomStatusKeys.has(normalize(t))));
+      const restriction = /^(?:휴장|휴무|미운영|운영중단|운영중지|판매중지|예약불가|예약접수종료|예약접수마감|판매종료)$/;
+      const notOperating = directLabels.some(t => restriction.test(normalize(t))) || leaves.some(n => restriction.test(normalize(textOf(n)))
+        || (n.parentElement !== el && restriction.test(normalize(textOf(n.parentElement)))));
+      const explicitlyOpen = directLabels.some(t => normalize(t) === "예약가능") || badgeNodes.some(n => normalize(textOf(n)) === "예약가능");
       const priceTexts = [...visibleLabels, ...text.split('\n').map(t => t.trim())];
       const hasPrice = priceTexts.some(t => /^[\d,]+\s*(?:원\s*)?(?:[~～–-]\s*[\d,]+\s*)?원(?:\s*(?:Npay|네이버페이)\s*\+?)?$/i.test(t));
       const prices = [...new Set(priceTexts.filter(t => /^[\d,]+\s*원$/.test(t))
         .map(t => Number(t.replace(/\D/g, ''))).filter(n => n > 0))];
-      const firstLine = text.split('\n').map(s=>s.trim()).find(Boolean) || '';
-      if (statusKeys.includes(normalize(firstLine))) statuses.push(firstLine);
       if (title && !seenRooms.has(productKey)) {
         seenRooms.add(productKey);
         roomCards.push({
@@ -1400,9 +1425,9 @@ class BrowserCollector:
                 unresolved[candidate["title"]] = receipt
                 continue
             labels = set(proof.get("detailStatusLabels", []))
-            sold = bool(labels & CONFIRMED_SALE_LABELS)
+            sold = bool(labels & (CONFIRMED_SALE_LABELS | BOOKING_CLOSED_LABELS))
             if (proof.get("detailCheck") != "verified" or proof.get("detailOvernightUnit") is not True
-                    or not (labels == {"예약가능"} or sold and labels <= CONFIRMED_SALE_LABELS | {"예약마감"})):
+                    or not (labels == {"예약가능"} or sold and labels <= CONFIRMED_SALE_LABELS | BOOKING_CLOSED_LABELS)):
                 unresolved[candidate["title"]] = {"source_url": candidate["itemUrl"],
                         "detail_check": proof.get("detailCheck"), "issue": "등록 상품 상세에서 선택 날짜의 숙박 객실·판매 상태 미확인"}
                 if (proof.get("detailCheck") == "verified" and proof.get("detailOvernightUnit") is True
@@ -1619,7 +1644,7 @@ class BrowserCollector:
             observed = nightly_exact(card, confirmed_room=True)
             quote = proof.get("detailPriceAmount")
             conflict = observed is not None and quote is not None and observed != quote
-            return apply_detail_availability({**card, **proof, "detailPriceConflict": conflict}, proof.get("detailStatusLabels"))
+            return apply_detail_availability({**card, **proof, "detailPriceConflict": conflict}, proof.get("detailStatusLabels"), self.checkin)
         return {**snapshot, "roomCards": [enrich(card) for card in snapshot["roomCards"]]}, [enrich(card) for card in matches]
 
     def get_price_snapshot(self, company_id: str) -> tuple[str, dict]:
@@ -2028,6 +2053,12 @@ def extract_detected_rooms(snapshot: dict, status_words: list[str]) -> list[str]
 
 def analyze_entry_snapshot(entry: DbEntry, snapshot: dict, status_words: list[str], total_mode: str, url: str) -> EntryResult:
     observation = snapshot.get("occupancy_evidence")
+    checkin = None
+    if observation == "verified" and snapshot.get("listingStable") is True:
+        try:
+            checkin = date.fromisoformat(snapshot.get("checkin_date") or "")
+        except (TypeError, ValueError):
+            pass
     if observation in {"closed", "unknown"}:
         missing = entry.rooms if observation == "unknown" else []
         return EntryResult(entry, 0, 0, len(entry.rooms), 0, len(missing),
@@ -2062,7 +2093,7 @@ def analyze_entry_snapshot(entry: DbEntry, snapshot: dict, status_words: list[st
                 reserved = card["availabilityState"] == "closed"
             evidence = " ".join((card.get("text") or card.get("title") or "").split())
             matched_ids.append(item_key(card))
-            matches.append(RoomMatch(room, True, reserved, evidence[:300], reserved and confirmed_sale(card)))
+            matches.append(RoomMatch(room, True, reserved, evidence[:300], reserved and confirmed_sale(card, checkin)))
             continue
 
         candidate, reserved = (None, False) if snapshot.get("strictRoomCards") else choose_best_candidate(room_key, candidates, status_words, room_keys)

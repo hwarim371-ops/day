@@ -209,6 +209,12 @@ function datedBookingItem(link, day, nextDay) {
   } catch { /* An unreadable source cannot identify a room. */ }
   return null;
 }
+function deskCheckedItem(entry, check, day, nextDay) {
+  const name = check.room.replace(/[\s\u200b]/g, "").toLowerCase();
+  const id = datedBookingItem(check.source_url, day, nextDay);
+  const binding = Object.hasOwn(check, "identity_item_key") ? check.identity_item_key : entry.result?.diagnosis?.bindings?.[name];
+  return id && binding === id ? id : null;
+}
 function savedRoomIdentities(e) {
   const r = e.result || {}, day = r.date;
   const reviewedSave = e.review_recollection_pending && e.review_recollection_attempted;
@@ -536,7 +542,7 @@ async function refresh(force = false) {
     );
     $("#connection").dataset.status = data.preview ? "preview" : "ok";
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.18.0 · 수집기 " + data.version;
+    $("#version").textContent = "화면 2.18.1 · 수집기 " + data.version;
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -1910,8 +1916,7 @@ function reviewAction(e) {
   if (/경로 변경|예약 탭/.test(reason)) return {title: "예약 페이지에서 객실 상품을 찾지 못했습니다", action: "예약 페이지의 운영 여부를 확인하세요. 객실과 금액을 확인해 DB에 저장하세요. 원본 조회가 해결되기 전에는 통계에서 제외됩니다."};
   return {title: reason, action: "예약 사이트의 객실 수·예약 상태·금액을 대조하고 DB를 수정·저장하세요. 미확인 내용이 남으면 재집계 후에도 점검에 유지됩니다."};
 }
-function reviewSourceUrl(e) {
-  const day = $("#checkin").value;
+function reviewSourceUrl(e, day = $("#checkin").value) {
   const base = `https:\x2f\x2fm.place.naver.com/accommodation/${encodeURIComponent(e.company_id)}/room`;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return base;
   const checkout = new Date(day + "T00:00:00Z");

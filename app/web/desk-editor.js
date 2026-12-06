@@ -24,14 +24,22 @@ var BookingDeskEditor = (() => {
   }
   function sameDate(entry, day) {
     const r = entry.result;
-    return !!r && r.date === day && !r.stale && !r.superseded && !entry.changed && !entry.pending_collection
+    const restored = r?.parser_stale_only && r.booking_labels_revalidated === true && r.reservation_fact;
+    return !!r && r.date === day && (!r.stale || restored) && !r.superseded && !entry.changed && !entry.pending_collection
       && (!entry.review_recollection_pending || entry.review_recollection_attempted === true);
   }
   function selectedChecks(entry, day) {
     if (!sameDate(entry, day)) return new Map();
     const checks = new Map();
+    const date = new Date(day + "T00:00:00Z");
+    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0,10) !== day) return checks;
+    date.setUTCDate(date.getUTCDate() + 1);
+    const next = date.toISOString().slice(0,10);
     for (const c of entry.result.room_checks || []) {
-      if (c?.room) checks.set(c.room, checks.has(c.room) ? null : c);
+      if (!c?.room) continue;
+      const sameProduct = deskCheckedItem(entry, c, day, next);
+      const observation = sameProduct && c.matched ? c : null;
+      checks.set(c.room, checks.has(c.room) ? null : observation);
     }
     return checks;
   }
@@ -46,7 +54,7 @@ var BookingDeskEditor = (() => {
     else if (check.matched === true && (check.detail_availability === "restricted" || check.availability_state === "unavailable")) label = "운영 제한";
     else if (check.matched === true && check.availability_state === "available") { label = "예약 가능"; tone = "available"; }
     else if (check.matched === true && check.availability_state === "closed") {
-      if (check.sale_confirmed === true) { label = "매진 확인"; tone = "confirmed"; }
+      if (check.sale_confirmed === true) { label = "예약 완료"; tone = "confirmed"; }
       else label = "마감 · 사유 미확인";
     }
     return {label, tone, amount:observed(check), note:check.issue || ""};
@@ -63,6 +71,54 @@ var BookingDeskEditor = (() => {
       }
     }
     return url.href;
+  }
+  function nextNight(day) {
+    const date = new Date(day + "T00:00:00Z");
+    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0,10) !== day) return "";
+    date.setUTCDate(date.getUTCDate() + 1);
+    return date.toISOString().slice(0,10);
+  }
+  function productUrl(item, day, next) {
+    const product = /^product:(\/booking\/\d+\/bizes\/\d+\/items\/\d+)$/.exec(item || "");
+    if (!product || !next) return "";
+    const url = new URL("https://m.booking.naver.com" + product[1]);
+    url.search = new URLSearchParams({startDate:day, endDate:next});
+    return url.href;
+  }
+  function rangeProducts(entry, ranges) {
+    const catalog = entry.catalog_group_match;
+    const byName = new Map();
+    if (!catalog?.source_checked_at || !["matched","partial"].includes(catalog.status)) return byName;
+    for (const group of catalog.groups || []) {
+      const names = ranges.get(group.room);
+      const units = group.units;
+      if (!entry.rooms?.includes(group.room) || !names || !group.checked_at || !nextNight(group.checkin)
+          || !Array.isArray(units) || units.length !== names.length
+          || new Set(units.map(u => u?.item_key)).size !== units.length
+          || !names.every(name => units.filter(u => u?.unit === name).length === 1)) continue;
+      for (const unit of units) {
+        byName.set(unit.unit, byName.has(unit.unit) ? null : unit.item_key);
+      }
+    }
+    return byName;
+  }
+  function productAnchor(name, url, attribute) {
+    return `<a ${attribute} href="${escape(url)}" target="_blank" rel="noopener noreferrer" aria-label="${escape(name)} 개별 예약상품 열기">${escape(name)}</a>`;
+  }
+  function roomNameLinks(entry, name, check, day) {
+    const next = nextNight(day), ranges = groupRanges(entry);
+    let exact = "";
+    if (entry.rooms?.includes(name) && !ranges.has(name)) {
+      const current = check && deskCheckedItem(entry, check, day, next);
+      const catalogue = entry.catalog_match?.rooms?.[name];
+      const verified = catalogue?.source_checked_at && nextNight(catalogue.checkin) ? catalogue.item_key : "";
+      if (!current || !verified || current === verified) exact = productUrl(current || verified, day, next);
+    } else if (!ranges.has(name)) {
+      exact = productUrl(rangeProducts(entry, ranges).get(name), day, next);
+    }
+    if (exact) return productAnchor(name, exact, "data-desk-room-link");
+    const shop = typeof deskVenueUrl === "function" ? deskVenueUrl([entry], day) : sourceUrl(entry, day);
+    return `<span>${escape(name)}</span>` + (shop ? `<a data-desk-facility-link href="${escape(shop)}" target="_blank" rel="noopener noreferrer" aria-label="${escape(name)} · 업체 예약 원본 열기">업체 예약 원본</a>` : "");
   }
   function validation(entry, form) {
     const lines = roomLines(form);
@@ -87,7 +143,7 @@ var BookingDeskEditor = (() => {
   function evidenceCell(check) {
     const o = observation(check);
     return `<span class="desk-room-observed desk-room-${o.tone}" title="${escape(o.note || o.label)}">${escape(o.label)}</span>
-      <span class="desk-room-quoted ${o.amount === null ? "desk-unquoted" : ""}">${o.amount === null ? "금액 미확인" : o.amount.toLocaleString("ko-KR") + "원"}</span>`;
+      <span class="desk-room-quoted ${o.amount === null ? "desk-unquoted" : ""}">${o.amount === null ? "표시가 미확인" : "표시가 " + o.amount.toLocaleString("ko-KR") + "원"}</span>`;
   }
   function nameCounts(rows) {
     const counts = new Map();
@@ -100,11 +156,16 @@ var BookingDeskEditor = (() => {
   function invalidName(name, counts) {
     return !normalize(name) || counts.get(normalize(name)) > 1 || [...name.trim()].length > 180;
   }
-  function line(row, check, i, counts) {
+  function line(row, check, i, counts, entry, day) {
     const name = escape(row.name), index = i + 1;
     const sourceName = invalidName(row.name, counts) ? "" : row.name.trim();
+    const editing = !sourceName;
     return `<div class="desk-room-line">
-      <input data-desk-room-name aria-label="${index}번째 객실명" aria-invalid="${invalidName(row.name, counts)}" type="text" value="${name}" maxlength="180" placeholder="객실명" autocomplete="off">
+      <div class="desk-room-name-cell">
+      <span data-desk-read-name ${editing ? "hidden" : ""}>${sourceName ? roomNameLinks(entry, sourceName, check, day) : ""}</span>
+      <input data-desk-room-name ${editing ? "" : "hidden"} aria-label="${index}번째 객실명" aria-invalid="${invalidName(row.name, counts)}" type="text" value="${name}" maxlength="180" placeholder="객실명" autocomplete="off">
+      <button type="button" data-desk-rename aria-label="${escape(row.name || index + "번째")} 객실명 수정" aria-expanded="${editing}" title="객실명 수정"><i data-lucide="pencil" aria-hidden="true"></i></button>
+      </div>
       <div class="desk-room-source" data-desk-room-observation="${escape(sourceName)}">${evidenceCell(sourceName ? check : null)}</div>
       <input data-desk-room-price aria-label="${index}번째 객실 직접 단가 (원)" aria-invalid="${invalidPrice(row.price)}" type="text" inputmode="numeric" value="${escape(row.price)}" placeholder="미입력" autocomplete="off">
       <button data-desk-remove type="button" class="desk-room-remove" aria-label="${index}번째 객실 목록에서 빼기" title="객실 목록에서 빼기">×</button>
@@ -122,12 +183,14 @@ var BookingDeskEditor = (() => {
       typeof group?.room === "string" && Array.isArray(group.units) && group.units.length > 1 &&
       group.units.every(unit => typeof unit === "string" && unit.trim())).map(group => [group.room, group.units]));
   }
-  function render(entry, draft, {day = "", locked = false} = {}) {
+  function render(entry, draft, {day = "", locked = false, category} = {}) {
     const form = currentForm(entry, draft), rows = roomLines(form), checks = selectedChecks(entry, day);
     const counts = nameCounts(rows);
     const result = entry.result || {}, proposal = entry.proposal || {};
     const ranges = groupRanges(entry);
-    const link = sourceUrl(entry, day), issue = [result.status !== "정상" ? result.status : "", proposal.error].find(Boolean);
+    const rangeLinks = rangeProducts(entry, ranges), next = nextNight(day);
+    const link = sourceUrl(entry, day);
+    const issue = proposal.error || (result.status === "정상" || deskReservationClearsReview(entry, category, day) ? "" : result.status);
     const sourceItems = Object.values(entry.item_groups || {}).some(items => Array.isArray(items) && items.length);
     const proposalReadyNow = typeof proposalReady === "function" && proposalReady(entry);
     const err = draft ? validation(entry, form) : "";
@@ -137,6 +200,7 @@ var BookingDeskEditor = (() => {
     const html = `<section class="desk-editor" data-desk-editor="${escape(entry.key)}" aria-labelledby="${slug}">
       <header class="desk-edit-header"><h3 id="${slug}">${escape(entry.sheet_title)} <span>객실 편집</span></h3>
         ${link ? `<a href="${escape(link)}" target="_blank" rel="noopener noreferrer">예약 원본 열기 ↗</a>` : ""}</header>
+      ${category?.capacity > 0 ? `<p class="desk-category-figures">선택일 분류 집계 · 저장 기준　예약 완료 <b>${category.reserved}/${category.capacity}실</b> · 예약률 <b>${(category.reservationRate * 100).toLocaleString("ko-KR", {maximumFractionDigits:1})}%</b> · 가동률 <b>${category.occupancyRate === null ? "미확인" : (category.occupancyRate * 100).toLocaleString("ko-KR", {maximumFractionDigits:1}) + "%"}</b></p>` : ""}
       ${issue ? `<div class="desk-edit-issue"><strong>점검 사유</strong><span>${escape(issue)}</span></div>` : ""}
       <fieldset class="desk-edit-fields" aria-describedby="${slug}-error" ${locked || entry.archived ? "disabled" : ""}>
         <legend class="desk-sr">${escape(entry.sheet_title)} 수정 내용</legend>
@@ -144,13 +208,16 @@ var BookingDeskEditor = (() => {
           <details class="desk-meta" ${draft && invalidMeta ? "open" : ""}><summary>업체·분류 정보</summary><div>${Object.entries(fieldLabels).map(([key,label]) =>
               `<label>${label}<input data-desk-field="${key}" maxlength="${key === "major" ? 120 : key === "region" ? 150 : 31}" aria-invalid="${invalidMetadata(key, form[key] ?? entry[key])}" value="${escape(form[key] ?? entry[key])}"></label>`).join("")}</div></details></div>
         <div class="desk-room-grid"><div class="desk-room-head" aria-hidden="true"><span>등록 객실명</span><span>선택일 예약 상태 · 표시가</span><span>직접 단가 (원)</span><span></span></div>
-          <div data-desk-lines>${rows.map((row, i) => line(row, checks.get(row.name.trim()), i, counts)).join("")}</div></div>
+          <div data-desk-lines>${rows.map((row, i) => line(row, checks.get(row.name.trim()), i, counts, entry, day)).join("")}</div></div>
         <div class="desk-edit-actions"><button type="button" data-desk-add>＋ 객실 추가</button><button type="button" data-desk-toggle-text aria-expanded="false">여러 이름 붙여넣기</button>
           ${proposalReadyNow ? '<button type="button" data-desk-proposal>검증된 객실 목록 가져오기</button>' : ""}
           ${sourceItems ? '<button type="button" data-desk-advanced>상품 포함·제외 편집</button>' : ""}</div>
         <div class="desk-edit-paste" hidden><label>객실명 한 줄에 하나<textarea rows="5" data-desk-names></textarea></label><button type="button" data-desk-paste>편집 목록에 적용</button></div>
-        ${ranges.size ? `<details class="desk-group-ranges"><summary>등록 구역의 개별 객실 후보</summary><ul>${[...ranges].map(([room,units]) =>
-            `<li><strong>${escape(room)}</strong> · ${escape(units.join(", "))}</li>`).join("")}</ul><button type="button" data-desk-expand-ranges>확인한 구역을 개별 객실명으로 펼치기</button></details>` : ""}
+        ${ranges.size ? `<details class="desk-group-ranges" ${rangeLinks.size ? "open" : ""}><summary>등록 구역의 개별 객실 후보</summary><ul>${[...ranges].map(([room,units]) =>
+            `<li><strong>${escape(room)}</strong> · ${units.map(unit => {
+              const target = productUrl(rangeLinks.get(unit), day, next);
+              return target ? productAnchor(unit, target, "data-desk-unit-link") : escape(unit);
+            }).join(", ")}</li>`).join("")}</ul><button type="button" data-desk-expand-ranges>확인한 구역을 개별 객실명으로 펼치기</button></details>` : ""}
         <div data-desk-removed>${removal(entry, rows, form.removed_confirmed)}</div>
         <p data-desk-validation id="${slug}-error" aria-live="polite" ${err ? "" : "hidden"}>${escape(err)}</p>
       </fieldset>
@@ -209,7 +276,7 @@ var BookingDeskEditor = (() => {
     }
     function replaceRows(editor, entry, rows) {
       const checks = selectedChecks(entry, selectedDay()), counts = nameCounts(rows);
-      editor.querySelector("[data-desk-lines]").innerHTML = rows.map((r,i) => line(r, checks.get(r.name.trim()), i, counts)).join("");
+      editor.querySelector("[data-desk-lines]").innerHTML = rows.map((r,i) => line(r, checks.get(r.name.trim()), i, counts, entry, selectedDay())).join("");
       capture(editor, entry, true);
     }
     function onInput(event) {
@@ -221,9 +288,39 @@ var BookingDeskEditor = (() => {
       const {editor, entry} = find(event);
       if (entry && event.target.matches("[data-desk-removal]")) capture(editor, entry, false);
     }
+    function toggleName(cell, entry) {
+      const input = cell.querySelector("[data-desk-room-name]");
+      const button = cell.querySelector("[data-desk-rename]");
+      const read = cell.querySelector("[data-desk-read-name]");
+      const opening = input.hidden;
+      if (!opening && input.getAttribute("aria-invalid") === "true") {input.focus(); return;}
+      if (opening) {
+        input.dataset.beforeRename = input.value;
+      } else {
+        const name = input.value.trim(), day = selectedDay(), check = selectedChecks(entry, day).get(name);
+        read.innerHTML = roomNameLinks(entry, name, check, day);
+      }
+      input.hidden = !opening; read.hidden = opening;
+      button.setAttribute("aria-expanded", String(opening));
+      button.setAttribute("aria-label", (input.value || "객실") + (opening ? " 이름 입력 마침" : " 객실명 수정"));
+      if (opening) {input.focus(); input.select();} else button.focus();
+    }
+    function onKeyDown(event) {
+      if (!event.target.matches("[data-desk-room-name]") || !["Enter","Escape"].includes(event.key) || event.isComposing) return;
+      const {editor, entry} = find(event);
+      if (!entry) return;
+      event.preventDefault();
+      const cell = event.target.closest(".desk-room-name-cell");
+      if (event.key === "Escape" && event.target.dataset.beforeRename !== undefined && event.target.value !== event.target.dataset.beforeRename) {
+        event.target.value = event.target.dataset.beforeRename;
+        capture(editor, entry, true);
+      }
+      toggleName(cell, entry);
+    }
     function onClick(event) {
       const {editor, entry} = find(event), action = event.target.closest("button");
       if (!entry || !action || !editor.contains(action) || action.matches(":disabled")) return;
+      if (action.hasAttribute("data-desk-rename")) { toggleName(action.closest(".desk-room-name-cell"), entry); return; }
       if (action.hasAttribute("data-desk-advanced")) { onAdvanced?.(entry); return; }
       const rows = inputs(editor);
       if (action.hasAttribute("data-desk-add")) {
@@ -233,7 +330,8 @@ var BookingDeskEditor = (() => {
         const index = [...editor.querySelectorAll(".desk-room-line")].indexOf(action.closest(".desk-room-line"));
         rows.splice(index, 1);
         replaceRows(editor, entry, rows.length ? rows : [{name:"",price:""}]);
-        editor.querySelectorAll("[data-desk-room-name]")[Math.min(index, Math.max(0, rows.length - 1))]?.focus();
+        const next = editor.querySelectorAll(".desk-room-name-cell")[Math.min(index, Math.max(0, rows.length - 1))];
+        next?.querySelector("[data-desk-room-name]:not([hidden]), [data-desk-rename]")?.focus();
       } else if (action.hasAttribute("data-desk-expand-ranges")) {
         const ranges = groupRanges(entry);
         const next = rows.flatMap(row => ranges.has(row.name.trim())
@@ -265,11 +363,13 @@ var BookingDeskEditor = (() => {
     container.addEventListener("input", onInput);
     container.addEventListener("change", onChange);
     container.addEventListener("click", onClick);
+    container.addEventListener("keydown", onKeyDown);
     container.addEventListener("toggle", onToggle, true);
     return () => {
       container.removeEventListener("input", onInput);
       container.removeEventListener("change", onChange);
       container.removeEventListener("click", onClick);
+      container.removeEventListener("keydown", onKeyDown);
       container.removeEventListener("toggle", onToggle, true);
     };
   }

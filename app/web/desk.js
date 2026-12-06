@@ -1,4 +1,25 @@
 "use strict";
+function deskVenueUrl(entries, checkin) {
+  const place = entries[0]?.company_id;
+  if (!/^\d+$/.test(String(place)) || entries.some(entry => entry.company_id !== place)) return "";
+  const merchants = new Set();
+  for (const entry of entries) {
+    for (const proof of Object.values(entry.catalog_match?.rooms || {})) {
+      if (!proof?.source_checked_at || historyStamp(proof.checkin) === null) continue;
+      const path = /^product:(\/booking\/\d+\/bizes\/\d+)\/items\/\d+$/.exec(proof.item_key);
+      if (path) merchants.add(path[1]);
+    }
+  }
+  if (merchants.size !== 1) return reviewSourceUrl(entries[0], checkin);
+  const url = new URL("https:\x2f\x2fm.booking.naver.com" + [...merchants][0]);
+  const start = historyStamp(checkin);
+  if (start !== null) {
+    url.searchParams.set("startDate", checkin);
+    url.searchParams.set("endDate", new Date(start + 86400000).toISOString().slice(0, 10));
+  }
+  return url.href;
+}
+
 const CampingDesk = (() => {
   let drafts, scope, filterName = "all", query = "", message = "", errorMessage = false;
   let historyKey = "", historyResponse, historyError = "", generation = 0, renderFrame = 0;
@@ -11,12 +32,16 @@ const CampingDesk = (() => {
   const entryByKey = key => data?.entries.find(e => e.key === key);
   const dirty = group => group.entries.some(e => drafts.has(e.key));
   const pending = group => group.entries.some(pendingCollection);
-  function issueKind(entry) {
+  function issueKind(category) {
+    const entry = category.entry;
     if (pendingCollection(entry)) return "";
     const r = entry.result, p = entry.proposal;
     if (!r && !p?.changed && !p?.error) return "";
-    if (r?.status === "정상" && r.parser_stale_only && !p?.changed && !p?.error) return "";
-    if (r?.status?.startsWith("오류") || p?.error && !r?.matched) return "수집 오류";
+    if (r?.status?.startsWith("오류") || p?.error) return "수집 오류";
+    if (r?.missing > 0 || r?.collection_review || p?.collection_review) return "예약 원본 확인";
+    if (p?.review?.length || p?.manual_missing?.length || p?.manual_new_review) return "객실 구성 확인";
+    if (r?.status === "정상" && r.parser_stale_only && !p?.changed) return "";
+    if (deskReservationClearsReview(entry, category, day())) return "";
     if (!needsAttention(entry) && !p?.changed) return "";
     if (savedMatch(entry)?.status === "quantity" || entry.room_inventory?.length || r?.occupancy_scope === "room_type") return "실물 수량 확인";
     const kind = entry.review_reason_type || reviewKind(entry);
@@ -26,7 +51,7 @@ const CampingDesk = (() => {
     return "예약 원본 확인";
   }
   function reasons(group) {
-    const known = new Set(group.entries.map(issueKind).filter(Boolean));
+    const known = new Set(group.categories.map(issueKind).filter(Boolean));
     if (group.categories.some(c => c.reason === "동일 객실·판매상품의 분류 배정 확인")) known.add("객실 중복 확인");
     if (group.categories.some(c => c.reason === "객실별 판매 근거와 집계 수량 대조 필요")) known.add("예약 수량 확인");
     return [...known];
@@ -108,10 +133,13 @@ const CampingDesk = (() => {
       const label = issues[0] + (issues.length > 1 ? " 외 " + (issues.length - 1) + "건" : "");
       return [issues.includes("수집 오류") ? "conflict" : "review", label];
     }
-    if (group.entries.some(e => e.result?.parser_stale_only && e.result?.date === day())) return ["missing","새 기준 재수집"];
+    if (group.categories.some(c => c.entry.result?.parser_stale_only && c.entry.result?.date === day() && c.reservationRate == null)) return ["missing","새 기준 재수집"];
     if (group.off) return ["missing", "휴장"];
     if (group.reservationRate == null && group.occupancyRate == null && group.revenue == null)
       return ["missing", group.categories.every(c => c.reason === "선택일 수집 기록 없음") ? "선택일 미수집" : "근거 미확인"];
+    if (group.reservationRate != null && group.categories.every(c => c.off || c.reservationRate != null && c.capacity > 0)) {
+      return ["ok", "예약 확인 완료"];
+    }
     if ([group.reservationRate,group.occupancyRate,group.revenue].some(v => v == null)) return ["missing", "일부 지표 확인"];
     return ["ok", "정상"];
   }
@@ -177,9 +205,11 @@ const CampingDesk = (() => {
   function displayGroup(group) {
     const state = stateOf(group), isOpen = opened.has(group.id), n = group.entries.reduce((sum,e) => sum + e.rooms.length, 0);
     const categoryHint = group.entries.length > 1 ? `${group.entries.length}개 분류` : group.entries[0].region || "";
-    const toggle = `<button type="button" data-desk-company="${esc(group.id)}" class="desk-expand" aria-expanded="${isOpen}" aria-controls="desk-detail-${esc(group.id)}">${icon(isOpen ? "chevron-down" : "chevron-right")}<span><strong>${esc(group.label)}</strong>${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}</span></button>`;
+    const source = deskVenueUrl(group.entries, day());
+    const companyName = source ? `<a class="desk-place-link" data-desk-company-link="${esc(group.id)}" href="${esc(source)}" target="_blank" rel="noopener noreferrer" aria-label="${esc(group.label)} 예약 사이트 열기 (새 탭)">${esc(group.label)}${icon("external-link")}</a>` : `<strong>${esc(group.label)}</strong>`;
+    const toggle = `<button type="button" data-desk-company="${esc(group.id)}" class="desk-expand" aria-label="${esc(group.label)} 객실 편집 ${isOpen ? "접기" : "펼치기"}" title="객실 편집 ${isOpen ? "접기" : "펼치기"}" aria-expanded="${isOpen}" aria-controls="desk-detail-${esc(group.id)}">${icon(isOpen ? "chevron-down" : "chevron-right")}</button>`;
     const cell = v => `<td${v === "미확인" ? ' class="desk-unmeasured"' : ""}>${esc(v)}</td>`;
-    return `<td>${toggle}</td><td>${formatNumber(n)}</td>${cell(rate(group.reservationRate))}${cell(rate(group.occupancyRate))}${cell(won(group.revenue))}<td>${tone(...state)}</td>`;
+    return `<td><div class="desk-company-cell">${toggle}<div>${companyName}${categoryHint ? "<small>"+esc(categoryHint)+"</small>" : ""}</div></div></td><td>${formatNumber(n)}</td>${cell(rate(group.reservationRate))}${cell(rate(group.occupancyRate))}${cell(won(group.revenue))}<td>${tone(...state)}</td>`;
   }
   function editorFor(group) {
     const e = group.entries.find(item => item.key === openedCategory.get(group.id)) || group.entries[0];

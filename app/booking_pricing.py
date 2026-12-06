@@ -2,7 +2,7 @@
 import re
 
 from room_classifier import classify
-from room_stays import stay_length
+from room_stays import BOOKING_CLOSED_LABELS, CONFIRMED_SALE_LABELS, stay_length
 
 NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
 PRICE_LINE = re.compile(
@@ -126,7 +126,7 @@ def nightly_price_check(card, *, confirmed_room=False):
     text = str(card.get("text", ""))
     has_price = bool(re.search(rf"{NUMBER}\s*원", text)) or type(card.get("priceAmount")) is int
     closed = card.get("availabilityState") == "closed" or any(
-        label in {"예약마감", "예약 마감", "매진", "예약완료", "판매완료", "예매완료"}
+        isinstance(label, str) and "".join(label.split()) in (BOOKING_CLOSED_LABELS | CONFIRMED_SALE_LABELS)
         for label in card.get("statusLabels", []))
     if not has_price:
         issue = "closed_hidden" if closed else "missing"

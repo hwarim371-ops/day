@@ -897,6 +897,73 @@ test('large read-only snapshots and history are read outside the worker lock', (
   h.lockBusy(true);
   assert.equal(h.context.uiRequest('/api/history?key=' + 'a'.repeat(20)).ok, true);
 });
+function legacyClosedSource() {
+  const day = '2026-12-06', checked = '2026-12-06T12:55:04';
+  const path = n => '/booking/3/bizes/12/items/' + n;
+  const checks = [1,2].map(n => ({room:'객실 '+n, matched:true, identity_item_key:'product:'+path(n),
+    source_url:'https://m.booking.naver.com'+path(n)+'?startDate='+day+'&endDate=2026-12-07',
+    availability_state:n === 1 ? 'closed' : 'available', sale_confirmed:false, price_amount:n === 1 ? null : 75000}));
+  const cards = checks.map((c,i) => ({schemaVersion:3, unitEvidence:true, overnightEvidence:true, title:c.room,
+    text:'객실 안내', itemKey:c.identity_item_key, itemUrl:c.source_url, statusLabels:i ? [] : ['예약 마감'],
+    availabilityState:c.availability_state, availabilityEvidence:!!i}));
+  const entry = {company_id:'c', rooms:checks.map(c=>c.room), items_checked_at:checked,
+    result:{date:day, checked_at:checked, inventory_verified:true, status:'예약마감 관측 · 실제 매진 미확인',
+      room_checks:checks, raw_observation:{closed:1,total:2,confirmed_sold:0}}};
+  const catalog = {checked_at:checked,snapshot:{strictRoomCards:true,listingStable:true,occupancy_evidence:'verified',
+    checkin_date:day,roomCards:cards}};
+  return {entry,catalog,cards,checks};
+}
+test('selected-day legacy close proofs hydrate from the same manifest once and leave saved prices and source files unchanged', () => {
+  const h=harness(), manifest=h.context.current_(), id=h.props.get('CURRENT_MANIFEST_ID');
+  const f=legacyClosedSource();
+  const source=h.files.get(manifest.files['workspace.json']), db=h.files.get(manifest.files['state.json']);
+  const original=JSON.stringify({...h.state,entries:[f.entry]});
+  db.setContent(original); source.setContent(JSON.stringify({catalogs:{c:f.catalog}}));
+  h.reads.length=0;
+  const response=h.context.uiRequest('/api/state');
+  assert.equal(response.ok,true);
+  const row=response.value.entries[0], r=row.result;
+  assert.equal(r.room_checks[0].sale_confirmed,true);
+  assert.equal(r.room_checks[0].sale_basis,'booking_closed');
+  assert.deepEqual([...r.room_checks[0].source_status_labels],['예약마감']);
+  assert.equal(r.room_checks[1].sale_confirmed,false);
+  assert.deepEqual(JSON.parse(JSON.stringify(r.reservation_fact)),{reserved:1,total:2,revenue:null});
+  assert.equal(r.raw_observation.confirmed_sold,1);assert.equal(row.review_reason_type,'pricing');
+  assert.equal(r.room_checks[0].price_amount,null);assert.equal(r.room_checks[1].price_amount,75000);
+  assert.equal(r.booking_labels_revalidated,true);
+  assert.deepEqual(h.reads.filter(s=>s.name==='workspace.json'),[{name:'workspace.json',locked:false}]);
+  assert.equal(db.getBlob().getDataAsString('UTF-8'),original);
+  h.reads.length=0; assert.equal(h.context.uiRequest('/api/state',{manifest:id}).value.not_modified,true);
+  assert.ok(!h.reads.some(s=>s.name==='workspace.json'));
+  f.entry.result.room_checks[0].source_status_labels=['예약마감']; db.setContent(JSON.stringify({...h.state,entries:[f.entry]}));
+  h.reads.length=0; h.context.uiRequest('/api/state'); assert.ok(!h.reads.some(s=>s.name==='workspace.json'));
+});
+test('legacy display rejects mismatched dates, product or run, restrictions, duplicate or non-individual units', () => {
+  const h=harness(), manifest=h.context.current_(), source=h.files.get(manifest.files['workspace.json']);
+  for (const change of [
+    f=>f.catalog.checked_at+='x', f=>f.catalog.snapshot.checkin_date='2026-12-07', f=>f.catalog.snapshot.listingStable=false,
+    f=>f.entry.changed=true, f=>f.entry.review_recollection_pending=true, f=>f.entry.result.superseded=true,
+    f=>f.checks[0].matched=false, f=>f.checks[0].source_url+='&startDate=2026-12-06',
+    f=>f.cards[0].itemUrl=f.checks[1].source_url, f=>f.cards[0].itemUrl=f.cards[0].itemUrl.replace('12-07','12-08'),
+    f=>f.cards[0].statusLabels=['예약불가'], f=>f.cards[0].statusLabels=['예약마감','판매중지'],
+    f=>f.cards[0].statusLabels=['예약마감','휴장'], f=>f.cards[0].statusLabels=['이전일 예약마감'],
+    f=>f.cards[0].detailAvailability='restricted', f=>f.cards[0].availabilityEvidence=true,
+    f=>f.cards[1].statusLabels=['매진'], f=>f.cards[1].saleConfirmed=true, f=>f.cards[0].detailAvailability='available',
+    f=>f.cards[0].unitEvidence=false, f=>f.cards[0].overnightEvidence=false, f=>f.cards[0].title='A1–A6',
+    f=>f.cards[0].ratePlanEvidence=true, f=>f.cards[0].text='최소 2박', f=>f.cards.push(f.cards[0]),
+    f=>f.entry.result.raw_observation.closed=0, f=>f.entry.result.physical_room_count=3,
+    f=>f.entry.result.occupancy_scope='room_type', f=>f.entry.rooms[0]='다른 객실'
+  ]) {
+    const f=legacyClosedSource(); change(f);
+    source.setContent(JSON.stringify({catalogs:{c:f.catalog}}));
+    h.context.restoreLegacyBookingLabels_({entries:[f.entry]},source.id);
+    assert.equal(f.checks[0].sale_confirmed,false, String(change)); assert.equal(f.entry.result.reservation_fact,undefined,String(change));
+  }
+  const f=legacyClosedSource(); f.cards[0].statusLabels=['마감'];f.checks[0].price_amount=12345;
+  source.setContent(JSON.stringify({catalogs:{c:f.catalog}}));
+  h.context.restoreLegacyBookingLabels_({entries:[f.entry]},source.id);
+  assert.equal(f.entry.result.reservation_fact.revenue,12345);
+});
 test('desk history returns a single read from the current snapshot for the selected 14 calendar days', () => {
   const h = harness(), id = h.props.get('CURRENT_MANIFEST_ID'), manifest = h.context.current_();
   const key = 'a'.repeat(20), url = '/api/desk-history?date=2026-12-06';

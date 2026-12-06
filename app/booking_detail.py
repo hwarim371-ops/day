@@ -3,10 +3,9 @@ import re
 import time
 from collections import Counter
 from datetime import timedelta
-from urllib.parse import parse_qs, urlsplit
 
 from room_classifier import normalize
-from room_stays import BOOKING_ITEM, CONFIRMED_SALE_LABELS, DETAIL_NON_OPERATING, DETAIL_UNAVAILABLE
+from room_stays import BOOKING_CLOSED_LABELS, CONFIRMED_SALE_LABELS, DETAIL_NON_OPERATING, DETAIL_UNAVAILABLE, dated_item_url
 
 # Extract only small visible blocks beside the selected stay, excluding calendars,
 # other products, recommendation lists and reviews. Never activate a booking action.
@@ -82,7 +81,7 @@ async title => {
   if (!initial || initial.blocked) return initial;
   const hasQuote = initial.blocks.some(section => /[0-9,]+\\s*원/.test(section.text));
   const hasStatus = initial.blocks.some(section => section.statuses.some(label =>
-      /^(?:매진|예약마감|예약완료|예매완료|판매완료|휴장|휴무|예약불가)$/.test(label.replace(/\\s/g, ''))));
+      /^(?:매진|마감|예약마감|예약완료|예매완료|판매완료|휴장|휴무|예약불가)$/.test(label.replace(/\\s/g, ''))));
   if (hasQuote && hasStatus) return initial;
   await new Promise(resolve => setTimeout(resolve, 850));
   return read(title);
@@ -91,21 +90,7 @@ async title => {
 DATE = re.compile(r"(?<!\d)(?:(\d{4})\s*[년.\-/]\s*)?(\d{1,2})\s*[월.\-/]\s*(\d{1,2})(?:\s*일)?(?!\d)")
 QUOTE = re.compile(r"(?:1\s*박\s*(?:요금|가격|금액)|(?:기본\s*)?(?:숙박|객실|사이트)\s*(?:요금|금액))\s*[:：]?\s*"
                    r"(\d{1,3}(?:,\d{3})+|\d+)\s*원", re.I)
-STATUSES = CONFIRMED_SALE_LABELS | DETAIL_NON_OPERATING | DETAIL_UNAVAILABLE | {"예약가능", "예약마감"}
-
-
-def dated_item_url(url, identity, checkin):
-    if not isinstance(url, str) or not isinstance(identity, str) or not BOOKING_ITEM.fullmatch(identity):
-        return False
-    try:
-        parsed = urlsplit(url)
-    except ValueError:
-        return False
-    params = parse_qs(parsed.query)
-    return (parsed.scheme == "https" and parsed.netloc in {"booking.naver.com", "m.booking.naver.com"}
-            and "product:" + parsed.path == identity
-            and params.get("startDate") == [checkin.isoformat()]
-            and params.get("endDate") == [(checkin + timedelta(days=1)).isoformat()])
+STATUSES = CONFIRMED_SALE_LABELS | DETAIL_NON_OPERATING | DETAIL_UNAVAILABLE | BOOKING_CLOSED_LABELS | {"예약가능"}
 
 
 def detail_proof(page, card, checkin):
