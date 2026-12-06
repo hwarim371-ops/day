@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_manager import fixture, FakeCollector
+from test_manager import fixture, DatedFakeCollector, FakeCollector
 from test_cloud import FakeBridge
 from booking_manager import Manager
 from booking_store import entry_key
@@ -267,7 +267,7 @@ class ManualPriorityTests(unittest.TestCase):
         self.save()
         state = self.manager.state()
         key = state['entries'][0]['key']
-        with patch.object(core, 'BrowserCollector', FakeCollector):
+        with patch.object(core, 'BrowserCollector', DatedFakeCollector):
             execute(FakeBridge(), self.manager, {'kind': 'collect', 'payload': {
                 'keys': [key], 'revision': state['revision'], 'date': '2026-09-27'}})
         before = dict(self.manager.data['results'][key])

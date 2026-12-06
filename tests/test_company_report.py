@@ -11,7 +11,7 @@ from company_report import add_company_views
 class CompanyReport(unittest.TestCase):
     def test_review_sheet_separates_observed_closure_and_price_gaps_for_both_schemas(self):
         day = "2026-12-31"
-        checks = [dict(room="A1", matched=True, reserved=False, price_amount=60000, sale_confirmed=False),
+        checks = [dict(room="A1", matched=True, reserved=False, price_amount=60000, price_source="manual", sale_confirmed=False),
                   dict(room="A2", matched=True, reserved=True, price_amount=None, sale_confirmed=False)]
         base = dict(key="price", company_id="123", major="캠핑장", sheet_title="가격 점검", rooms=["A1", "A2"],
                     review_kind="source", review_reason_type="pricing",
@@ -83,9 +83,9 @@ class CompanyReport(unittest.TestCase):
         result = dict(date=day, status="정상", occupancy_evidence="verified", reserved=1, total=2,
                       reserved_rooms=["A1"], counting_eligible=True, pricing_verified=True, revenue=60000,
                       room_checks=[dict(room="A1", matched=True, reserved=True, price_amount=60000,
-                                        price_source="selected_date"),
+                                        price_source="manual"),
                                    dict(room="A2", matched=True, reserved=False, price_amount=90000,
-                                        price_source="selected_date")])
+                                        price_source="catalog_high")])
         adjustment = dict(result, assumed_closed=False)
         entry = dict(key="a", company_id="01", major="캠핑장", sheet_title="a", rooms=["A1", "A2"],
                      result=result, price_amount=999000, business_adjustment=adjustment)

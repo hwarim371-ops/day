@@ -58,9 +58,8 @@
 .desk-room-line + .desk-room-line { border-top: 1px solid #e7ede9; }
 .desk-room-head > :nth-child(3), .desk-room-line [data-desk-room-price] { text-align: right; }
 .desk-room-source { display: flex; gap: 2px 8px; align-items: baseline; flex-wrap: wrap; }
-.desk-room-observed, .desk-room-quoted { font-size: 12px; line-height: 1.5; }
-.desk-room-available, .desk-room-confirmed { color: var(--edit-green); font-weight: 600; }
-.desk-room-unknown, .desk-unquoted { color: var(--edit-amber); }
+.desk-room-quoted { font-size: 12px; line-height: 1.5; }
+.desk-unquoted { color: var(--edit-amber); }
 .desk-editor button { cursor: pointer; }
 .desk-editor .desk-room-remove {
   display: inline-flex; align-items: center; justify-content: center;
@@ -145,5 +144,7 @@
 .desk-room-source > small { flex-basis: 100%; font-size: 11px; color: var(--edit-muted); }
 @media (max-width: 760px) {
   .desk-sales-table th, .desk-sales-table td { padding: 6px 4px; font-size: 12px; }
-  .desk-sales-table :is(th,td):first-child { width: 33%; }
+  .desk-sales-table :is(th,td):first-child { width: 30%; }
+  .desk-sales-table :is(th,td):nth-child(2) { width: 25%; }
+  .desk-sales-table .desk-status { padding: 2px 4px; gap: 3px; font-size: 11px; }
 }

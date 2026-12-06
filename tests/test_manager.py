@@ -4,7 +4,7 @@ import tempfile
 import threading
 import unittest
 from dataclasses import asdict
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 from urllib.request import Request, urlopen
@@ -53,6 +53,22 @@ class FakeCollector:
             cards.append({"title": name, "text": f"{name} {label}\n캠핑사이트\n최소 1박\n50000원",
                           "statusLabels": [label], "reserved": sold})
         return "https://m.place.naver.com", {"roomCards": cards, "occupancy_evidence": "verified", "listingStable": True}
+
+
+class DatedFakeCollector(FakeCollector):
+    """Distinct official products in a verified one-night reservation listing."""
+    def __init__(self, checkin, *args):
+        self.checkin = checkin
+
+    def get_snapshot(self, company):
+        _, snapshot = super().get_snapshot(company)
+        base = f"https://m.booking.naver.com/booking/3/bizes/{company}"
+        dates = f"startDate={self.checkin}&endDate={self.checkin + timedelta(days=1)}"
+        for i, card in enumerate(snapshot["roomCards"], 1):
+            card.update(itemKey=f"product:/booking/3/bizes/{company}/items/{i}",
+                        itemUrl=f"{base}/items/{i}?{dates}", schemaVersion=3, unitEvidence=True,
+                        overnightEvidence=True, availabilityState="closed" if card["reserved"] else "available")
+        return f"{base}/items?{dates}", snapshot
 
 
 class Tests(unittest.TestCase):
@@ -291,7 +307,8 @@ class Tests(unittest.TestCase):
             self.assertIn("중복", row["result"]["status"])
             self.assertIsNone(row["business_adjustment"])
         m.archive({"revision": m.store.entries()[1], "keys": added["keys"]})
-        self.assertEqual(m.state()["entries"][0]["business_adjustment"]["revenue"], 50000)
+        self.assertEqual(m.state()["entries"][0]["business_adjustment"]["rate"], .5)
+        self.assertIsNone(m.state()["entries"][0]["business_adjustment"]["revenue"])
 
     def test_recollection_repairs_duplicate_day_and_excludes_missing_counts(self):
         db, _ = self.store.entries()
@@ -310,7 +327,7 @@ class Tests(unittest.TestCase):
             m.worker.join(10)
         self.assertEqual(m.job["normal"], 1)
         self.assertEqual([(r["date"], r["reserved"], r["revenue"]) for r in m.store.history(key)],
-                         [("2026-08-01", 1, 50000), ("2026-08-03", 0, 0)])
+                         [("2026-08-01", 1, None), ("2026-08-03", 0, 0)])
         wb = load_workbook(self.store.result, read_only=True)
         try:
             raw = list(wb[db[0].sheet_title].values)[1:]
@@ -324,7 +341,7 @@ class Tests(unittest.TestCase):
         m = manager.Manager(self.folder)
         key = entry_key(e)
         day = "2026-12-02"
-        with patch.object(core, "BrowserCollector", FakeCollector):
+        with patch.object(core, "BrowserCollector", DatedFakeCollector):
             m.start("collect", {"revision": m.store.entries()[1], "keys": [key], "date": day})
             m.worker.join(10)
         for amount in (0, 500, 1000):

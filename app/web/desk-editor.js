@@ -52,24 +52,23 @@ var BookingDeskEditor = (() => {
     }
     return checks;
   }
-  function observed(check) {
-    const value = check?.observed_price_amount ?? (check?.price_source === "selected_date" ? check.price_amount : null);
-    return Number.isSafeInteger(value) && value > 0 ? value : null;
-  }
   function observation(check) {
-    if (!check) return {label:"미확인", tone:"unknown", amount:null, note:""};
+    if (!check) return {label:"미확인", tone:"unknown", note:""};
     let label = "미확인", tone = "unknown";
-    if (check.matched === true && check.detail_availability === "conflict") label = "표시 충돌";
-    else if (check.matched === true && (check.detail_availability === "restricted" || check.availability_state === "unavailable")) label = "운영 제한";
+    if (check.matched === true && check.detail_availability === "conflict") { label = "표시 충돌"; tone = "conflict"; }
+    else if (check.matched === true && (check.detail_availability === "restricted" || check.availability_state === "unavailable")) { label = "운영 제한"; tone = "held"; }
     else if (check.matched === true && check.availability_state === "available") {
-      if (check.sale_confirmed === true) label = "표시 충돌";
+      if (check.sale_confirmed === true) { label = "표시 충돌"; tone = "conflict"; }
       else { label = "예약 가능"; tone = "available"; }
     }
     else if (check.matched === true && check.availability_state === "closed") {
       if (check.sale_confirmed === true) { label = "예약 완료"; tone = "confirmed"; }
-      else label = "마감 · 사유 미확인";
+      else { label = "마감 · 사유 미확인"; tone = "review"; }
     }
-    return {label, tone, amount:observed(check), note:check.issue || ""};
+    return {label, tone, note:check.issue || ""};
+  }
+  function roomBadge(status, label = status.label) {
+    return `<span class="desk-status desk-room-${status.tone}" data-state="${status.tone}" title="${escape(status.note || label)}"><span class="desk-status-mark" aria-hidden="true"></span>${escape(label)}</span>`;
   }
   function sourceUrl(entry, day) {
     if (!/^\d+$/.test(entry.company_id)) return "";
@@ -231,25 +230,17 @@ var BookingDeskEditor = (() => {
     const group = name && sameDate(entry,day) && (own(entry.result.group_offer_reviews,name) || own(entry.result.excluded_group_offers,name));
     const label = group ? (check ? "대관 상품 " + o.label : "대관 상품 · 판매 상태 미확인") : (o.label === "미확인" ? "예약 상태 미확인" : o.label);
     const groupNote = group ? `<small>${own(entry.result.group_offer_reviews,name) ? "대관 구역의 실물 객실 수 확인 필요" : "선택일 개별 객실 집계 제외"}</small>` : "";
-    const applied = check?.price_source === "catalog_high" ? "원장 최고단가" :
-      (check?.price_source === "manual" && o.tone === "confirmed" ? "직접 입력" : "");
-    return `<span class="desk-room-observed desk-room-${o.tone}" title="${escape(o.note || label)}">${escape(label)}</span>
-      <span class="desk-room-quoted ${o.amount === null ? "desk-unquoted" : ""}">${o.amount === null ? "원본 표시가 미확인" : "원본 표시가 " + o.amount.toLocaleString("ko-KR") + "원"}</span>` +
-      (applied && Number.isSafeInteger(check.price_amount) && check.price_amount > 0
-        ? `<small>선택일 적용 ${check.price_amount.toLocaleString("ko-KR")}원 · ${applied}</small>` : "") + groupNote;
+    const amount = ledgerUnitPrice(check);
+    const applied = check?.price_source === "manual" ? "직접 입력" : "AI 원장 최고가";
+    return roomBadge(o,label) +
+      (amount !== null ? `<small>수집 시 원장 단가 ${amount.toLocaleString("ko-KR")}원 · ${applied}</small>` : "") + groupNote;
   }
   function confirmedRooms(entry, day, checks, category) {
     if (entry.held || entry.archived || category?.off) return [];
     const r = entry.result;
     const projected = category?.confirmedRooms ?? (typeof deskSelectedRooms === "function" ? deskSelectedRooms(entry,day) : null);
     if (projected != null) {
-      return projected.map(row => {
-        const prior = checks.get(row.room);
-        const sameItem = prior && deskCheckedItem(entry, prior, day, nextNight(day)) === row.item_key;
-        return {...row, matched:true, identity_item_key:row.item_key,
-          observed_price_amount:row.observed_price_amount ?? (sameItem ? observed(prior) : null),
-          observed_price_issue:row.observed_price_issue ?? (sameItem ? prior.observed_price_issue : null)};
-      });
+      return projected.map(row => ({...row, matched:true, identity_item_key:row.item_key}));
     }
     if (!sameDate(entry,day) || r.selected_day_sales != null || r.occupancy_scope === "room_type"
         || (r.status === "휴장 확인" && r.occupancy_evidence === "closed")
@@ -271,20 +262,17 @@ var BookingDeskEditor = (() => {
     const next = nextNight(day);
     const available = rooms.filter(row => row.availability_state === "available").length;
     const counts = `<p class="desk-category-figures">판매 자리 <b>${rooms.length}개</b> · 예약 가능 <b>${available}개</b> · 예약 완료 <b>${rooms.length - available}개</b></p>`;
-    const priceNames = {manual:"직접 입력", catalog_high:"AI 원장 최고가", selected_date:"예약 사이트 표시가"};
     const rows = rooms.map(row => {
-      const o = observation(row);
-      const quote = o.amount !== null ? o.amount.toLocaleString("ko-KR") + "원" :
-        (row.observed_price_issue === "closed_hidden" ? "마감 후 미표시" : "미확인");
-      const source = own(priceNames,row.price_source) ? priceNames[row.price_source] : "";
-      const amount = Number.isSafeInteger(row.price_amount) && row.price_amount > 0 && source
-        ? row.price_amount.toLocaleString("ko-KR") + "원" : "";
-      const estimate = o.tone === "available" ? "—" : amount ? amount + "<small>" + source + "</small>" : "단가 미확인";
+      const o = observation(row), price = ledgerUnitPrice(row);
+      const amount = price !== null ? price.toLocaleString("ko-KR") + "원" : "";
+      const source = row.price_source === "manual" ? "직접 입력" : "AI 원장 최고가";
+      const basis = amount ? amount + "<small>" + source + "</small>" : "단가 미확인";
+      const estimate = o.tone === "available" ? "—" : amount || "단가 미확인";
       return `<tr><td>${productAnchor(row.room,productUrl(row.item_key,day,next),"data-desk-live-room")}${row.registered === false ? "<small>원장 미등록</small>" : ""}</td>
-        <td class="desk-room-${o.tone}">${o.label}</td><td>${quote}</td><td>${estimate}</td></tr>`;
+        <td>${roomBadge(o)}</td><td>${basis}</td><td>${estimate}</td></tr>`;
     }).join("");
     return counts + `<table class="desk-sales-table"><caption class="desk-sr">${escape(day)} 개별 자리 예약 현황</caption>
-      <thead><tr><th scope="col">판매 자리</th><th scope="col">예약 상태</th><th scope="col">예약 사이트 표시가</th><th scope="col">예약 건 추정 매출</th></tr></thead><tbody>${rows}</tbody></table>`;
+      <thead><tr><th scope="col">판매 자리</th><th scope="col">예약 상태</th><th scope="col">수집 시 원장 단가</th><th scope="col">예약 건 추정 매출</th></tr></thead><tbody>${rows}</tbody></table>`;
   }
   function nameCounts(rows) {
     const counts = new Map();
@@ -354,7 +342,7 @@ var BookingDeskEditor = (() => {
         <div class="desk-edit-controls"><label class="desk-base-line"><span>공통 단가 <small>원 / 1박</small></span><input data-desk-base type="text" inputmode="numeric" aria-invalid="${invalidBase}" value="${escape(form.price)}" placeholder="자동 수집" aria-label="공통 단가 (원)"></label>
           <details class="desk-meta" ${draft && invalidMeta ? "open" : ""}><summary>업체·분류 정보</summary><div>${Object.entries(fieldLabels).map(([key,label]) =>
               `<label>${label}<input data-desk-field="${key}" maxlength="${key === "major" ? 120 : key === "region" ? 150 : 31}" aria-invalid="${invalidMetadata(key, form[key] ?? entry[key])}" value="${escape(form[key] ?? entry[key])}"></label>`).join("")}</div></details></div>
-        <div class="desk-room-grid"><div class="desk-room-head" aria-hidden="true"><span>등록 객실명</span><span>선택일 예약 상태 · 표시가</span><span>직접 단가 (원)</span><span></span></div>
+        <div class="desk-room-grid"><div class="desk-room-head" aria-hidden="true"><span>등록 객실명</span><span>선택일 예약 상태</span><span>직접 단가 (원)</span><span></span></div>
           <div data-desk-lines>${rows.map((row, i) => line(row, checks.get(row.name.trim()), i, counts, entry, day)).join("")}</div></div>
         <div class="desk-edit-actions"><button type="button" data-desk-add>＋ 객실 추가</button><button type="button" data-desk-toggle-text aria-expanded="false">여러 이름 붙여넣기</button>
           ${proposalReadyNow ? '<button type="button" data-desk-proposal>검증된 객실 목록 가져오기</button>' : ""}

@@ -9,7 +9,7 @@ from unittest.mock import Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 from booking_detail import DetailReader, dated_item_url, detail_proof
 from booking_pricing import nightly_price_check
-from naver_room_booking_upgraded import BrowserCollector
+from naver_room_booking_upgraded import BrowserCollector, status_snapshot
 
 DAY = date(2026, 12, 31)
 ID = "product:/booking/3/bizes/123/items/1"
@@ -26,6 +26,33 @@ def proof(text, statuses=(), **values):
 
 
 class DetailTest(unittest.TestCase):
+    def test_status_only_detail_and_saved_source_contain_no_day_rate(self):
+        source = {"url": URL, "title": CARD["title"], "blocks": [
+            {"text": PERIOD + "\n1박 요금 70,000원", "statuses": ["예약 마감"]}]}
+        self.assertEqual(detail_proof(source, CARD, DAY, status_only=True),
+                         {"detailCheck": "verified", "detailStatusLabels": ["예약마감"]})
+        raw = {**CARD, "text": "A-1\n예약마감 60,000 ~ 80,000원", "priceAmount": 80000,
+               "stayMembers": [{**CARD, "text": "A-1\n예약마감 ₩70,000", "detailPriceAmount": 70000}]}
+        saved = status_snapshot({"roomCards": [raw], "bodyText": "70,000원"})
+        self.assertEqual(saved["roomCards"][0]["itemKey"], ID)
+        self.assertEqual(saved["roomCards"][0]["statusLabels"], ["예약마감"])
+        for field in ("60,000", "80,000", "70,000", "priceAmount", "detailPriceAmount", "bodyText"):
+            self.assertNotIn(field, repr(saved))
+        self.assertEqual(raw["priceAmount"], 80000)
+
+    def test_unlabelled_dated_card_can_recover_its_status_from_a_booking_control(self):
+        collector = BrowserCollector(DAY, ["예약마감"], False, 5, lambda _: None)
+        collector.status_only = True
+        card = {**CARD, "availabilityState": "unknown", "statusLabels": [], "availabilityEvidence": False}
+        snapshot = {"roomCards": [card], "occupancy_evidence": "verified", "listingStable": True}
+        for labels, expected in ((["예약가능"], "available"), (["예약마감"], "closed"), ([], "unknown")):
+            source = {"url": URL, "title": "A-1", "blocks": [{"text": PERIOD + "\n1박 요금 999,000원", "statuses": labels}]}
+            receipt = detail_proof(source, card, DAY, status_only=True)
+            collector._detail_reader.read = Mock(return_value={ID: receipt})
+            _, [matched] = collector.enrich_matched_details(snapshot, ["A-1"], [card], {})
+            self.assertEqual(matched["availabilityState"], expected)
+            self.assertNotIn("detailPriceAmount", matched)
+
     def test_date_amount_and_sale_need_same_product_and_selected_period(self):
         text = PERIOD + "\n객실 요금\n85,000원\n예약마감"
         result = proof(text, ["예약 마감"])
@@ -131,7 +158,7 @@ class DetailTest(unittest.TestCase):
             self.assertEqual(cards[3]["availabilityState"], "not_operating")
             browser.close()
 
-    def test_cloud_collection_uses_detail_before_counting_and_writes_evidence(self):
+    def test_cloud_collection_counts_closed_cards_without_requesting_prices(self):
         from tempfile import TemporaryDirectory
         from unittest.mock import patch
         import naver_room_booking_upgraded as core
@@ -142,15 +169,12 @@ class DetailTest(unittest.TestCase):
 
         class DatedCollector(BrowserCollector):
             def __enter__(self):
-                def read(context, cards, checkin):
-                    return {card["itemKey"]: detail_proof({"url": card["itemUrl"], "title": card["title"],
-                            "blocks": [{"text": PERIOD + "\n1박 요금 70000원", "statuses": ["매진"]}]},
-                            card, checkin) for card in cards}
-                self._detail_reader.read = read
+                self._detail_reader.read = Mock(side_effect=AssertionError("already closed on the selected listing"))
                 return self
 
             def get_snapshot(self, company):
                 url, snapshot = FakeCollector.get_snapshot(self, company)
+                snapshot["checkin_date"] = self.checkin.isoformat()
                 for index, card in enumerate(snapshot["roomCards"], 1):
                     identity = f"product:/booking/3/bizes/123/items/{index}"
                     closed = card["title"].startswith("A")
@@ -167,15 +191,17 @@ class DetailTest(unittest.TestCase):
             fixture(folder)
             manager = Manager(folder)
             row = manager.state()["entries"][0]
+            manager.store.meta["unit_prices"] = {row["key"]: {"A-1": 95000, "A-2": 65000}}
             db_before = manager.store.db.read_bytes()
             with patch.object(core, "BrowserCollector", DatedCollector):
                 execute(FakeBridge(), manager, {"kind": "collect", "payload": {
                     "keys": [row["key"]], "revision": manager.store.entries()[1], "date": DAY.isoformat()}})
             observed = manager.state()["entries"][0]["result"]
             self.assertTrue(observed["counting_eligible"], observed["status"])
-            self.assertEqual(observed["revenue"], 140000)
-            self.assertTrue(all(c["sale_confirmed"] and c["observed_price_origin"] == "detail"
-                                and c["detail_check"] == "verified" for c in observed["room_checks"]))
+            self.assertEqual(observed["reserved"], 2)
+            self.assertEqual(observed["revenue"], 160000)
+            self.assertTrue(all(c["sale_confirmed"] and c["price_source"] == "manual"
+                                and not c.get("observed_price_origin") for c in observed["room_checks"]))
             self.assertEqual(manager.store.db.read_bytes(), db_before)
 
     def test_cache_rechecks_failed_detail_once_and_does_not_reuse_another_title(self):

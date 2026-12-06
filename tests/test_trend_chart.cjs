@@ -20,7 +20,7 @@ for (const [first,next] of [
 ]) vm.runInContext(section(first, next), ctx);
 
 function point(date, changes = {}) {
-  return {date, reserved:1, total:2, revenue:50000, occupancy_evidence:'verified', ...changes};
+  return {date, reserved:1, total:2, revenue:50000, price_basis:'ledger', occupancy_evidence:'verified', ...changes};
 }
 function dates(stamps) {
   return Array.from(stamps, stamp => new Date(stamp).toISOString().slice(0, 10));
@@ -99,19 +99,19 @@ test('unknown and closed are unplotted, legacy full remains separate, and a late
   assert.match(ctx.trendPointLabel(requested.points[0],iso('2026-11-25'),'rate'), /전체 마감 표시/);
 });
 
-test('company chart excludes incomplete room or price coverage from both totals', () => {
+test('company chart keeps full availability when only the price coverage is incomplete', () => {
   const records = [
     [point('2026-11-27',{reserved:0,total:2,revenue:0}),point('2026-11-28',{revenue:null}),point('2026-11-29')],
     [point('2026-11-28'),point('2026-11-29')],
   ].map(ctx.cleanHistory);
   const group = ctx.groupHistory(records,'raw');
   const requested = ctx.historyWindow(group,7,'2026-12-01');
-  assert.deepEqual(Array.from(ctx.trendSeries(requested,'rate').values, sample => sample.kind), ['verified']);
+  assert.deepEqual(Array.from(ctx.trendSeries(requested,'rate').values, sample => sample.kind), ['verified','verified']);
   assert.deepEqual(Array.from(ctx.trendSeries(requested,'revenue').values, sample => sample.kind), ['verified']);
-  assert.equal(ctx.trendSeries(requested,'rate').segments.length,0);
+  assert.equal(ctx.trendSeries(requested,'rate').segments.length,1);
   assert.equal(ctx.trendSeries(requested,'revenue').segments.length,0);
   assert.match(ctx.trendPointLabel(group[0],group[0].stamp,'rate'), /가동률 확인값 없음.*캠핑장 집계 제외 · 객실 1\/2분류/);
-  assert.match(ctx.trendPointLabel(group[1],group[1].stamp,'revenue'), /캠핑장 집계 제외.*금액 1\/2분류/);
+  assert.match(ctx.trendPointLabel(group[1],group[1].stamp,'revenue'), /분류 기록 1\/2분류/);
 });
 
 test('comparable legacy observations have measured segments and a separate missing-day guide', () => {

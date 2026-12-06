@@ -189,7 +189,7 @@ class Integration(unittest.TestCase):
     setUp = fixtures.Tests.setUp
     tearDown = fixtures.Tests.tearDown
 
-    def collect(self, m, entry, first, refreshed=None):
+    def run_job(self, kind, m, entry, first, refreshed=None):
         def dated_booking_snapshot(source):
             current = copy.deepcopy(source)
             current["occupancy_evidence"] = "verified" if current["listingStable"] else "unknown"
@@ -210,11 +210,26 @@ class Integration(unittest.TestCase):
                 Collector.calls += 1
                 return "https://m.place.naver.com", dated_booking_snapshot(refreshed if refreshed is not None else first)
         with patch.object(core, "BrowserCollector", Collector):
-            m.start("collect", {"keys": [entry_key(entry)], "revision": m.store.entries()[1], "date": "2026-10-20"})
+            m.start(kind, {"keys": [entry_key(entry)], "revision": m.store.entries()[1], "date": "2026-10-20"})
             m.worker.join(15)
         self.assertFalse(m.busy())
         self.assertNotEqual(m.job["state"], "failed", m.job)
         return Collector.calls
+
+    def scan(self, m, entry, first, refreshed=None):
+        return self.run_job("scan", m, entry, first, refreshed)
+
+    def collect(self, m, entry, first):
+        source_keys = ("catalogs", "room_bindings", "catalog_unit_bindings", "catalog_reviews", "catalog_evidence")
+        policy_keys = ("catalog_prices", "manual_rooms", "room_rules", "unit_prices", "auto_inactive_rooms")
+        previous_sources = {key: copy.deepcopy(m.data.get(key)) for key in source_keys}
+        previous_policy = {key: copy.deepcopy(m.store.meta.get(key)) for key in policy_keys}
+        before = m.store.db.read_bytes()
+        calls = self.run_job("collect", m, entry, first)
+        self.assertEqual(m.store.db.read_bytes(), before)
+        self.assertEqual({k: m.data.get(k) for k in previous_sources}, previous_sources)
+        self.assertEqual({k: m.store.meta.get(k) for k in previous_policy}, previous_policy)
+        return calls
 
     def approve(self, m, entry, rooms):
         saved = m.apply({"revision": m.store.entries()[1], "review_edit": True, "collect_after": False,
@@ -227,13 +242,21 @@ class Integration(unittest.TestCase):
     def test_rename_waits_for_owner_save_then_recounts_with_backup_and_history(self):
         m = manager.Manager(self.folder)
         e = m.store.entries()[0][0]
-        m.data["catalogs"][e.company_id] = {"snapshot": snapshot(card("A-1", "1"), card("A-2", "2"))}
+        def rooms(first_name, labels=()):
+            cards = []
+            for number, name, statuses in [(1, first_name, labels), (2, "A-2", ())]:
+                path = f"/booking/3/bizes/123/items/{number}"
+                cards.append({**card(name, path, statuses), "itemUrl": "https://m.booking.naver.com" + path
+                              + "?startDate=2026-10-20&endDate=2026-10-21"})
+            return snapshot(*cards)
+
+        m.data["catalogs"][e.company_id] = {"snapshot": rooms("A-1")}
         before = m.store.db.read_bytes()
-        s = snapshot(card("숲속-1", "1", ["매진"]), card("A-2", "2"))
-        self.assertEqual(self.collect(m, e, s), 1)
+        s = rooms("숲속-1", ["매진"])
+        self.assertEqual(self.scan(m, e, s), 1)
         self.assertEqual(m.store.db.read_bytes(), before)
         self.assertEqual(m.job["normal"], 0)
-        self.assertFalse(m.data["results"][entry_key(e)]["counting_eligible"])
+        self.assertNotIn(entry_key(e), m.data["results"])
         self.assertEqual(m.data["proposals"][entry_key(e)]["proposed"], ["숲속-1", "A-2"])
         self.assertFalse(list(m.store.home.glob("수정전_*/" + core.DB_FILENAME)))
         updated = self.approve(m, e, ["숲속-1", "A-2"])
@@ -248,23 +271,29 @@ class Integration(unittest.TestCase):
         self.assertEqual(backups[0].read_bytes(), before)
         self.assertEqual(len(m.store.history(entry_key(e))), 2)
         reopened = manager.Manager(self.folder)
-        self.assertEqual(reopened.data["room_bindings"][entry_key(e)]["숲속-1"], "product:1")
+        self.assertEqual(reopened.data["room_bindings"][entry_key(e)]["숲속-1"], "product:/booking/3/bizes/123/items/1")
         self.assertFalse(reopened.state()["entries"][0]["result"]["stale"])
+        self.collect(reopened, updated, rooms("새 숲속 이름", ["매진"]))
+        self.assertEqual(reopened.job["normal"], 1)
+        self.assertEqual(reopened.data["results"][entry_key(e)]["reserved"], 1)
+        self.assertEqual(reopened.store.entries()[0][0].rooms, ["숲속-1", "A-2"])
 
     def test_changed_second_read_preserves_original_db(self):
         m = manager.Manager(self.folder)
         e = m.store.entries()[0][0]
         m.data["catalogs"][e.company_id] = {"snapshot": snapshot(card("A-1", "1"), card("A-2", "2"))}
         before = m.store.db.read_bytes()
-        self.collect(m, e, snapshot(card("NEW", "1"), card("A-2", "2")), snapshot(card("OTHER", "1")))
+        self.assertEqual(self.scan(m, e, snapshot(card("NEW", "1"), card("A-2", "2")), snapshot(card("OTHER", "1"))), 1)
         self.assertEqual(before, m.store.db.read_bytes())
         self.assertEqual(m.job["auto_changes"]["entries"], 0)
+        self.assertFalse(m.data["proposals"][entry_key(e)]["diagnosis"]["verified"])
 
     def test_only_problem_company_rechecked_once_no_deletion(self):
         m = manager.Manager(self.folder)
         e = m.store.entries()[0][0]
         before = m.store.db.read_bytes()
-        self.assertEqual(self.collect(m, e, snapshot(card("A-1", "1"))), 1)
+        self.assertEqual(self.scan(m, e, snapshot(card("A-1", "1"))), 1)
+        self.assertEqual(self.collect(m, e, snapshot(card("A-1", "1"))), 0)
         self.assertEqual(m.job["completed"], 1)
         self.assertEqual(m.job["issues"], 1)
         self.assertEqual(m.store.db.read_bytes(), before)
@@ -280,7 +309,7 @@ class Integration(unittest.TestCase):
         for item in s["roomCards"]:
             item["priceAmount"] = 50000
         before = m.store.db.read_bytes()
-        self.assertEqual(self.collect(m, e, s), 1)
+        self.assertEqual(self.scan(m, e, s), 1)
         self.assertEqual(m.store.db.read_bytes(), before)
         self.assertEqual(m.data["proposals"][entry_key(e)]["proposed"], ["B-1", "B-2", "B-3"])
         self.assertEqual(m.job["normal"], 0)
@@ -301,10 +330,13 @@ class Integration(unittest.TestCase):
         m = manager.Manager(self.folder)
         e = m.store.entries()[0][0]
         s = snapshot(card("A-1", "1"), card("A-2", "2"), card("G-1", "3"), card("G-2", "4"))
+        self.scan(m, e, s)
+        proposal = m.data["proposals"][entry_key(e)]
+        self.assertEqual(proposal["diagnosis"]["uncertain_new"], [])
+        self.assertEqual(proposal["diagnosis"]["summary"], "객실 구성 동일")
         self.collect(m, e, s)
         result = m.data["results"][entry_key(e)]
-        self.assertEqual(result["diagnosis"]["uncertain_new"], [])
-        self.assertEqual(result["diagnosis"]["summary"], "객실 구성 동일")
+        self.assertEqual((result["matched"], result["db_count"]), (2, 2))
         self.assertEqual(m.job["normal"], 1)
 
     def test_manual_rename_is_collected_without_rewriting_user_names(self):
@@ -314,6 +346,8 @@ class Integration(unittest.TestCase):
         m.store.meta["room_rules"] = {e.company_id: {"product:1": {"mode": "exclude"}}}
         m.data["catalogs"][e.company_id] = {"snapshot": snapshot(card("A-1", "1"), card("A-2", "2"))}
         before = m.store.db.read_bytes()
+        self.scan(m, e, snapshot(card("A-1", "1"), card("A-2", "2")))
+        self.assertEqual(m.data["room_bindings"][entry_key(e)]["a-1"], "product:1")
         self.collect(m, e, snapshot(card("숲속-1", "1", ["매진"]), card("A-2", "2")))
         self.assertEqual(before, m.store.db.read_bytes())
         self.assertEqual(m.job["normal"], 1)
@@ -335,9 +369,10 @@ class Integration(unittest.TestCase):
         e = m.store.entries()[0][2]
         current = snapshot(card("B-1", "1"), card("쿠폰받기", "2"))
         before = m.store.db.read_bytes()
-        self.collect(m, e, current)
+        self.scan(m, e, current)
         self.assertEqual(m.store.db.read_bytes(), before)
         self.assertEqual(m.data["proposals"][entry_key(e)]["proposed"], ["B-1"])
+        self.collect(m, e, current)
         self.assertFalse(m.data["results"][entry_key(e)]["counting_eligible"])
         self.assertFalse(m.data["results"][entry_key(e)]["diagnosis"]["applied"])
         updated = self.approve(m, e, ["B-1"])
@@ -358,7 +393,7 @@ class Integration(unittest.TestCase):
         e = self.prepare_inventory(m, manual=True)
         before = m.store.db.read_bytes()
         s = snapshot(*(card(f"A-{i}", str(i), ["매진"] if i == 1 else []) for i in range(1, 5)))
-        self.assertEqual(self.collect(m, e, s), 1)
+        self.assertEqual(self.scan(m, e, s), 1)
         current = m.store.entries()[0][0]
         self.assertEqual(current.rooms, e.rooms)
         self.assertEqual(m.store.db.read_bytes(), before)
@@ -366,10 +401,11 @@ class Integration(unittest.TestCase):
         self.assertEqual(current.price, e.price)
         self.assertEqual(m.job["normal"], 0)
         self.assertEqual(m.job["auto_changes"]["inactive"], 0)
-        r = m.data["results"][entry_key(e)]
-        self.assertFalse(r["counting_eligible"])
-        self.assertEqual(r["diagnosis"]["rooms"], e.rooms[:-1])
-        self.assertEqual(m.data["proposals"][entry_key(e)]["proposed"], e.rooms)
+        proposal = m.data["proposals"][entry_key(e)]
+        self.assertEqual(proposal["diagnosis"]["rooms"], e.rooms[:-1])
+        self.assertEqual(proposal["proposed"], e.rooms)
+        self.collect(m, e, s)
+        self.assertFalse(m.data["results"][entry_key(e)]["counting_eligible"])
         with tempfile.TemporaryDirectory() as folder:
             unpack(pack(m), folder)
             reopened = manager.Manager(folder)
@@ -390,12 +426,15 @@ class Integration(unittest.TestCase):
         m.store.meta["auto_inactive_rooms"] = {entry_key(e): copy.deepcopy(archived)}
         before = m.store.db.read_bytes()
         s = snapshot(*(card(name, str(i)) for i, name in enumerate(e.rooms, 1)))
-        self.collect(m, current, s)
+        self.scan(m, current, s)
         self.assertEqual(m.store.db.read_bytes(), before)
         self.assertEqual(m.store.meta["auto_inactive_rooms"][entry_key(e)], archived)
-        self.assertEqual(m.data["results"][entry_key(e)]["diagnosis"]["rooms"], e.rooms)
-        self.assertFalse(m.data["results"][entry_key(e)]["counting_eligible"])
+        self.assertEqual(m.data["proposals"][entry_key(e)]["diagnosis"]["rooms"], e.rooms)
         self.assertEqual(m.job["auto_changes"]["restored"], 0)
+        self.collect(m, current, s)
+        result = m.data["results"][entry_key(e)]
+        self.assertEqual((result["matched"], result["total"]), (4, 4))
+        self.assertEqual(m.store.meta["auto_inactive_rooms"][entry_key(e)], archived)
         approved = self.approve(m, current, e.rooms)
         self.collect(m, approved, s)
         self.assertEqual(m.job["normal"], 1)
@@ -408,7 +447,7 @@ class Integration(unittest.TestCase):
             before = m.store.db.read_bytes()
             first = snapshot(*(card(f"A-{i}", str(i)) for i in range(1, 5)), stable=different)
             second = snapshot(*(card(f"A-{i}", str(i)) for i in range(1, 6 if different else 5)))
-            self.collect(m, e, first, second)
+            self.scan(m, e, first, second)
             self.assertEqual(m.store.db.read_bytes(), before)
             self.assertEqual(m.store.meta.get("auto_inactive_rooms", {}).get(entry_key(e), []), [])
 
@@ -421,7 +460,8 @@ class Integration(unittest.TestCase):
             "rooms_only": True, "rooms": [old], "room_authority": "manual"}]})
         e = m.store.entries()[0][2]
         before = m.store.db.read_bytes()
-        self.assertEqual(self.collect(m, e, snapshot(card(new, "20"))), 1)
+        self.assertEqual(self.scan(m, e, snapshot(card(new, "20"))), 1)
+        self.assertEqual(self.collect(m, e, snapshot(card(new, "20"))), 0)
         self.assertEqual(m.store.db.read_bytes(), before)
         self.assertEqual(m.job["normal"], 1)
         self.assertEqual(m.data["results"][entry_key(e)]["matched"], 1)
@@ -454,7 +494,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(database_writes, [])
         self.assertEqual(m.store.meta.get("auto_inactive_rooms", {}).get(entry_key(e), []), [])
         self.assertEqual(m.job["normal"], 0)
-        self.assertEqual(m.job["auto_changes"]["inactive"], 0)
+        self.assertNotIn("auto_changes", m.job)
 
 
 if __name__ == "__main__":

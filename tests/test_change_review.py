@@ -84,7 +84,7 @@ class QueueTests(unittest.TestCase):
         self.collect_keys([self.keys[0]], batch=False)
         state = self.manager.state()
         row = state["entries"][0]
-        cards = self.manager.data["catalogs"][row["company_id"]]["snapshot"]["roomCards"]
+        cards = self.manager.data["dated_sources"][row["company_id"]]["snapshot"]["roomCards"]
         payload = {"revision": state["revision"], "key": row["key"], "items_checked_at": row["items_checked_at"],
                    "rules_revision": row["rules_revision"], "collect_after": True, "date": "unused",
                    "decisions": [{"itemKey": item_key(c), "mode": "include", "target_key": row["key"]} for c in cards]}
@@ -194,7 +194,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual((progress["total"], progress["completed"]), (3, 3))
         rooms = progress["room_matching"]
         self.assertEqual(rooms["complete"] + rooms["partial"] + rooms["unverified"], 3)
-        self.assertIn("예약·금액 집계 정상", progress["message"])
+        self.assertIn("예약 상태 확인 완료", progress["message"])
         self.assertEqual(progress["change_review"], {"pending": 3, "auto_handled": 3, "needs_action": 0,
                                                    "collection_failed": 0, "new": 0})
         self.assertEqual(self.visited, [e.company_id for e in self.entries[:3]])
@@ -232,14 +232,14 @@ class QueueTests(unittest.TestCase):
         self.views[self.entries[5].company_id] = self.catalog()
         self.manager.store.meta["manual_rooms"] = {self.keys[6]: {"rooms": ["A-1", "A-2"]}}
         self.views[self.entries[6].company_id] = self.catalog("A-1")
-        # An extra candidate needs a DB decision, while a missing manual room needs a fresh source read.
+        # New seasonal listings do not alter the registered roster. Missing registered rooms still need a new dated check.
         job = self.run_daily()
         self.assertEqual(job["change_review"], {
-            "pending": 7, "auto_handled": 2, "needs_action": 2, "collection_failed": 3, "new": 0})
-        self.assertIn("변경 점검 7건 중 자동 처리 2건", job["message"])
+            "pending": 7, "auto_handled": 4, "needs_action": 0, "collection_failed": 3, "new": 0})
+        self.assertIn("변경 점검 7건 중 자동 처리 4건", job["message"])
         self.assertEqual(self.visited[0], self.entries[1].company_id)
         self.assertEqual(self.manager.store.entries()[0][2].rooms, ["A-1", "A-2"])
-        self.assertEqual(self.manager.data["proposals"][self.keys[2]]["proposed"], ["A-1", "A-2", "A-3"])
+        self.assertEqual(self.manager.data["proposals"][self.keys[2]]["proposed"], ["A-1", "A-2"])
         self.assertEqual(self.manager.store.entries()[0][6].rooms, ["A-1", "A-2"])
         manual = self.manager.data["proposals"][self.keys[6]]
         result = self.manager.data["results"][self.keys[6]]
@@ -255,10 +255,10 @@ class QueueTests(unittest.TestCase):
             self.assertFalse(p["safe"])
             self.assertTrue(p["review_reason"])
         pending = [r for r in self.manager.state()["entries"] if manager.needs_change_review(r)]
-        self.assertEqual(len(pending), 5)
+        self.assertEqual(len(pending), 3)
         job = self.run_daily()
         self.assertEqual(job["change_review"], {
-            "pending": 5, "auto_handled": 0, "needs_action": 2, "collection_failed": 3, "new": 0})
+            "pending": 3, "auto_handled": 0, "needs_action": 0, "collection_failed": 3, "new": 0})
         self.assertEqual(len(self.manager.store.history(self.keys[2])), 1)
 
     def test_empty_queue_reports_new_and_respects_published_queue_after_upgrade(self):
@@ -269,7 +269,7 @@ class QueueTests(unittest.TestCase):
         self.views[self.entries[3].company_id] = self.catalog("A-1", "A-2", "독채 별관")
         job = self.run_daily(published)
         self.assertEqual(job["change_review"], {
-            "pending": 0, "auto_handled": 0, "needs_action": 0, "collection_failed": 0, "new": 1})
+            "pending": 0, "auto_handled": 0, "needs_action": 0, "collection_failed": 0, "new": 0})
 
     def test_legacy_absence_and_excluded_review_project_as_source_without_erasing_saved_rooms(self):
         entry, key = self.entries[0], self.keys[0]
@@ -334,7 +334,7 @@ class QueueTests(unittest.TestCase):
             card["availabilityState"] = "closed"
         self.run_daily()
         before = self.manager.store.history(self.keys[0])[-1]
-        self.assertEqual(before["revenue"], 100000)
+        self.assertEqual((before["reserved"], before["total"], before["revenue"]), (2, 2, None))
         self.views[self.entries[0].company_id] = dict(self.catalog(),
             occupancy_evidence="closed", occupancy_issue="휴장 확인")
         self.run_daily()
@@ -373,14 +373,14 @@ class QueueTests(unittest.TestCase):
         weak, sold, open_rooms = [row["result"] for row in self.manager.state()["entries"][:3]]
         self.assertEqual(job["issues"], 1)
         self.assertFalse(weak["counting_eligible"])
-        self.assertTrue(weak["pricing_verified"])
+        self.assertFalse(weak["pricing_verified"])
         self.assertEqual(weak["raw_observation"], {"closed": 1, "total": 2, "confirmed_sold": 0})
         self.assertEqual([c["availability_state"] for c in weak["room_checks"]], ["closed", "available"])
         self.assertTrue(all(weak[field] is None for field in ("total", "reserved", "revenue")))
         point = self.manager.histories()[self.keys[0]][-1]
         self.assertEqual(point["raw_observation"], weak["raw_observation"])
         self.assertTrue(all(point[field] is None for field in ("reserved", "total", "rate", "revenue")))
-        self.assertEqual((sold["reserved"], sold["total"], sold["revenue"]), (1, 2, 50000))
+        self.assertEqual((sold["reserved"], sold["total"], sold["revenue"]), (1, 2, None))
         self.assertEqual((open_rooms["reserved"], open_rooms["total"], open_rooms["revenue"]), (0, 2, 0))
 
     def test_same_day_recheck_does_not_publish_last_verified_count_as_current(self):
@@ -441,6 +441,21 @@ class QueueTests(unittest.TestCase):
             self.manager.apply({"revision": self.rev, "edits": [{**edit, "rooms": "A-1"}]})
         self.manager.apply({"revision": self.rev, "edits": [{**edit, "rooms": "\n".join(proposal["proposed"])}]})
         self.assertEqual(self.manager.store.entries()[0][0].rooms, ["A-1", "A-2", "A-3"])
+
+    def test_dated_success_and_failure_preserve_outstanding_inventory_proposal(self):
+        company = self.entries[0].company_id
+        key = self.keys[0]
+        self.views[company] = self.catalog("A-1", "A-2", "A-3")
+        with patch.object(core, "BrowserCollector", self.collector):
+            self.manager.start("scan", {"keys": [key], "date": "2026-12-01", "revision": self.rev})
+            self.manager.worker.join(5)
+        proposal = self.manager.data["proposals"][key].copy()
+        self.assertTrue(proposal["verified_change"])
+        for source, expected in [(self.catalog("A-1", "A-2"), "정상"), (TimeoutError("시간 초과"), "시간 초과")]:
+            self.views[company] = source
+            self.collect_keys([key], batch=False)
+            self.assertEqual(self.manager.data["proposals"][key], proposal)
+            self.assertIn(expected, self.manager.data["results"][key]["status"])
 
     def test_confirmed_closure_recorded_with_empty_counts_and_open_inventory_review_retained(self):
         self.seed([self.keys[1]])

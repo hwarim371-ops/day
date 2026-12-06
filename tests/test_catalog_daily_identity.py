@@ -55,7 +55,7 @@ class CatalogDailyIdentity(unittest.TestCase):
         result = collect()
         self.assertEqual((result["reservation_fact"]["reserved"], result["reservation_fact"]["total"]), (1, 2))
         Dated.hidden_prices = True
-        self.assertEqual(collect()["reservation_fact"], {"reserved": 1, "total": 2, "revenue": None})
+        self.assertEqual(collect()["reservation_fact"], {"reserved": 1, "total": 2, "revenue": None, "price_basis": "ledger"})
         Dated.replacement = True
         # A failed undated retry reports the failure while preserving the last registered ID.
         manager.data["catalog_reviews"][self.key] = {"verified": False, "rooms": []}

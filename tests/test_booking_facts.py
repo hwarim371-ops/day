@@ -38,7 +38,7 @@ class BookingFacts(unittest.TestCase):
     def test_revalidates_only_same_run_dated_unique_product(self):
         result, catalog = sample()
         restore_booking_labels(result, catalog, 2)
-        self.assertEqual(result["reservation_fact"], {"reserved": 1, "total": 2, "revenue": None})
+        self.assertEqual(result["reservation_fact"], {"reserved": 1, "total": 2, "revenue": None, "price_basis": "ledger"})
         self.assertEqual(result["room_checks"][0]["sale_basis"], "booking_closed")
         self.assertIsNone(result["room_checks"][0]["price_amount"])
         for change in ("date", "time", "duplicate", "conflict", "restriction"):
@@ -62,11 +62,14 @@ class BookingFacts(unittest.TestCase):
             self.assertIsNone(confirmed_reservation_fact(bad, DAY, 2))
         self.assertIsNone(confirmed_reservation_fact(checks, DAY + timedelta(days=1), 2))
         priced = [dict(checks[0], price_amount=79000), checks[1]]
-        self.assertEqual(confirmed_reservation_fact(priced, DAY, 2)["revenue"], 79000)
+        self.assertIsNone(confirmed_reservation_fact(priced, DAY, 2)["revenue"])
+        for source, expected in [("selected_date", None), ("catalog_high", 79000), ("manual", 79000)]:
+            priced[0]["price_source"] = source
+            self.assertEqual(confirmed_reservation_fact(priced, DAY, 2)["revenue"], expected)
         wb = Workbook()
         entry = core.DbEntry(2, "15", "테스트", "테스트", "", [c["room"] for c in checks])
         held = core.EntryResult(entry, 1, 2, 2, 2, 0, result["status"], "", [], [], [], occupancy_evidence="unknown")
-        self.assertTrue(core.write_result_row(wb, held, DAY, reservation_fact=fact))
+        self.assertTrue(core.write_result_row(wb, held, DAY, reservation_fact=fact, ledger_revenue=fact["revenue"]))
         point = core.read_result_history_from_ws(wb[entry.sheet_title])[0]
         self.assertEqual(point["reservation_fact"], fact)
         self.assertIsNone(point["revenue"])

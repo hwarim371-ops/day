@@ -49,7 +49,7 @@ class CloudTests(unittest.TestCase):
         self.assertEqual(separate["ai_review"], different["ai_review"])
 
     def test_historical_catalog_backfill_is_optional_checksummed_and_resumable(self):
-        claim = {'job': {'kind': 'collect', 'payload': {'all': True}}}
+        claim = {'job': {'kind': 'catalog', 'payload': {'all': True}}}
         manager = self.manager
         other = {'12345': {'checked_at': '2026-11-21T22:00:00', 'snapshot': {'roomCards': []}}}
         with patch.dict(manager.data, {'catalogs': other}):
@@ -62,6 +62,9 @@ class CloudTests(unittest.TestCase):
             backfill_catalogs(bridge, manager, claim)
             self.assertFalse(read.called)
             claim['catalog_history_as_of'] = '2026-12-06'
+            backfill_catalogs(bridge, manager, {**claim, 'job': {'kind': 'collect', 'payload': {'all': True}}})
+            self.assertFalse(read.called)
+            self.assertNotIn('weekly_catalog_backfill_v1', manager.data)
             backfill_catalogs(bridge, manager, claim)
             ingest.assert_called_once_with(other)
             self.assertEqual(manager.data['weekly_catalog_backfill_v1']['completed'], [1])
@@ -325,6 +328,47 @@ class CloudTests(unittest.TestCase):
         with patch('cloud.runner.execute', side_effect=work):
             run(bridge)
         self.assertEqual([x[0] for x in bridge.calls], ['claim', 'progress', 'progress', 'commit'])
+
+    def test_daily_commit_protects_the_master_even_for_partial_results_and_legacy_claims(self):
+        from openpyxl import load_workbook
+        bundle = pack(self.manager)
+        def edit_workbook(m):
+            workbook = load_workbook(m.store.db)
+            workbook.active["Z1"] = "modified during booking collection"
+            workbook.save(m.store.db)
+            workbook.close()
+
+        for edit, protected in (
+            (edit_workbook, True),
+            (lambda m: m.store.meta.update(unit_prices={"example": {"A-1": 89000}}), True),
+            (lambda m: m.data["room_bindings"].update(example={"A-1": "changed"}), True),
+            (lambda m: m.data["catalog_unit_bindings"].update(example={"A-1": {"item_key": "changed"}}), True),
+            (lambda m: m.data["catalogs"].update(example={"snapshot": {"roomCards": []}}), True),
+            (lambda m: m.data["catalog_evidence"].update(example={"A-1": {}}), True),
+            (lambda m: m.store.meta.update(changed=[], review_recollection_pending={}, catalog_prices={}), False),
+        ):
+            with self.subTest(edit=edit):
+                bridge = FakeBridge()
+                def call(action, **kwargs):
+                    bridge.calls.append((action, kwargs))
+                    if action == 'claim':
+                        return {'lease': 'cloud', 'bundle': base64.b64encode(bundle).decode(), 'sha256': digest(bundle),
+                                'catalog_history_as_of': '2026-12-06', 'job': {'kind': 'collect', 'payload': {'all': True}}}
+                    return {'stopRequested': False, 'saved': True}
+                bridge.call = call
+                def work(_, manager, job, state):
+                    edit(manager)
+                    return {}, {'state': 'issues', 'completed': 1, 'total': 3}
+                with patch('cloud.runner.execute', side_effect=work):
+                    if protected:
+                        with self.assertRaisesRegex(RuntimeError, "원장 변경"):
+                            run(bridge)
+                    else:
+                        run(bridge)
+                actions = [action for action, _ in bridge.calls]
+                self.assertNotIn('catalog_history', actions)
+                self.assertEqual(actions[-1], 'fail' if protected else 'commit')
+                self.assertEqual('commit' in actions, not protected)
 
     def test_lock_contention(self):
         path = self.folder / 'lock'

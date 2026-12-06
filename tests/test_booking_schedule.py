@@ -99,7 +99,7 @@ class ProjectedOffersTest(unittest.TestCase):
                 row = manager.state()["entries"][2]
                 r = row["result"]
                 self.assertEqual(row["rooms"], ["B-1", OFFER])
-                self.assertEqual((r["db_count"], r["physical_room_count"], r["matched"], r["priced_rooms"]), (2, 1, 1, 1))
+                self.assertEqual((r["db_count"], r["physical_room_count"], r["matched"], r["priced_rooms"]), (2, 1, 1, 0))
                 self.assertEqual([c["room"] for c in r["room_checks"]], ["B-1"])
                 self.assertEqual((r["selected_day_sales"]["total"], r["selected_day_sales"]["reserved"]), (1, 0))
                 if day == SATURDAY:
@@ -112,8 +112,8 @@ class ProjectedOffersTest(unittest.TestCase):
                     self.assertIsNone(r["total"])
                     self.assertIn(OFFER, r["group_offer_reviews"])
                     receipt, = r["group_offer_checks"]
-                    self.assertEqual((receipt["room"], receipt["availability_state"], receipt["observed_price_amount"]),
-                                     (OFFER, "available", 70000))
+                    self.assertEqual((receipt["room"], receipt["availability_state"]), (OFFER, "available"))
+                    self.assertNotIn("observed_price_amount", receipt)
                     self.assertIn("/items/2?", receipt["source_url"])
                     self.assertEqual(receipt["identity_item_key"], "product:/booking/3/bizes/123/items/2")
                     self.assertEqual(row["review_reason_type"], "inventory")

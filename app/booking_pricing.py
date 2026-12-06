@@ -20,8 +20,20 @@ PRICE_SOURCE_LABELS = {
 KST = timezone(timedelta(hours=9))
 
 
+def ledger_rate(room):
+    """A booking can use only its stored manual rate or verified catalog maximum."""
+    amount = room.get("price_amount")
+    if room.get("price_source") in ("manual", "catalog_high") and type(amount) is int and 0 < amount <= 100_000_000:
+        return amount
+    return None
+
+
 def apply_catalog_rates(checks, records, checkin):
     """Attach the room's saved estimate basis to its newly verified dated receipt."""
+    for check in checks:
+        if check.get("price_source") != "manual" or ledger_rate(check) is None:
+            check.update(price_source=None, price_amount=None)
+        check.pop("catalog_price", None)
     if not records or not isinstance(checkin, date) or checkin == date.max:
         return
     identities = Counter(check.get("identity_item_key") for check in checks)
@@ -92,9 +104,17 @@ def only_price_changed(before, after):
 
 
 def pending_detail_reads(checks, *, sale=False):
-    return sum(check.get("detail_check") in {"unverified", "unavailable", "blocked", "deferred"}
-               and (check.get("price_amount") is None or sale and check.get("sale_confirmed") is not True)
-               for check in checks)
+    pending = 0
+    for check in checks:
+        if check.get("detail_check") not in {"unverified", "unavailable", "blocked", "deferred"}:
+            continue
+        if check.get("price_issue") == "ledger" or ledger_rate(check) is not None:
+            state = check.get("availability_state")
+            pending += (check.get("matched") is not True or state not in {"available", "closed", "unavailable"}
+                        or state == "closed" and check.get("sale_confirmed") is not True)
+        elif check.get("price_amount") is None or sale and check.get("sale_confirmed") is not True:
+            pending += 1
+    return pending
 
 
 def nightly_exact(card, *, confirmed_room=False):
@@ -144,6 +164,7 @@ def nightly_exact(card, *, confirmed_room=False):
 
 
 PRICE_ISSUE_LABELS = {
+    "ledger": "원장 기준 단가 미등록",
     "closed_hidden": "마감 상품 · 원본에 금액 미표시",
     "missing": "원본에 금액 미표시",
     "range": "가격 범위만 표시 · 선택 날짜 단가 미확인",

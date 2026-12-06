@@ -38,20 +38,20 @@ from openpyxl import load_workbook, Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from room_classifier import (PARSER_VERSION, MANUAL_SCOPE_REASON, USER_EXCLUSION_REASON,
                              filtered_snapshot, partition, item_key, normalize, grouped_room_inventory)
-from room_reconcile import exact_bindings, plan_changes, catalog_signature, verified_room_patch
+from room_reconcile import exact_bindings, plan_changes, catalog_signature
 from booking_matches import (annotate_room_matches, record_room_identities, annotate_catalog_matches,
-                             dated_bindings, exact_catalog_products, merge_catalog_proofs, confirmed_reservation_fact)
+                             exact_catalog_products, merge_catalog_proofs, confirmed_reservation_fact)
 from booking_catalog_review import collect_catalog
 from booking_catalog_source import catalog_merchant
 from booking_detail import dated_item_url
 from room_stays import booking_closed_label
 from booking_group_matches import annotate_group_matches, ingest_group_catalogs
-from booking_pricing import apply_catalog_rates, nightly_price_check, PRICE_ISSUE_LABELS, only_price_changed, pending_detail_reads
+from booking_pricing import apply_catalog_rates, PRICE_ISSUE_LABELS, only_price_changed, pending_detail_reads
 from booking_schedule import dated_zone_offers
 from booking_selected_sales import selected_day_sales
-from booking_business import POLICY, assess, desk_history, expected_room_count, valid_counts, valid_day, history_review_marker, recover_history_reviews, reviewed_histories, unique_dated_entries
+from booking_business import POLICY, assess, desk_history, expected_room_count, valid_counts, valid_day, history_review_marker, observed_day_sales, recover_history_reviews, reviewed_histories, unique_dated_entries
 
-VERSION = "2.22.0"
+VERSION = "2.22.1"
 AUTO_REVIEW_COMPANIES = 8
 AUTO_REVIEW_SECONDS = 180
 
@@ -283,6 +283,7 @@ class Manager:
         self.order_path = self.store.home / "list_order.json"
         self.data = read_json(self.state_path, {"results": {}, "proposals": {}, "discoveries": [], "jobs": []})
         self.data.setdefault("catalogs", {})
+        self.data.setdefault("dated_sources", {})
         self.data.setdefault("room_bindings", {})
         self.data.setdefault("catalog_evidence", {})
         self.data.setdefault("catalog_group_evidence", {})
@@ -377,8 +378,8 @@ class Manager:
                     if e.excel_row in overlapping:
                         result["stale"] = True
                         result["status"] = "분류 간 객실 중복: 객실 배정 확인 필요"
-                    elif (result.get("status") == "정상" and
-                          (result.get("pricing_verified") is not True or result.get("counting_eligible") is not True)):
+                    elif (result.get("status") == "정상" and result.get("price_basis") != "ledger"
+                          and (result.get("pricing_verified") is not True or result.get("counting_eligible") is not True)):
                         result["status"] = "객실별 금액 검증 필요 · 재집계 필요"
                         result["counting_eligible"] = False
                     if result.get("superseded") or (review_token and not review_attempted):
@@ -389,10 +390,10 @@ class Manager:
                 proposal = self.data["proposals"].get(key)
                 if proposal and proposal.get("safe") and proposal.get("verified_change") is not True:
                     proposal = {**proposal, "safe": False}
-                catalog = self.data["catalogs"].get(e.company_id)
+                catalog = self.data["catalogs"].get(e.company_id) or self.data["dated_sources"].get(e.company_id)
                 if (result and not pending and not db_stale and key not in archived and e.excel_row not in overlapping
                         and not (proposal or {}).get("changed") and not any(grouped_room_inventory(r) for r in e.rooms)):
-                    restore_booking_labels(result, catalog, expected_room_count(e.rooms, result))
+                    restore_booking_labels(result, self.data["dated_sources"].get(e.company_id, catalog), expected_room_count(e.rooms, result))
                 groups = partition(catalog["snapshot"], self.rules(e.company_id)) if catalog else {}
                 manual = self.manual_rooms(e)
                 proposal = review_proposal(proposal, e.rooms, manual=manual, excluded=groups.get("excluded", []))
@@ -428,7 +429,8 @@ class Manager:
                 valid = (result and result.get("status") == "정상" and not result.get("stale")
                          and not result.get("superseded") and not pending and key not in archived
                          and valid_counts(result) and result["total"] == expected_room_count(e.rooms, result)
-                         and result.get("pricing_verified") is True and result.get("counting_eligible") is True)
+                         and (result.get("price_basis") == "ledger" or result.get("pricing_verified") is True)
+                         and result.get("counting_eligible") is True)
                 rows[-1]["business_adjustment"] = assess(histories.get(key, []), {
                     **result, "revenue": result.get("revenue")
                 }) if valid else None
@@ -586,7 +588,7 @@ class Manager:
                                 f" · 구역별 개별 상품 확인 {report['catalog_group_units']}개"
                                 f" · 객실명·상품 ID 당일 전부 일치 {report['complete']}분류, "
                                 f"일부 일치 {report['partial']}, 원본 미확인 {report['unverified']}"
-                                f" · 예약·금액 집계 정상 {self.job['normal']}, 점검 {self.job['issues']}")
+                                f" · 예약 상태 확인 완료 {self.job['normal']}, 점검 {self.job['issues']}")
                 else:
                     message += f", 정상 {self.job['normal']}, 확인 필요 {self.job['issues']}"
                 if deferred_catalog:
@@ -675,7 +677,7 @@ class Manager:
             rules = scoped_rules
         return {**snapshot, "roomRules": rules, "roomAliases": aliases}
 
-    def _manual_source_recheck(self, entry, snapshot, collector):
+    def _manual_source_recheck(self, entry, snapshot, collector, *, allow_catalog=True):
         """Use the undated catalog for identity evidence only, never occupancy."""
         if (not self.manual_rooms(entry) or snapshot.get("occupancy_evidence") == "closed"
                 or "detailIdentityCount" in snapshot):
@@ -705,7 +707,7 @@ class Manager:
                     "catalog_only": 0, "catalog_state": "not_needed"}
         if missing:
             coverage["catalog_state"] = "unavailable"
-            reader = getattr(collector, "get_price_snapshot", None)
+            reader = getattr(collector, "get_price_snapshot", None) if allow_catalog else None
             if reader is not None:
                 try:
                     source_url, catalog = reader(entry.company_id)
@@ -739,7 +741,7 @@ class Manager:
                                 catalog_only=sum(not dated_ids[identity] for identity in proven.values()))
         return {**snapshot, "manualSourceAliases": {**snapshot.get("manualSourceAliases", {}), key: extra}}, coverage
 
-    def _reconcile_entry(self, entry, snapshot, previous, collector, confirmed, kind, ai_date=None):
+    def _reconcile_entry(self, entry, snapshot, previous, collector, confirmed, kind):
         key = entry_key(entry)
         rules = self.rules(entry.company_id)
         previous_rules = self.entry_snapshot(entry, previous)["roomRules"] if self.manual_rooms(entry) else rules
@@ -748,11 +750,11 @@ class Manager:
         pinned = self.pinned_aliases(entry)
         ledger_ids = {name: pin["itemKey"] for name, pin in pinned.items() if pin["itemKey"]}
         bindings.update(ledger_ids)
-        prior_bindings = bindings
         if not incomplete_catalog(snapshot):
             bindings = exact_bindings(entry.rooms, snapshot.get("roomCards", []), rules, bindings)
             bindings.update(ledger_ids)
-            self.data["room_bindings"][key] = bindings
+            if kind == "scan":
+                self.data["room_bindings"][key] = bindings
         peers = [e for e in self.store.entries()[0] if e.company_id == entry.company_id
                  and entry_key(e) != key and entry_key(e) not in self.store.meta["archived"]]
 
@@ -799,17 +801,14 @@ class Manager:
             return plan
 
         plan = inspect(snapshot)
-        first_patch = None
         verification = False
-        if (not incomplete_catalog(snapshot) and (plan["changed"] or plan["missing"] or plan["identity_changed"])
+        if (kind == "scan" and not incomplete_catalog(snapshot) and (plan["changed"] or plan["missing"] or plan["identity_changed"])
                 and entry.company_id not in confirmed):
             refresh = getattr(collector, "refresh_snapshot", None)
             if refresh and not self.stop.is_set():
                 self.log(f"{entry.sheet_title}: 변경 원인 재확인 중")
                 before = catalog_signature(snapshot)
                 first_stable = snapshot.get("listingStable") is True
-                if ai_date and not peers and not self.manual_rooms(entry):
-                    first_patch = verified_room_patch(entry, snapshot, plan, rules, prior_bindings, ai_date, inactive)
                 _, snapshot = refresh(entry.company_id)
                 verification = (first_stable and not incomplete_catalog(snapshot) and before == catalog_signature(snapshot)
                                 and snapshot.get("listingStable") is True)
@@ -818,53 +817,37 @@ class Manager:
         elif entry.company_id in confirmed:
             signature, verified = confirmed[entry.company_id]
             verification = verified and signature == catalog_signature(snapshot) and not incomplete_catalog(snapshot)
-        check_withdrawal = getattr(collector, "confirm_inventory_withdrawal", None)
-        if (kind == "collect" and verification and snapshot.get("occupancy_evidence") == "verified"
-                and plan["withdrawal_candidates"] and check_withdrawal and not self.stop.is_set()):
-            memo = confirmed.setdefault(("withdrawals", entry.company_id), {})
-            siblings = [item_key(card) for card in partition(snapshot, rules)["room"]]
-            for identity in plan["withdrawal_candidates"]:
-                if self.stop.is_set():
-                    break
-                if identity not in memo:
-                    try:
-                        memo[identity] = check_withdrawal(entry.company_id, identity, siblings)
-                    except Exception as exc:
-                        if access_blocked(exc):
-                            raise
-                        memo[identity] = None
-            plan = inspect(snapshot, memo)
         if self.stop.is_set():
             plan["changed"] = False
             verification = False
-        applied = False
-        if first_patch and verification and first_patch == verified_room_patch(entry, snapshot, plan, rules, prior_bindings, ai_date, inactive):
-            room_names = {item["before"]: item["after"] for item in first_patch["renamed"]}
-            old_prices = self.store.meta.get("unit_prices", {}).get(key, {})
-            edit = {"key": key, "rooms_only": True, "rooms": plan["rooms"],
-                    "unit_prices": {room_names.get(name, name): price for name, price in old_prices.items()}}
-            self.store.apply({"revision": self.store.entries()[1], "edits": [edit]}, _collection_locked=True,
-                             _inventory={key: plan["inactive"]} if first_patch["restored"] else {},
-                             _history_on_change_only=True)
-            self.data["room_bindings"][key] = plan["bindings"]
-            entry = next(e for e in self.store.entries()[0] if entry_key(e) == key)
-            self.job["ai_review"]["changes"][key] = first_patch
-            plan["summary"] += " / 원장 저장 후 객실별 재집계"
-            applied = True
-        if plan["changed"] and not applied:
+        if kind == "scan" and plan["changed"]:
             plan["summary"] += " / DB 수정 후보 · 점검에서 확인 후 저장 필요"
         if verification and plan["identity_changed"] and not plan["changed"]:
             self.data["room_bindings"][key] = plan["bindings"]
-        plan["applied"] = applied
-        plan["verified"] = verification
-        counts = self.job.setdefault("auto_changes", {"entries": 0, "renamed": 0, "added": 0, "excluded": 0})
-        counts["entries"] += int(applied)
-        if applied or (not plan["changed"] and (verification or not plan["identity_changed"])):
-            counts["renamed"] += len(plan["renamed"])
-        counts["added"] += len(plan["added"]) if applied else 0
-        counts["inactive"] = counts.get("inactive", 0) + (len(plan["inactive_new"]) if applied else 0)
-        counts["restored"] = counts.get("restored", 0) + (len(plan["restored"]) if applied else 0)
+        plan.update(applied=False, verified=verification)
+        self.job.setdefault("auto_changes", {"entries": 0, "renamed": 0, "added": 0, "excluded": 0,
+                                             "inactive": 0, "restored": 0})
         return entry, snapshot, plan
+
+    def _daily_review(self, entry, snapshot, revision):
+        """Describe dated evidence against the saved roster without planning an inventory edit."""
+        scoped = self.entry_snapshot(entry, snapshot)
+        groups = partition(scoped, scoped["roomRules"])
+        exclusions = [{k: card[k] for k in ("itemKey", "title", "reason")} for card in groups["excluded"]]
+        names = {normalize(room) for room in entry.rooms}
+        excluded_db = [item for item in exclusions if normalize(item["title"]) in names]
+        excluded_names = {normalize(item["title"]) for item in excluded_db}
+        split = any(peer.company_id == entry.company_id and peer.excel_row != entry.excel_row
+                    and entry_key(peer) not in self.store.meta["archived"] for peer in self.store.entries()[0])
+        proposal = {"key": entry_key(entry), "revision": revision, "checked_at": now(), "before": entry.rooms,
+                    "proposed": entry.rooms, "changed": False, "safe": False, "verified_change": False,
+                    "manual": self.manual_rooms(entry), "collection_review": False, "split": split,
+                    "added": [], "removed": [], "review": [], "excluded": exclusions,
+                    "parser_version": PARSER_VERSION}
+        changes = {"changed": False, "applied": False, "verified": False, "excluded_db": excluded_db,
+                   "rooms": [room for room in entry.rooms if normalize(room) not in excluded_names],
+                   "summary": "등록 객실 예약 상태 확인"}
+        return proposal, changes
 
     def _proposal(self, entry, snapshot, revision):
         source_snapshot = snapshot
@@ -944,32 +927,19 @@ class Manager:
         summary = {"pending": len(pending), "attempted": 0, "recovered": 0}
         self.job["auto_review"] = summary
         self.log(f"자동 재점검 시작 · 확인 필요 {len(pending)}개만 다시 확인")
-        # Resolve against the current DB; the first pass may have adjusted names
-        # or temporarily set aside a verified withdrawn unit.
         groups = {}
         source_retries = set()
-        deferred_prices = 0
         current = {entry_key(e): e for e in self.store.entries()[0]}
         for selected in entries:
             key = entry_key(selected)
             if key in pending and key in current and key not in self.store.meta["archived"]:
                 observation = self.data["results"].get(key, {})
-                missing_prices = [check for check in observation.get("room_checks", []) if check.get("price_amount") is None]
-                if (str(observation.get("status", "")).startswith("마감 객실 ") and missing_prices
-                        and observation.get("inventory_verified") is True and not observation.get("missing")
-                        and not pending_detail_reads(missing_prices)
-                        and all(check.get("price_issue") == "closed_hidden" for check in missing_prices)):
-                    deferred_prices += 1
-                    continue
                 entry = current[key]
                 groups.setdefault(entry.company_id, []).append(entry)
                 proposal = self.data["proposals"].get(key) or {}
                 if (not observation.get("matched") or proposal.get("error")
                         or pending_detail_reads(observation.get("room_checks", []), sale=bool(observation.get("raw_observation")))):
                     source_retries.add(entry.company_id)
-        if deferred_prices:
-            summary["deferred_pricing"] = deferred_prices
-            self.log(f"마감 상품 가격 미표시 {deferred_prices}항목 · 최초 조회 결과 보존, 같은 원본 자동 재조회 생략 · DB 금액 확인 필요")
         deadline = time.monotonic() + AUTO_REVIEW_SECONDS
         for index, company in enumerate(sorted(groups, key=lambda company: company not in source_retries)):
             if self.stop.is_set():
@@ -992,12 +962,16 @@ class Manager:
         selected_review = {key: review_pending[key] for entry in entries if (key := entry_key(entry)) in review_pending}
         resolved_reviews = {}
         attempted_keys = set()
+        preserved_proposals = {key for key, proposal in self.data["proposals"].items()
+                               if kind == "collect" and isinstance(proposal, dict) and proposal.get("changed")
+                               and (proposal.get("source_kind") == "scan" or proposal.get("verified_change") is True)}
         results = {}
         processed = {}
         review_snapshots = {}
-        previous_catalogs = copy.deepcopy(self.data["catalogs"])
-        confirmed, review_confirmed, reported_companies = {}, {}, set()
-        self.log(f"객실 변경 자동 판별 v{VERSION} · 객실명/비객실 구분 · 변경 업체만 1회 재확인")
+        previous_catalogs = {**self.data["dated_sources"], **self.data["catalogs"]}
+        confirmed, reported_companies = {}, set()
+        self.log(f"등록 객실의 선택 날짜 예약 상태 확인 v{VERSION}" if kind == "collect" else
+                 f"객실 변경 자동 판별 v{VERSION} · 변경 업체 재확인")
         if kind == "collect":
             if self.store.result.exists():
                 shutil.copy2(self.store.result, self.store.home / ("현황_수집전_" + self.job["id"] + ".xlsx"))
@@ -1007,6 +981,7 @@ class Manager:
                 wb.active.title = core.STATUS_SHEET_NAME
         try:
             with core.BrowserCollector(checkin, words, False, 25, self.log) as collector:
+                collector.status_only = kind == "collect"
                 configure = getattr(collector, "configure_stays", None)
                 if configure:
                     bindings = {}
@@ -1061,25 +1036,27 @@ class Manager:
                         else:
                             url, snapshot = collector.get_snapshot(e.company_id)
                         previous_proposal = self.data["proposals"].get(key, {})
-                        previous = previous_catalogs.get(e.company_id, {}).get("snapshot", {})
-                        e, snapshot, changes = self._reconcile_entry(
-                            e, snapshot, previous, collector, review_confirmed if reviewing else confirmed,
-                            "scan" if reviewing and key not in (reviews or set()) else kind,
-                            ai_date=checkin if "ai_review" in self.job and not reviewing else None)
-                        rev = self.store.entries()[1]
-                        snapshot, manual_source = self._manual_source_recheck(e, snapshot, collector)
+                        if kind == "collect":
+                            snapshot, manual_source = self._manual_source_recheck(e, snapshot, collector, allow_catalog=False)
+                            proposal, changes = self._daily_review(e, snapshot, rev)
+                        else:
+                            previous = previous_catalogs.get(e.company_id, {}).get("snapshot", {})
+                            e, snapshot, changes = self._reconcile_entry(e, snapshot, previous, collector, confirmed, kind)
+                            snapshot, manual_source = self._manual_source_recheck(e, snapshot, collector)
+                            proposal = self._proposal(e, snapshot, rev)
+                            proposal["source_kind"] = "scan"
                         if e.company_id not in reported_companies:
-                            self.job["auto_changes"]["excluded"] += len(partition(snapshot, self.rules(e.company_id))["excluded"])
+                            if kind == "scan":
+                                self.job["auto_changes"]["excluded"] += len(partition(snapshot, self.rules(e.company_id))["excluded"])
                             reported_companies.add(e.company_id)
                             for unit in snapshot.get("staySummary", []):
                                 self.log(f"{e.major} / {unit['title']}: 숙박상품 {unit['products']}개 → 실물 1개 · {unit['detail']}")
-                        proposal = self._proposal(e, snapshot, rev)
                         counted = e
                         rate_plans = {}
                         if (changes["excluded_db"] and not self.manual_rooms(e)
                                 and not proposal["split"] and not proposal["added"] and not proposal["review"]):
                             classified = partition(snapshot, self.rules(e.company_id))
-                            pairs = bound_rate_plans(e, snapshot, self.data["room_bindings"].get(key, {}), classified)
+                            pairs = bound_rate_plans(e, snapshot, self.catalog_bindings(e), classified)
                             physical = [room for room in e.rooms if room not in pairs]
                             if pairs and physical == changes["rooms"]:
                                 rate_plans = pairs
@@ -1089,7 +1066,7 @@ class Manager:
                                 proposal.update(proposed=e.rooms, changed=False, collection_review=False, removed=[],
                                                 source_missing=[], review_reason=changes["summary"])
                         proposal["diagnosis"] = changes
-                        if changes["changed"] and changes["rooms"] != e.rooms:
+                        if kind != "collect" and changes["changed"] and changes["rooms"] != e.rooms:
                             proposal.update(changed=True, before=e.rooms, proposed=changes["rooms"],
                                 added=[room for room in changes["rooms"] if room not in e.rooms],
                                 removed=[room for room in e.rooms if room not in changes["rooms"]],
@@ -1117,7 +1094,11 @@ class Manager:
                                 supplied = set(e.rooms)
                             snapshot, matches = enrich(snapshot, counted.rooms, matches, supplied,
                                                        self.data["results"].get(key, {}).get("room_checks", []))
+                        if kind == "collect":
+                            snapshot = {**snapshot, **core.status_snapshot(snapshot)}
                         result = core.analyze_entry_snapshot(counted, snapshot, words, "matched", url)
+                        if kind == "collect" and result.missing_rooms:
+                            changes["missing"] = list(result.missing_rooms)
                         if zone_reviews and snapshot.get("occupancy_evidence") == "verified":
                             result.status = f"구역 전체 대관 {len(zone_reviews)}건 · 실물 객실 수와 판매 일정 확인 필요"
                             result.occupancy_evidence = "unknown"
@@ -1213,48 +1194,44 @@ class Manager:
                             reservation_fact = confirmed_reservation_fact(room_checks, checkin, len(counted.rooms))
                         priced_rooms = sum(check["price_amount"] is not None for check in room_checks)
                         pricing_verified = bool(room_checks) and priced_rooms == len(counted.rooms)
-                        if kind == "collect" and result.status == "정상" and not pricing_verified:
-                            result.status = price_review_status(room_checks)
-                            result.occupancy_evidence = evidence = "unknown"
-                            proposal.update(collection_review=True, review_reason=result.status)
-                            ok = False
-                        counting_eligible = bool(ok and not catalog_failed and evidence == "verified" and pricing_verified)
-                        if ok and not counting_eligible and key in self.job.get("ai_review", {}).get("changes", {}):
-                            ok = False
-                            proposal.update(collection_review=True, review_reason="원장 수정 후 선택일 객실별 집계 재확인 필요")
-                        revenue = sum(check["price_amount"] for check in room_checks if check["reserved"]) if counting_eligible else None
+                        counting_eligible = bool(ok and not catalog_failed and evidence == "verified")
+                        revenue = None
+                        if counting_eligible:
+                            if result.reserved_count == 0:
+                                revenue = 0
+                            elif reservation_fact and (reservation_fact["reserved"], reservation_fact["total"]) == (
+                                    result.reserved_count, result.saved_total):
+                                revenue = reservation_fact["revenue"]
                         written = (wb is not None and (ok and not catalog_failed or closed and not conflict or evidence == "unknown")
-                                   and core.write_result_row(wb, result, checkin, reservation_fact=reservation_fact))
+                                   and core.write_result_row(wb, result, checkin, reservation_fact=reservation_fact,
+                                                             ledger_revenue=revenue))
                         history_changed = history_changed or written
-                        if written and result.status == "정상" and evidence not in {"closed", "unknown"}:
-                            ws = wb[e.sheet_title]
-                            for row in range(2, ws.max_row + 1):
-                                if core.same_day(ws.cell(row, 1).value, checkin):
-                                    ws.cell(row, 6).value = revenue
                         selected_sales = None
                         if (kind == "collect" and key not in self.store.meta["archived"]
                                 and e.company_id not in self.store.meta.get("held_companies", ())):
                             selected_sales = selected_day_sales(e.rooms, {"checkin_date": checkin.isoformat(), **snapshot},
-                                room_checks, checkin, company_id=e.company_id, rules=self.rules(e.company_id), allow_new=not group,
+                                room_checks, checkin, company_id=e.company_id, rules=self.rules(e.company_id), allow_new=False,
                                 excluded_ids=sibling_ids, excluded_names=sibling_names,
                                 excluded_new_ids=archived_ids, excluded_new_names=archived_names,
                                 catalog_prices=self.store.meta.get("catalog_prices", {}).get(key, {}))
                         checked_at = now()
                         with self.lock:
                             if not catalog_failed:
-                                self.data["catalogs"][e.company_id] = {"snapshot": {
+                                sources = self.data["dated_sources" if kind == "collect" else "catalogs"]
+                                sources[e.company_id] = {"snapshot": {
                                     "roomCards": snapshot["roomCards"], "strictRoomCards": True,
                                     "selectedSaleSource": snapshot.get("selectedSaleSource"),
                                     "listingStable": snapshot.get("listingStable"), "occupancy_evidence": snapshot.get("occupancy_evidence"),
                                     "checkin_date": checkin.isoformat() if snapshot.get("occupancy_evidence") == "verified" else None
                                 }, "checked_at": checked_at}
-                            self.data["proposals"][key] = proposal
+                            if key not in preserved_proposals:
+                                self.data["proposals"][key] = proposal
                             if kind == "collect":
                                 identity_inventory_verified = (snapshot.get("occupancy_evidence") == "verified" and snapshot.get("listingStable") is True
                                     and not catalog_failed and not proposal["changed"] and not proposal.get("review")
-                                    and not changes.get("review_count") and not conflict)
+                                    and not conflict)
                                 inventory_verified = identity_inventory_verified and not result.missing_count and not zone_reviews
-                                observation = {"status": result.status,
+                                observation = {"status": result.status, "price_basis": "ledger",
                                     "reserved": None if evidence in {"closed", "unknown"} else result.reserved_count,
                                     "matched": result.matched_count, "total": None if evidence in {"closed", "unknown"} else result.saved_total,
                                     "occupancy_evidence": evidence, "raw_observation": getattr(result, "raw_observation", None),
@@ -1289,7 +1266,7 @@ class Manager:
                                     else:
                                         resolved_reviews.pop(key, None)
                             if ok:
-                                review_outcomes[key] = "auto_handled"
+                                review_outcomes[key] = "needs_action" if key in preserved_proposals else "auto_handled"
                             elif zone_reviews and not catalog_failed:
                                 review_outcomes[key] = "needs_action"
                             elif (kind == "collect" and not catalog_failed and inventory_verified
@@ -1311,7 +1288,7 @@ class Manager:
                             ("연박 요금제 제외", rate_plans), ("대관 상품 제외", excluded_offers), ("대관 구성 보류", zone_reviews)) if items]
                         scope = f" (DB 등록 {len(e.rooms)}개, {', '.join(adjustments)})" if adjustments else ""
                         self.log(f"{label} {e.major} / {e.sheet_title}: 마감 {result.reserved_count}/{result.saved_total}, 매칭 {result.matched_count}/{len(counted.rooms)}{scope} · {result.status}")
-                        if changes["summary"] != "객실 구성 동일":
+                        if changes["summary"] not in {"객실 구성 동일", "등록 객실 예약 상태 확인"}:
                             self.log(f"{e.sheet_title}: {changes['summary']}")
                     except Exception as exc:
                         resolved_reviews.pop(key, None)
@@ -1325,19 +1302,20 @@ class Manager:
                             processed[key] = False
                             self._set_collection_counts(processed)
                             review_outcomes[key] = "collection_failed"
-                            self.data["proposals"][key] = self._unconfirmed_proposal(
-                                e, rev, self.data["proposals"].get(key, {}), str(exc), changed=True)
-                            self._manual_review_fields(e, self.data["proposals"][key], e.rooms)
+                            if key not in preserved_proposals:
+                                self.data["proposals"][key] = self._unconfirmed_proposal(
+                                    e, rev, self.data["proposals"].get(key, {}), str(exc), changed=True)
+                                self._manual_review_fields(e, self.data["proposals"][key], e.rooms)
 
                             if kind == "collect":
                                 failed = core.EntryResult(e, 0, 0, len(e.rooms), 0, len(e.rooms), "오류: " + str(exc),
                                     "", [], list(e.rooms), [], occupancy_evidence="unknown")
-                                marker_written = core.write_result_row(wb, failed, checkin)
+                                marker_written = core.write_result_row(wb, failed, checkin, ledger_revenue=None)
                                 history_changed = history_changed or marker_written
                                 results[key] = failed
                                 failed_checks = self._room_checks(e, [None] * len(e.rooms), failed)
                                 failed_priced = sum(check["price_amount"] is not None for check in failed_checks)
-                                observation = {"status": failed.status, "reserved": None, "total": None,
+                                observation = {"status": failed.status, "price_basis": "ledger", "reserved": None, "total": None,
                                     "occupancy_evidence": "unknown", "matched": 0, "missing": len(e.rooms), "db_count": len(e.rooms),
                                     "inventory_verified": False, "collection_review": self.manual_rooms(e),
                                     "room_checks": failed_checks, "selected_day_sales": None,
@@ -1375,9 +1353,7 @@ class Manager:
                 # A completed attempt is different from a successful match. Keep errors visible,
                 # but never ask the user to save the same DB edit again.
                 self.store.meta["changed"] = [k for k in self.store.meta["changed"] if k not in attempted_keys]
-                entries, revision = self.store.entries()
-                for key in attempted_keys:
-                    self.data["proposals"][key]["revision"] = revision
+                entries, _ = self.store.entries()
                 if results and kind == "collect":
                     core.write_run_log(self.store.backup / ("booking_run_" + self.job["id"] + ".csv"), list(results.values()))
                 completed_reviews = {
@@ -1475,9 +1451,6 @@ class Manager:
 
     def _record_observation(self, key, observation):
         old = self.data["results"].get(key, {})
-        proofs = self.data["catalog_evidence"].setdefault(key, {})
-        merge_catalog_proofs(proofs, dated_bindings(old))
-        merge_catalog_proofs(proofs, dated_bindings(observation))
         days = self.data["history_reviews"].get(key, {})
         # Keep a prior day's failed or pending check when the current result moves
         # on. A verified retry may clear only the same entry and check-in date.
@@ -1527,18 +1500,10 @@ class Manager:
         for room, card in zip(entry.rooms, cards):
             missing_proof = (missing_details or {}).get(room, {}) if not card else {}
             matched = bool(card and room not in missing and not grouped_room_inventory(room))
-            price_check = nightly_price_check(card, confirmed_room=True) if card and matched else {"amount": None, "issue": "source"}
-            quote = missing_proof.get("detail_price")
-            if missing_proof.get("identity_item_key") and type(quote) is int and quote > 0:
-                price_check = {"amount": quote, "issue": None}
-            observed_amount = price_check["amount"]
             amount = overrides.get(room, default)
             source = "manual" if amount is not None else None
-            if amount is None:
-                amount = observed_amount
-                source = "selected_date" if amount is not None else None
             known_state = matched and result.occupancy_evidence == "verified"
-            price_issue = price_check["issue"] if amount is None else None
+            price_issue = None if amount is not None else "ledger"
             issue = "개별 객실 수 확인 필요" if grouped_room_inventory(room) else (
                 "예약 원본 미확인" if not matched else PRICE_ISSUE_LABELS.get(price_issue, "객실 금액 미확인") if amount is None else "")
             issue = missing_proof.get("issue") or issue
@@ -1556,17 +1521,15 @@ class Manager:
             if detail.get("detailAvailability") == "restricted" and matched:
                 availability = "unavailable"
             checks.append({"room": room, "matched": matched, "reserved": room in reserved if known_state else None,
-                           "price_amount": amount, "observed_price_amount": observed_amount, "price_source": source, "issue": issue,
-                           "price_issue": price_issue, "observed_price_issue": price_check["issue"], "source_url": source_url,
+                           "price_amount": amount, "price_source": source, "issue": issue,
+                           "price_issue": price_issue, "source_url": source_url,
                            "availability_state": availability, "sale_confirmed": sale_confirmed,
                            "sale_basis": "booking_closed" if closed_label else "explicit_sale" if sale_confirmed else None,
                            "source_status_labels": detail.get("statusLabels") or [],
                            "detail_check": detail.get("detailCheck") or missing_proof.get("detail_check"),
                            "detail_only_source": bool(matched and detail.get("detailOnlySource") or missing_proof.get("identity_only")),
                            "detail_availability": detail.get("detailAvailability"),
-                           "detail_status_labels": detail.get("detailStatusLabels", []),
-                           "observed_price_origin": ("detail" if observed_amount == detail.get("detailPriceAmount") or missing_proof.get("identity_item_key")
-                                                     else "listing") if observed_amount is not None else None})
+                           "detail_status_labels": detail.get("detailStatusLabels", [])})
         return checks
 
     @staticmethod
@@ -1587,30 +1550,22 @@ class Manager:
         for merged in list(ws.merged_cells.ranges):
             ws.unmerge_cells(str(merged))
         ws.delete_rows(1, ws.max_row)
-        ws.append(["업체번호", "대분류", "중분류", "체크인", "마감 객실", "매칭 객실", "DB 객실", "마감률", "입력 금액", "추정 매출", "수집 상태", "확인 시각"])
-        entries = self.store.entries()[0]
-        overlapping = set().union(*overlapping_rooms(entries, self.store.meta["archived"]).values())
-        for entry in entries:
-            key = entry_key(entry)
-            if key in self.store.meta["archived"]:
+        ws.append(["업체번호", "대분류", "중분류", "체크인", "마감 객실", "예약 상태 확인 객실", "DB 객실", "마감률", "입력 금액", "추정 매출", "수집 상태", "확인 시각"])
+        day = checkin.isoformat()
+        for entry in self.state(histories={})["entries"]:
+            if entry["archived"]:
                 continue
-            result = self.data["results"].get(key, {})
+            result = entry.get("result") or {}
             status = result.get("status", "미수집")
-            current = result.get("date") == checkin.isoformat() and result.get("fingerprint") == fingerprint(entry)
-            if entry.excel_row in overlapping:
-                status = "분류 간 객실 중복: 객실 배정 확인 필요"
-            elif result and not current:
+            if result and result.get("date") != day:
                 status = "이전 기록 / 재수집 필요"
-            pending = key in self.store.meta.get("review_recollection_pending", {})
-            valid = (current and status == "정상" and not pending and not result.get("superseded")
-                     and result.get("counting_eligible") is True and result.get("pricing_verified") is True
-                     and valid_counts(result) and result["total"] == expected_room_count(entry.rooms, result))
-            amount = exact_price(entry.price)
-            total = result.get("total")
-            reserved = result.get("reserved")
-            ws.append([entry.company_id, entry.major, entry.sheet_title, result.get("date", ""), reserved,
-                result.get("matched"), len(entry.rooms), reserved / total if valid and total else None,
-                amount if amount is not None else entry.price, result.get("revenue") if valid else None,
+            sales = observed_day_sales(entry, day)
+            reserved = sales["reserved"] if sales else None
+            total = sales["total"] if sales else None
+            manual = (entry.get("price_policy") or {}).get("mode") == "manual"
+            ws.append([entry["company_id"], entry["major"], entry["sheet_title"], result.get("date", ""), reserved,
+                total, len(entry["rooms"]), reserved / total if total else None,
+                exact_price(entry["price"]) if manual else None, sales["revenue"] if sales else None,
                 status, result.get("checked_at", "")])
         for cell in ws[1]:
             cell.fill = PatternFill("solid", fgColor="13734D")
@@ -1658,6 +1613,38 @@ class Manager:
                     self.job["normal" if verified["verified"] else "issues"] += 1
                 self.log(verified["name"] + ": " + verified["status"])
                 self.persist()
+
+    def _accept_verified_renames(self, old, new, revision):
+        key = entry_key(old)
+        proposal = self.data["proposals"].get(key) or {}
+        diagnosis = proposal.get("diagnosis") or {}
+        if (proposal.get("revision") != revision or proposal.get("parser_version") != PARSER_VERSION
+                or proposal.get("verified_change") is not True or diagnosis.get("verified") is not True
+                or proposal.get("before") != old.rooms or proposal.get("proposed") != new.rooms):
+            return
+        catalog = (self.data["catalogs"].get(old.company_id) or {}).get("snapshot") or {}
+        if catalog.get("listingStable") is not True:
+            return
+        bindings = self.data["room_bindings"].get(key, {})
+        ledger = self.data["catalog_unit_bindings"].get(key, {})
+        old_names, new_names = set(map(normalize, old.rooms)), set(map(normalize, new.rooms))
+        products = {normalize(card["title"]): item_key(card) for card in partition(catalog, self.rules(old.company_id))["room"]}
+        counts = Counter(item_key(card) for card in catalog.get("roomCards", []))
+        titles = Counter(normalize(card.get("title")) for card in catalog.get("roomCards", []))
+        captures = self.capture_aliases(new)
+        for rename in diagnosis.get("renamed") or []:
+            if not isinstance(rename, dict) or not all(isinstance(rename.get(k), str) for k in ("before", "after", "itemKey")):
+                continue
+            before, after, identity = normalize(rename["before"]), normalize(rename["after"]), rename["itemKey"]
+            if (before not in old_names - new_names or after not in new_names - old_names or rename.get("basis")
+                    or bindings.get(before) != identity or products.get(after) != identity
+                    or titles[after] != 1 or counts[identity] != 1
+                    or after in captures and captures[after]["itemKey"] != identity
+                    or bindings.get(after, identity) != identity):
+                continue
+            bindings[after] = bindings.pop(before)
+            if before in ledger and ledger[before].get("item_key") == identity and after not in ledger:
+                ledger[after] = ledger.pop(before)
 
     def apply(self, payload, *, room_rules=None, archive_keys=(), capture_names=None, _desk_batch=False):
         with self.lock:
@@ -1716,7 +1703,12 @@ class Manager:
                         checks = previous.get("room_checks", [])
                         overrides = before_unit_prices.get(key, {})
                         new_amount = exact_price(value)
-                        revenue = sum(overrides.get(c["room"], new_amount) for c in checks if c["reserved"]) if new_amount is not None and checks else None
+                        booked = [c for c in checks if c["reserved"]]
+                        fact = previous.get("reservation_fact") or {}
+                        verified = previous.get("price_basis") != "ledger" or not booked or (
+                            fact.get("reserved"), fact.get("total")) == (previous.get("reserved"), previous.get("total"))
+                        revenue = (sum(overrides.get(c["room"], new_amount) for c in booked)
+                                   if new_amount is not None and checks and verified else None)
                         price_rows[key] = {**previous, "_price_revenue": revenue}
             result = self.store.apply(payload, room_rules=room_rules, archive_keys=archive_keys,
                                       _price_policy=price_policy, _price_rows=price_rows, _review_edit_keys=review_keys,
@@ -1731,6 +1723,8 @@ class Manager:
                 old_key = edit.get("key")
                 old = before_entries.get(old_key)
                 new = after_entries[new_key]
+                if old_key in review_keys and old_key == new_key and old and old.rooms != new.rooms:
+                    self._accept_verified_renames(old, new, payload["revision"])
                 if old and old.company_id == new.company_id and old_key in catalog_units:
                     names = set(map(normalize, new.rooms))
                     captures = self.capture_aliases(new)
@@ -1776,7 +1770,12 @@ class Manager:
                         for check in previous.get("room_checks", []):
                             check.update(price_amount=overrides.get(check["room"], default), price_source="manual")
                         previous["pricing_verified"] = all(c["price_amount"] is not None for c in previous.get("room_checks", []))
-                        previous["revenue"] = sum(c["price_amount"] for c in previous.get("room_checks", []) if c["reserved"]) if previous["pricing_verified"] else None
+                        if old_key in price_rows:
+                            previous["revenue"] = price_rows[old_key]["_price_revenue"]
+                            if previous.get("reservation_fact") and previous.get("price_basis") == "ledger":
+                                previous["reservation_fact"]["revenue"] = previous["revenue"]
+                        else:
+                            previous["revenue"] = None
                 old_prices = before_unit_prices.get(old_key, {})
                 prices_changed = self.store.meta.get("unit_prices", {}).get(new_key, {}) != old_prices
                 if prices_changed:
@@ -1864,7 +1863,7 @@ class Manager:
         if not entry or revision != payload.get("revision"):
             raise ValueError("확인 중 DB가 변경되었습니다. 최신 변경 목록을 다시 열어 주세요.")
         company = entry.company_id
-        catalog = self.data["catalogs"].get(company)
+        catalog = self.data["catalogs"].get(company) or self.data["dated_sources"].get(company)
         if not catalog or catalog.get("checked_at") != payload.get("items_checked_at"):
             raise ValueError("수집된 상품 목록이 바뀌었습니다. 최신 변경 목록을 다시 확인해 주세요.")
         if payload.get("rules_revision") != self.rules_revision(company):
@@ -1950,7 +1949,7 @@ class Manager:
                 company = entry.company_id
                 if payload.get("rules_revision") != self.rules_revision(company):
                     raise ValueError("상품 판별 기준이 변경되었습니다. 다시 열어 주세요.")
-                catalog = self.data["catalogs"].get(company)
+                catalog = self.data["catalogs"].get(company) or self.data["dated_sources"].get(company)
                 if not catalog:
                     raise ValueError("선택 업체의 객실명 점검을 먼저 실행해 주세요.")
                 cards = {item_key(c): c for c in catalog["snapshot"]["roomCards"]}

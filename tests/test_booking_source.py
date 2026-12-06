@@ -118,7 +118,7 @@ class BookingSource(unittest.TestCase):
 
         class IdentityCollector(core.BrowserCollector):
             def __enter__(self):
-                self._detail_reader.read = lambda *args: {
+                self._detail_reader.read = lambda *args, **kwargs: {
                     key: {"detailCheck": "verified", "detailOvernightUnit": True,
                           "detailStatusLabels": ["매진"], "detailPriceAmount": 99000},
                     other: {"detailCheck": "unverified"}}
@@ -149,14 +149,15 @@ class BookingSource(unittest.TestCase):
             check, failed = result["room_checks"]
             self.assertEqual(check["identity_item_key"], key)
             self.assertTrue(check["detail_only_source"])
-            self.assertEqual((check["availability_state"], check["reserved"], check["observed_price_amount"]),
-                             ("unknown", None, None))
+            self.assertEqual((check["availability_state"], check["reserved"]), ("unknown", None))
+            self.assertNotIn("observed_price_amount", check)
             self.assertIsNone(failed["identity_item_key"])
             sales = result["selected_day_sales"]
             self.assertEqual((sales["registered"], sales["reserved"], sales["total"], sales["revenue"]),
-                             (2, 1, 1, 99000))
+                             (2, 1, 1, None))
             sold, = sales["rooms"]
-            self.assertEqual((sold["room"], sold["item_key"], sold["observed_price_origin"]), (first, key, "detail"))
+            self.assertEqual((sold["room"], sold["item_key"]), (first, key))
+            self.assertNotIn("observed_price_origin", sold)
 
     def test_all_new_units_require_independent_owner_listing_and_one_section(self):
         from booking_selected_sales import selected_day_sales

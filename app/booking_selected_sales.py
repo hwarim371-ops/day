@@ -4,7 +4,7 @@ from collections import Counter
 from datetime import date
 
 from booking_catalog_source import RATE_PLAN_TITLE, TYPE, individually_named
-from booking_pricing import apply_catalog_rates, nightly_price_check
+from booking_pricing import apply_catalog_rates, ledger_rate
 from booking_schedule import is_whole_zone
 from room_classifier import grouped_room_inventory, item_key, normalize, partition
 from room_stays import (BOOKING_ITEM, BOOKING_CLOSED_LABELS, CONFIRMED_SALE_LABELS, DETAIL_NON_OPERATING,
@@ -61,10 +61,6 @@ def _state(card, check, day):
     return None
 
 
-def _amount(value):
-    return value if type(value) is int and 0 < value <= 100_000_000 else None
-
-
 def _unit_row(card, check, day, catalog_prices):
     identity = item_key(card)
     if not dated_item_url(card.get("itemUrl"), identity, day) or not individual_unit(card, bool(check)):
@@ -72,20 +68,16 @@ def _unit_row(card, check, day, catalog_prices):
     state = _state(card, check, day)
     if not state:
         return None
-    price_check = nightly_price_check(card, confirmed_room=True)
-    observed = _amount(price_check["amount"])
-    origin = ("detail" if observed == card.get("detailPriceAmount") else "listing") if observed else None
-    manual = _amount(check.get("price_amount")) if check.get("price_source") == "manual" else None
+    manual = ledger_rate(check) if check.get("price_source") == "manual" else None
     price = {"matched": True, "identity_item_key": identity, "source_url": card["itemUrl"],
-             "price_amount": manual or observed, "price_source": "manual" if manual else "selected_date" if observed else None}
-    records = catalog_prices or {}
-    if identity not in records and isinstance(check.get("catalog_price"), dict):
-        records = {identity: check["catalog_price"]}
+             "price_amount": manual, "price_source": "manual" if manual else None}
+    records = catalog_prices
+    if records is None:
+        records = {identity: check.get("catalog_price")}
     apply_catalog_rates([price], records, day)
     return {"room": check.get("room") or card["title"], "item_key": identity, "source_url": card["itemUrl"],
             "registered": bool(check), "availability_state": state, "sale_confirmed": state == "closed",
-            "price_amount": price["price_amount"], "price_source": price["price_source"],
-            "observed_price_amount": observed, "observed_price_origin": origin, "observed_price_issue": price_check["issue"]}
+            "price_amount": price["price_amount"], "price_source": price["price_source"]}
 
 
 def selected_day_sales(rooms, snapshot, checks, day, *, rules=None, allow_new=True, excluded_ids=(),
@@ -171,7 +163,7 @@ def summarize_selected_rooms(rows, day, registered):
     if not rows:
         return None
     booked = [row for row in rows if row["sale_confirmed"]]
-    prices = [row["price_amount"] for row in booked if row["price_amount"] is not None]
-    return {"date": day, "registered": registered, "total": len(rows), "reserved": len(booked),
+    prices = [amount for row in booked if (amount := ledger_rate(row)) is not None]
+    return {"date": day, "price_basis": "ledger", "registered": registered, "total": len(rows), "reserved": len(booked),
             "available": len(rows) - len(booked), "added": sum(not row["registered"] for row in rows),
             "priced_reserved": len(prices), "revenue": sum(prices) if len(prices) == len(booked) else None, "rooms": rows}

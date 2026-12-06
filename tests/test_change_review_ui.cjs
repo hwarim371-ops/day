@@ -4,7 +4,7 @@ const vm = require('node:vm');
 const app = fs.readFileSync('app/web/app.js','utf8');
 const ctx = vm.createContext({URL,$: () => ({value:'2026-12-02'}), data:{revision:'rev',parser_version:'verified'},
   pendingReview:null,kinds:{collect:'예약현황 수집'},reviewDrafts:new Map()});
-for (const [start,end] of [['function normal(', 'function badge('], ['function reviewEntries(', 'function visibleReviews('],
+for (const [start,end] of [['function normal(', 'function badge('], ['function ledgerUnitPrice(', 'function ledgerSummaryRevenue('], ['function reviewEntries(', 'function visibleReviews('],
     ['function jobTitle(', 'function renderJobs('], ['function reviewInventory(', 'function openReviewEditor(']]) {
   vm.runInContext(app.slice(app.indexOf(start),app.indexOf(end,app.indexOf(start))),ctx);
 }
@@ -51,6 +51,7 @@ for(const change of [{changed:true},{review_recollection_pending:true},{result:{
 const completed = {state:'issues',kind:'collect',scheduled_date:'2026-12-02',retry_count:1,
   change_review:{pending:7,auto_handled:3,needs_action:2,collection_failed:2,new:1}};
 assert.equal(ctx.jobTitle(completed),'22시 예약 수집 · 시작 재시도');
+assert.match(ctx.changeReviewText({...completed,change_review_requested:false,change_review:null}),/등록 사이트의 당일 예약 상태 수집/);
 assert.equal(ctx.jobTitle({kind:'collect'}),'예약현황 수집');
 const publishedAi = {...completed, ai_review: {total:3, processed:2, normal:1, needs_review:1,
   unprocessed:1, changed_entries:2, verified_after_fix:1}};

@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 from booking_selected_sales import selected_day_sales
+from booking_pricing import pending_detail_reads
 from test_booking_schedule import OFFER, card, listing
 
 
@@ -31,15 +32,35 @@ def sales(cards, checks, rooms=None, **options):
 
 
 class SelectedDaySalesTests(unittest.TestCase):
-    def test_dated_partial_units_exclude_buyout_but_keep_manual_booking_estimate_and_source_quote(self):
+    def test_dated_partial_units_exclude_buyout_and_use_only_the_saved_rate(self):
         names = ["너른. B5", "너른. B6", "길쭉. [STAY & CAMP]", "널찍. [STAY & CAMP]",
                  "품은. C [프라이빗 단독 구역]", "우뚝. D [프라이빗 단독 구역]", OFFER]
         cards = [source(n, i, booked=i == 4, price=40000 if i != 4 else 0) for i, n in enumerate(names)]
         checks = [receipt(c, manual=50000 if i == 4 else 60000) for i, c in enumerate(cards)]
         f = sales(cards, checks)
         self.assertEqual((f["registered"], f["reserved"], f["available"], f["total"], f["revenue"]), (7, 1, 5, 6, 50000))
-        self.assertEqual((f["rooms"][0]["price_amount"], f["rooms"][0]["observed_price_amount"]), (60000, 40000))
-        self.assertIsNone(f["rooms"][4]["observed_price_amount"])
+        self.assertEqual((f["price_basis"], f["rooms"][0]["price_amount"]), ("ledger", 60000))
+        self.assertTrue(all(not any(k.startswith("observed_price") for k in room) for room in f["rooms"]))
+
+    def test_daily_quote_cannot_become_unit_rate_or_revenue(self):
+        c = source("A구역 사이트 1", 1, booked=True, price=80000, detailPriceAmount=90000)
+        check = {**receipt(c), "price_amount": 80000, "price_source": "selected_date"}
+        key = c["itemKey"]
+        record = {"amount": 70000, "min_amount": 60000, "max_amount": 70000, "title": c["title"],
+                  "basis": "catalog_high", "source_url": "https://m.booking.naver.com/booking/3/bizes/123",
+                  "checked_at": "2026-12-06T01:00:00+09:00"}
+        for current, expected in [({}, None), ({key: record}, 70000)]:
+            f = sales([c], [{**check, "catalog_price": record}], catalog_prices=current)
+            self.assertEqual((f["total"], f["reserved"], f["revenue"]), (1, 1, expected))
+            self.assertEqual(f["rooms"][0]["price_amount"], expected)
+            self.assertNotIn("observed_price_amount", f["rooms"][0])
+
+    def test_missing_ledger_rate_does_not_request_another_reservation_detail_read(self):
+        observed = {"matched": True, "detail_check": "deferred", "price_issue": "ledger",
+                    "availability_state": "available", "sale_confirmed": False}
+        self.assertEqual(pending_detail_reads([observed, {**observed, "availability_state": "closed",
+                                                         "sale_confirmed": True}], sale=True), 0)
+        self.assertEqual(pending_detail_reads([{**observed, "availability_state": "unknown"}], sale=True), 1)
 
     def test_unique_dated_new_pitches_count_without_writing_registration_or_manufacturing_rates(self):
         cards = [source(f"*D구역/호수뷰 {i}*데크/차박X", i, booked=True) for i in range(1, 21)]

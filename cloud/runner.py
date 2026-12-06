@@ -203,7 +203,7 @@ def backfill_catalogs(bridge, manager, claim):
     as_of = claim.get("catalog_history_as_of")
     job = claim["job"]
     if (not isinstance(as_of, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", as_of)
-            or job["kind"] != "collect" or job["payload"].get("all") is not True):
+            or job["kind"] != "catalog" or job["payload"].get("all") is not True):
         return
     record = manager.data.setdefault("weekly_catalog_backfill_v1", {"completed": []})
     if record.get("attempted_on") == as_of or len(record["completed"]) == 3:
@@ -232,6 +232,17 @@ def backfill_catalogs(bridge, manager, claim):
     manager.persist()
 
 
+def master_signature(manager):
+    """Fingerprint the room and price master separately from booking results and their queue."""
+    metadata = {key: value for key, value in manager.store.meta.items()
+                if key not in {"changed", "review_recollection_pending"} and value not in ({}, [])}
+    ledger_fields = ("room_bindings", "catalog_unit_bindings", "catalog_reviews", "catalogs",
+                     "catalog_evidence", "catalog_group_evidence", "weekly_catalog_backfill_v1")
+    ledgers = {key: manager.data.get(key) or {} for key in ledger_fields}
+    canonical = json.dumps([metadata, ledgers], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return digest(manager.store.db.read_bytes()), digest(canonical.encode("utf-8"))
+
+
 def run(bridge):
     from booking_manager import Manager
     try:
@@ -253,6 +264,7 @@ def run(bridge):
         with tempfile.TemporaryDirectory(prefix="camping-job-") as temp:
             published_state = unpack(base64.b64decode(claim["bundle"], validate=True), temp, claim["sha256"])
             manager = Manager(temp)
+            master_before = master_signature(manager) if claim["job"]["kind"] == "collect" else None
             # Persist the no-retry boundary before any browser or DB operation.
             if bridge.call("progress", progress={"state": "running", "message": "작업 시작 확인 · 수집 준비 중"})["stopRequested"]:
                 raise RuntimeError("Job stopped before execution")
@@ -261,6 +273,8 @@ def run(bridge):
             response, progress = execute(bridge, manager, claim["job"], published_state)
             bridge.call("progress", progress={**progress, "message": "Google Drive에 결과 저장 중"})
             bundle = pack(manager)
+            if master_before is not None and master_signature(manager) != master_before:
+                raise RuntimeError("예약 수집 중 객실·단가 원장 변경이 감지되어 결과 저장을 중단했습니다.")
             result = bridge.call("commit", bundle=base64.b64encode(bundle).decode(), sha256=digest(bundle), response=response, progress=progress)
             if not result.get("saved"):
                 raise RuntimeError("Drive did not confirm the saved snapshot")

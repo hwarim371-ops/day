@@ -7,7 +7,7 @@ from openpyxl.comments import Comment
 
 from booking_business import observed_day_sales, unique_dated_entries, valid_day
 from booking_detail import dated_item_url
-from booking_pricing import PRICE_SOURCE_LABELS
+from booking_pricing import PRICE_SOURCE_LABELS, ledger_rate
 from company_report import _append, _sheet
 from room_classifier import grouped_room_inventory, normalize
 from room_stays import unit_title
@@ -90,8 +90,8 @@ def observed_product(entry, name, result, checks, day, parser_version, has_histo
     if type(price) is int and price > 0:
         product.price = price
         product.origin = {"detail": "상세", "listing": "목록"}.get(check.get("observed_price_origin"), "날짜 지정 원본")
-    rate = check.get("price_amount")
-    if type(rate) is int and rate > 0 and check.get("price_source") in PRICE_SOURCE_LABELS:
+    rate = ledger_rate(check)
+    if rate is not None:
         product.unit_rate = rate
         product.unit_basis = PRICE_SOURCE_LABELS[check["price_source"]]
     if check.get("matched") is True:
@@ -151,15 +151,14 @@ def add_confirmed_daily_report(wb, entries, day, protected=()):
             if label not in company_labels:
                 company_labels.append(label)
             booked = room["availability_state"] == "closed" and room["sale_confirmed"] is True
-            price = room.get("price_amount")
-            if type(price) is not int or price <= 0:
-                price = None
+            price = ledger_rate(room)
             sold += booked
             if booked and price is not None:
                 priced += 1
                 amount += price
             _append(detail, [day, company, branch, entry["sheet_title"], room["room"],
-                             "예약 완료" if booked else "예약 가능", price, PRICE_SOURCE_LABELS.get(room.get("price_source")),
+                             "예약 완료" if booked else "예약 가능", price,
+                             PRICE_SOURCE_LABELS[room["price_source"]] if price is not None else None,
                              price if booked else 0, entry["result"]["checked_at"], "원본 열기",
                              "등록" if room["registered"] else "당일 발견"], (), (7, 9))
             link = detail.cell(detail.max_row, 11)

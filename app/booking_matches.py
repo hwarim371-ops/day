@@ -5,6 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from booking_business import expected_room_count, valid_day
 from booking_detail import dated_item_url
+from booking_pricing import ledger_rate
 from room_classifier import item_key, normalize, partition
 from room_stays import BOOKING_ITEM
 
@@ -51,11 +52,11 @@ def confirmed_reservation_fact(checks, day, expected):
         seen.add(key)
         availability = check.get("availability_state")
         if availability == "closed" and check.get("sale_confirmed") is True:
-            sold_prices.append(check.get("price_amount"))
+            sold_prices.append(ledger_rate(check))
         elif availability != "available" or check.get("sale_confirmed") is True:
             return None
-    amount = sum(sold_prices) if all(type(p) is int and p > 0 for p in sold_prices) else None
-    return {"reserved": len(sold_prices), "total": expected, "revenue": amount}
+    amount = sum(sold_prices) if all(price is not None for price in sold_prices) else None
+    return {"reserved": len(sold_prices), "total": expected, "revenue": amount, "price_basis": "ledger"}
 
 
 def annotate_room_matches(entries):

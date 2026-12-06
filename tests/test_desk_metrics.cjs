@@ -18,7 +18,8 @@ function make(company, states) {
     const path = '/booking/3/bizes/' + company + '/items/' + (seq * 100 + i);
     return {room:key + '-' + i, matched:true, source_url:'https://m.booking.naver.com' + path +
       '?startDate=2026-12-05&endDate=2026-12-06', identity_item_key:'product:' + path,
-      availability_state:state === 'sold' ? 'closed' : state, sale_confirmed:state === 'sold'};
+      availability_state:state === 'sold' ? 'closed' : state, sale_confirmed:state === 'sold',
+      price_source:'manual',price_amount:150000};
   });
   const sold = states.filter(s => s === 'sold').length;
   return {key, company_id:company, major:'지역', sheet_title:'캠핑 ' + key, rooms:checks.map(c => c.room),
@@ -48,7 +49,7 @@ test('missing category leaves other verified sites in the denominator, price doe
   let result = metrics([a,b,c]);
   assert.equal(result.groups[0].reservationRate,1/3);
   assert.equal(result.groups[0].occupancyRate,1/3);
-  assert.equal(result.groups[0].revenue,null);
+  assert.equal(result.groups[0].revenue,150000);
   assert.equal(result.totals.occupancyRate,.25); assert.equal(result.totals.occupancyCompanies,2);
   b.result.room_checks[0].availability_state = 'unknown';
   result = metrics([a,b,c]);
@@ -109,7 +110,7 @@ test('selected-night history uses the latest saved outcome; no fallback over a f
   const good = {date:prior, reserved:1, total:3, revenue:175000, occupancy_evidence:'verified'};
   let result = metrics([a], prior, {historyByKey:{[a.key]:[good]}});
   assert.equal(result.totals.occupancyRate,1/3);
-  assert.equal(result.totals.revenue,175000);
+  assert.equal(result.totals.revenue,null);
   assert.equal(result.totals.reservationRate,null);
   const proven = {...good,raw_observation:{total:3,closed:1,confirmed_sold:1}};
   assert.equal(metrics([a],prior,{historyByKey:{[a.key]:[proven]}}).totals.reservationRate,1/3);
@@ -124,6 +125,7 @@ test('selected-night history uses the latest saved outcome; no fallback over a f
 test("complete dated booking counts do not depend on the rate or origin of an estimated sale", () => {
   const e = make("75", ["sold", "available","sold","sold","sold","sold","sold","sold"]);
   Object.assign(e.result,{status:"객실별 금액 검증 필요",revenue:null,pricing_verified:false,counting_eligible:false});
+  e.result.room_checks[0].price_source="selected_date";
   const totals = metrics([e]).totals;
   assert.equal(totals.reservationRate,.875);
   assert.equal(totals.occupancyRate,.875);
@@ -138,7 +140,8 @@ test("historical sales evidence survives missing rates without carrying prices f
   const get = () => metrics([e],prior,{historyByKey:{[e.key]:[row]}}).totals;
   assert.equal(get().reservationRate,.875); assert.equal(get().occupancyRate,.875);
   assert.equal(get().revenue,null);
-  row.reservation_fact.revenue=136000; assert.equal(get().revenue,136000);
+  row.reservation_fact.revenue=136000; assert.equal(get().revenue,null);
+  row.reservation_fact.price_basis="ledger"; assert.equal(get().revenue,136000);
   row.review_recollection_pending=true; assert.equal(get().reservationRate,null);
   delete row.review_recollection_pending;
   row.reservation_fact.reserved=9; assert.equal(get().reservationRate,null);
@@ -147,6 +150,7 @@ test("historical sales evidence survives missing rates without carrying prices f
 test("a complete category clears a price-only hold while partial inventory, a competing source or pending changes still need review", () => {
   const e = make("31",["sold","available"]);
   e.review_reason_type="pricing"; e.result.pricing_verified=false; e.result.counting_eligible=false;
+  e.result.room_checks[0].price_amount=null;
   const c=metrics([e]).groups[0].categories[0];
   assert.equal(c.revenue,null); assert.equal(ctx.deskReservationClearsReview(e,c,day),true);
   for (const entry of [{...e,review_reason_type:"inventory"}, {...e,proposal:{changed:true}},
@@ -168,7 +172,7 @@ test("업체 예약 확인은 전 분류의 예약 근거가 있을 때만 완�
     dirty:() => false, pending:g => g.entries.some(e=>e.review_recollection_pending), reasons:g=>g.issues || []});
   vm.runInContext(desk.slice(desk.indexOf("  function stateOf("),desk.indexOf("  function showKpis(")),env);
   const e = make("31",["available","sold"]), other = make("31",["sold"]);
-  other.result.pricing_verified = false;
+  other.result.pricing_verified = false; other.result.room_checks[0].price_source = "selected_date";
   const complete = metrics([e,other]).groups[0];
   assert.equal(complete.revenue,null);
   assert.equal(env.stateOf(complete)[1],"예약 확인 완료");
@@ -227,7 +231,8 @@ test("선택일 요약은 날짜·분모·단가 확인 수를 검증하고 저�
   const {rooms,...sales} = e.result.selected_day_sales;
   const selected = "2026-12-03", row = {date:selected,selected_day_sales:{...sales,date:selected}};
   const read = () => metrics([e],selected,{historyByKey:{[e.key]:[row]}}).groups[0];
-  assert.equal(read().capacity,2); assert.equal(read().revenue,50000);
+  assert.equal(read().capacity,2); assert.equal(read().revenue,null);
+  row.selected_day_sales.price_basis="ledger"; assert.equal(read().revenue,50000);
   row.selected_day_sales.priced_reserved=0;
   assert.equal(read().revenue,null); assert.equal(read().missingPrices,1); assert.equal(read().reservationRate,.5);
   row.selected_day_sales.date=day; assert.equal(read().capacity,null);
@@ -237,4 +242,14 @@ test("개별 자리를 검증했으나 근거가 없는 최신 결과는 이전�
   const e = make("85",["sold"]);
   e.result.selected_day_sales=null;
   assert.equal(metrics([e]).groups[0].capacity,null);
+});
+
+
+test("당일 표시가가 있더라도 원장 단가만 매출에 넣고 객실 예약 완료는 보존한다", () => {
+  const e=make("87",["sold","sold","available"]), rooms=project(e);
+  Object.assign(rooms[0],{price_source:"catalog_high",price_amount:80000,observed_price_amount:53000});
+  Object.assign(rooms[1],{price_source:"selected_date",price_amount:75000});
+  const read=()=>metrics([e]).groups[0];
+  assert.equal(read().capacity,3);assert.equal(read().reserved,2);assert.equal(read().revenue,null);
+  rooms[1].price_source="manual";assert.equal(read().revenue,155000);
 });

@@ -63,6 +63,35 @@ class SelectedDayReport(unittest.TestCase):
         selected, = desk_history({"42": [record]}, DAY)["historyByKey"]["42"]
         self.assertEqual(selected["selected_day_sales"]["revenue"], 50000)
 
+    def test_old_quotes_preserve_bookings_without_publishing_an_estimate(self):
+        e = entry(booked_price=88000)
+        old_sales = e["result"]["selected_day_sales"]
+        old_sales["rooms"][0]["price_source"] = "selected_date"
+        original = copy.deepcopy(e)
+        history = {"42": [{"date": DAY, "selected_day_sales": {k: v for k, v in old_sales.items() if k != "rooms"}}]}
+        summary = desk_history(history, DAY)["historyByKey"]["42"][0]["selected_day_sales"]
+        self.assertEqual((summary["reserved"], summary["priced_reserved"], summary["revenue"]), (1, 0, None))
+        wb = Workbook()
+        add_company_views(wb, {"entries": [e], "today": DAY}, history)
+        for title in ("업체별 현황", "업체별 일별 추이"):
+            self.assertEqual(list(wb[title].values)[1][18:23], (1, 3, 1/3, None, 0))
+        add_daily_report(wb, {"entries": [e]}, history)
+        row = list(wb["당일 객실 근거"].values)[1]
+        self.assertEqual(row[5:9], ("예약 완료", None, None, None))
+        self.assertEqual(e, original)
+        self.assertEqual(history["42"][0]["selected_day_sales"]["revenue"], 88000)
+        wb.close()
+
+    def test_compact_ledger_summary_retains_verified_amount_and_booked_count(self):
+        e = entry(booked_price=50000)
+        e["result"].update(price_basis="ledger", pricing_verified=False, counting_eligible=True,
+                           status="정상", occupancy_evidence="verified")
+        e["result"]["selected_day_sales"]["price_basis"] = "ledger"
+        saved = history_review_marker(e)
+        summary = desk_history({"42": [saved]}, DAY)["historyByKey"]["42"][0]["selected_day_sales"]
+        self.assertEqual((summary["price_basis"], summary["reserved"], summary["revenue"]), ("ledger", 1, 50000))
+        self.assertNotIn("occupancy_evidence", saved)
+
     def test_store_retains_partial_day_under_matching_token_and_rejects_superseded_retry(self):
         for token, expected in [("same", True), ("newer", False)]:
             with self.subTest(token=token):

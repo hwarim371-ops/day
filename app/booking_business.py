@@ -7,6 +7,7 @@ import re
 from collections import Counter
 from datetime import date, timedelta
 
+from booking_pricing import ledger_rate
 from booking_selected_sales import summarize_selected_rooms
 from room_classifier import normalize
 from room_stays import dated_item_url
@@ -49,7 +50,8 @@ def expected_room_count(rooms, result):
 def counting_blocked(row):
     """Explicit verification failures also exclude plausible-looking old counts."""
     return (row.get("counting_eligible") is False
-            or row.get("pricing_verified") is False
+            or (row.get("pricing_verified") is False
+                and not (row.get("price_basis") == "ledger" and row.get("counting_eligible") is True))
             or row.get("review_recollection_pending") is True)
 
 
@@ -158,7 +160,7 @@ def annotate_history(rows, changed_days=()):
             for index, row in enumerate(normalized)]
 
 
-SALES_SUMMARY_FIELDS = ("date", "reserved", "available", "total", "revenue", "priced_reserved", "registered", "added")
+SALES_SUMMARY_FIELDS = ("date", "reserved", "available", "total", "revenue", "priced_reserved", "registered", "added", "price_basis")
 
 
 def selected_sales_summary(fact, day):
@@ -170,9 +172,29 @@ def selected_sales_summary(fact, day):
     if (fact["total"] == 0 or fact["reserved"] + fact["available"] != fact["total"]
             or fact["priced_reserved"] > fact["reserved"] or fact["added"] > fact["total"]):
         return None
-    summary = {field: fact.get(field) for field in SALES_SUMMARY_FIELDS}
-    amount = summary["revenue"]
-    if (fact["priced_reserved"] != fact["reserved"] or type(amount) is not int or amount < 0):
+    summary = {field: fact[field] for field in SALES_SUMMARY_FIELDS if field in fact}
+    rooms = fact.get("rooms")
+    if isinstance(rooms, list):
+        # Older detailed results still identify the saved rate used by each room.
+        # Recreate the display on a copy and never mutate the archived receipt.
+        booked = [r for r in rooms if isinstance(r, dict) and r.get("sale_confirmed") is True]
+        priced = [amount for room in booked if (amount := ledger_rate(room)) is not None]
+        checkin = valid_day(day)
+        if (len(rooms) == fact["total"] and len(booked) == fact["reserved"]
+                and checkin != date.max
+                and all(isinstance(room, dict) and room.get("availability_state") in ("available", "closed")
+                        and room.get("sale_confirmed") is (room["availability_state"] == "closed")
+                        and dated_item_url(room.get("source_url"), room.get("item_key"), checkin) for room in rooms)
+                and len({room["item_key"] for room in rooms}) == len(rooms)):
+            summary.update(price_basis="ledger", priced_reserved=len(priced),
+                           revenue=sum(priced) if len(priced) == len(booked) else None)
+            return summary
+    if summary.get("price_basis") != "ledger":
+        summary.update(priced_reserved=0, revenue=None)
+    amount = summary.get("revenue")
+    if not fact["reserved"]:
+        summary["revenue"] = 0
+    elif summary["priced_reserved"] != fact["reserved"] or type(amount) is not int or amount <= 0:
         summary["revenue"] = None
     return summary
 
@@ -218,7 +240,11 @@ def unique_dated_entries(entries):
         if entry["key"] in candidates:
             fact = result["selected_day_sales"]
             kept = [room for room, item, name in candidates[entry["key"]] if by_item[item] == by_name[name] == 1]
-            if len(kept) != fact["total"] or len(kept) != len(fact.get("rooms") or []):
+            if (len(kept) != fact["total"] or len(kept) != len(fact.get("rooms") or [])
+                    or fact.get("price_basis") != "ledger"):
+                kept = [{**room, "price_amount": ledger_rate(room),
+                         "price_source": room.get("price_source") if ledger_rate(room) is not None else None}
+                        for room in kept]
                 updated = summarize_selected_rooms(kept, result["date"], fact["registered"])
                 entry = {**entry, "result": {**result, "selected_day_sales": updated}}
         published.append(entry)
@@ -234,9 +260,11 @@ def history_review_marker(entry):
     unchanged = not (pending or entry.get("changed") or current.get("superseded") or proposal.get("changed"))
     sales = observed_day_sales(entry, current["date"])
     projection = {"selected_day_sales": sales} if "selected_day_sales" in current else {}
+    if sales and current.get("price_basis") == "ledger":
+        projection["price_basis"] = "ledger"
     old_parser = current.get("parser_stale_only") is True
     if (old_parser and unchanged and not proposal.get("collection_review")
-            and current.get("status") == "정상" and current.get("pricing_verified") is True
+            and current.get("status") == "정상" and (current.get("pricing_verified") is True or current.get("price_basis") == "ledger")
             and current.get("occupancy_evidence") == "verified"
             and valid_counts({**current, "counting_eligible": True})):
         # A newer parser requires a fresh collection for live totals. The date's
@@ -270,6 +298,8 @@ def reviewed_histories(histories, entries, saved=None):
             day = current["date"]
             marker = {"date": day, "selected_day_sales": selected_sales_summary(current["selected_day_sales"], day)}
         if marker:
+            if current.get("price_basis") == "ledger":
+                marker["price_basis"] = "ledger"
             overrides.setdefault(entry["key"], {})[marker["date"]] = marker
     result = {key: rows if all("business_adjustment" in row for row in rows) else annotate_history(rows)
               for key, rows in histories.items()}
@@ -298,12 +328,12 @@ def desk_history(histories, day):
         raise ValueError("조회 날짜를 확인해 주세요.")
     start = date.fromordinal(max(1, end.toordinal() - 13)).isoformat()
     fields = ("date", "reserved", "total", "revenue", "occupancy_evidence", "counting_eligible",
-              "pricing_verified", "observation_reason", "review_recollection_pending")
+              "pricing_verified", "price_basis", "observation_reason", "review_recollection_pending")
     nested = {
         "business_adjustment": ("policy_version", "date", "reason", "assumed_closed", "day_type",
                                 "sufficient", "weekday_rate", "weekend_rate"),
         "raw_observation": ("closed", "total", "confirmed_sold"),
-        "reservation_fact": ("reserved", "total", "revenue"),
+        "reservation_fact": ("reserved", "total", "revenue", "price_basis"),
         "selected_day_sales": SALES_SUMMARY_FIELDS,
     }
     history_by_key = {}
@@ -316,7 +346,9 @@ def desk_history(histories, day):
             row = {k: record[k] for k in fields if k in record}
             for name, names in nested.items():
                 value = record.get(name)
-                if isinstance(value, dict):
+                if name == "selected_day_sales" and isinstance(value, dict):
+                    row[name] = selected_sales_summary(value, row_day)
+                elif isinstance(value, dict):
                     row[name] = {k: value[k] for k in names if k in value}
                 elif name == "selected_day_sales" and name in record:
                     row[name] = None

@@ -97,7 +97,7 @@ class BatchDesk(unittest.TestCase):
                     "revision":self.state["revision"],"keys":[self.state["entries"][0]["key"]],"date":"2026-12-06"}})
         self.state=self.m.state()
         a,b,c=self.state["entries"]
-        cards=self.m.data["catalogs"][a["company_id"]]["snapshot"]["roomCards"]
+        cards=self.m.data["dated_sources"][a["company_id"]]["snapshot"]["roomCards"]
         choices=[{"itemKey":item_key(item),"mode":"include","target_key":a["key"] if item["title"].startswith("A") else b["key"],
                   "room_name":"별관" if item["title"]=="A-1" else item["title"]} for item in cards]
         approval={"key":a["key"],"revision":self.state["revision"], "items_checked_at":a["items_checked_at"],

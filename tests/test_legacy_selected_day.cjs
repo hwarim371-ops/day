@@ -47,7 +47,7 @@ function project(f) {
 test('restores verified individual products, manual price and newly discovered pitch; the group has only a product receipt', () => {
   const f=fixture(), before=JSON.stringify(f.workspace), result=project(f);
   assert.deepEqual([result.reserved,result.total,result.added,result.revenue],[1,3,1,50000]);
-  assert.equal(result.rooms.find(r=>!r.registered).price_amount,60000);
+  assert.equal(result.rooms.find(r=>!r.registered).price_amount,null);
   assert.deepEqual([f.entry.result.group_offer_checks[0].availability_state,f.entry.result.group_offer_checks[0].observed_price_amount],['available',170000]);
   assert.equal(JSON.stringify(f.workspace),before);
   const partial=fixture(); Object.assign(partial.checks[0],{price_amount:null,price_source:null});

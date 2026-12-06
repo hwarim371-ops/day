@@ -51,7 +51,7 @@
           <label class="date-field"><i data-lucide="calendar-days"></i>
             <input id="checkin" type="date" aria-label="체크인 날짜" /></label>
           <button id="stop" class="danger hidden"><i data-lucide="square"></i>중지</button>
-          <button id="collectAll" title="당일 예약 목록의 사이트명과 마감 상태를 원장과 대조합니다"><i data-lucide="refresh-cw"></i><span class="desk-collect-caption">전체 수집<small>오늘 예약</small></span></button>
+          <button id="collectAll" title="등록 사이트를 당일 예약 목록과 대조해 예약 가능·마감 상태만 수집합니다"><i data-lucide="refresh-cw"></i><span class="desk-collect-caption">전체 수집<small>오늘 예약</small></span></button>
           <button id="deskAiCollect" class="primary" hidden title="상품 소개에서 사이트명·개수·사이트별 최고가를 수집합니다"><i data-lucide="scan-eye"></i><span class="desk-collect-caption">AI 정보 수집<small>사이트·최고가</small></span></button>
         </div>
       </header>
@@ -252,7 +252,7 @@
             </div>
           </div>
           <div class="review-selection" id="reviewTriage">
-            <div><strong>최근 저장된 객실 대조 결과</strong><p>등록명과 예약상품의 연결 근거를 분류별로 확인할 수 있습니다. 예약 상태와 금액은 각 수집일 기준입니다.</p></div>
+            <div><strong>최근 저장된 객실 대조 결과</strong><p>등록명과 예약상품의 연결 근거를 분류별로 확인할 수 있습니다. 예약 상태는 선택한 날짜의 기록이며, 예상 매출은 수집 당시 원장 단가로 계산합니다.</p></div>
             <button data-triage="check" aria-pressed="true">객실·수량·원본 점검</button>
             <button data-triage="matched" aria-pressed="false">객실 연결 완료 · 예약·금액 확인</button>
             <button data-triage="decision" aria-pressed="false" hidden>객실 포함·제외 후보</button>

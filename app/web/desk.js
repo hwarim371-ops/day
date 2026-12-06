@@ -162,7 +162,11 @@ const CampingDesk = (() => {
     }
     return model;
   }
-  const tone = (state, text) => `<span class="desk-status" data-state="${state}">${esc(text)}</span>`;
+  function tone(state, text) {
+    const label = state === "review" ? "점검 필요" : text;
+    const detail = state === "review" ? `<small class="desk-status-reason">${esc(text)}</small>` : "";
+    return `<span class="desk-status" data-state="${state}"><span class="desk-status-mark" aria-hidden="true"></span>${esc(label)}</span>${detail}`;
+  }
   function stateOf(group) {
     if (group.entries.some(e => drafts.conflict(e))) return ["conflict", "원장 변경 · 비교 필요"];
     if (group.entries.some(e => drafts.has(e.key) && drafts.problem(e))) return ["conflict", "입력 확인"];
@@ -193,7 +197,7 @@ const CampingDesk = (() => {
     const list = [
       ["예약률", rate(totals.reservationRate), measured(totals.reservationCompanies, totals.capacity == null ? "예약 상태 미확인" : `예약 ${formatNumber(totals.reserved)} / 확인 ${formatNumber(totals.capacity)}자리`)],
       ["추정 가동률", rate(totals.occupancyRate), measured(totals.occupancyCompanies, totals.occupancyCapacity == null ? "영업 객실 근거 미확인" : `가동 ${formatNumber(totals.occupancyReserved)} / 확인 ${formatNumber(totals.occupancyCapacity)}자리`)],
-      ["예상 매출", won(totals.revenue), measured(totals.revenueCompanies, totals.revenue == null ? "예약·단가 근거 미확인" : "단가가 확인된 업체 합계")]
+      ["예상 매출", won(totals.revenue), measured(totals.revenueCompanies, totals.revenue == null ? "예약·단가 근거 미확인" : "원장 단가 확인 업체 합계")]
     ];
     $("#deskKpis").innerHTML = list.map(([label,value,detail]) => `<div class="desk-kpi"><span>${label}</span><strong${value === "미확인" ? ' class="desk-unknown"' : ""}>${value}</strong><small>${detail}</small></div>`).join("");
   }

@@ -9,13 +9,13 @@ vm.runInContext(section('function money(', 'function showView('), ctx);
 vm.runInContext(section('function occupancyEvidence(', 'function renderSummary('), ctx);
 vm.runInContext(section('function parsePlaceId(', 'function openAddCamp('), ctx);
 vm.runInContext(section('const historyDay =', 'async function openTrend('), ctx);
-const entry = {rooms:['A','B'], price_amount:50000, result:{counting_eligible:true,pricing_verified:true,status:'정상', date:'2026-09-27', total:2, reserved:1}};
+const entry = {rooms:['A','B'], price_amount:50000, result:{counting_eligible:true,pricing_verified:true,status:'정상', date:'2026-09-27', total:2, reserved:1, price_basis:'ledger',revenue:50000}};
 assert.equal(ctx.businessValue(entry).rate, .5);
 assert.equal(ctx.businessValue(entry).revenue, 50000);
 for (const changed of [
   {...entry, archived:true}, {...entry, changed:true}, {...entry,review_recollection_pending:true},
   {...entry,result:{...entry.result,counting_eligible:false}},
-  {...entry,result:{...entry.result,pricing_verified:false}},
+  {...entry,result:{...entry.result,pricing_verified:false,price_basis:undefined}},
   {...entry,result:{...entry.result,counting_eligible:undefined}},
   {...entry, proposal:{changed:true}},
   {...entry, result:{...entry.result, stale:true}},
@@ -24,7 +24,7 @@ for (const changed of [
   {...entry, result:{...entry.result, total:1}},
   {...entry, result:{...entry.result, reserved:3}},
 ]) assert.equal(ctx.businessValue(changed).revenue, null);
-assert.equal(ctx.businessValue({...entry, price_amount:null}).revenue, null);
+assert.equal(ctx.businessValue({...entry, result:{...entry.result,price_basis:undefined}}).revenue, null);
 const tariff = {...entry, rooms:[...entry.rooms,"[연박특가] A"], result:{...entry.result,
   physical_room_count:entry.rooms.length, duplicate_rate_plans:{"[연박특가] A":entry.rooms[0]}}};
 assert.equal(ctx.businessValue(tariff).valid, true);
@@ -36,7 +36,7 @@ for (const link of ['https://evil.example/place/123456789','https://m.place.nave
 console.log('PASS financial validity, unknown exclusion, price missing, saved versus collected status, place links');
 const records=ctx.cleanHistory([
   {date:'2026-09-01', reserved:1, total:2, revenue:50000},
-  {date:'2026-09-01', reserved:2, total:2, revenue:100000},
+  {date:'2026-09-01', reserved:2, total:2, revenue:100000,price_basis:'ledger'},
   {date:'2026-09-02', reserved:1, total:2, revenue:null},
   {date:'2026-09-03', reserved:3, total:2, revenue:150000},
   {date:'2026-02-30', reserved:1, total:2, revenue:50000},
@@ -48,7 +48,7 @@ assert.equal(records[1].revenue,null);
 assert.equal(records[2].occupancy_evidence,'unknown');
 assert.equal(records[2].rate,null);
 console.log('PASS same-date history deduplication, invalid dates excluded, invalid dated counts and missing revenue unavailable');
-const full = {...entry, result:{...entry.result,reserved:2}, business_adjustment:{policy_version:'weekday-off-v2',
+const full = {...entry, result:{...entry.result,reserved:2,revenue:100000}, business_adjustment:{policy_version:'weekday-off-v2',
   date:'2026-09-27', assumed_closed:true, day_type:'weekday', reason:'weekday_average_full',
   sufficient:true, weekday_rate:1, weekend_rate:.8}};
 assert.equal(ctx.businessValue(full).revenue,0);
@@ -64,7 +64,7 @@ for (const change of [{policy_version:'weekday-off-v1'},{reason:'weekday_full'},
 console.log('PASS adjusted/raw comparison, strict full-weekday pattern, legacy/day-only/rounded/insufficient exclusion');
 const es = [{...entry,key:'a',company_id:'1'}, {...entry,key:'b',company_id:'1'}, {...entry,key:'c',company_id:'2'}, {...entry,key:'z',company_id:'1',archived:true}];
 assert.deepEqual(Array.from(ctx.companies(es).values(), g=>g.length), [2,1]);
-const inputs = [[{date:'2026-09-01',reserved:1,total:1,revenue:480000}],
+const inputs = [[{date:'2026-09-01',reserved:1,total:1,revenue:480000,price_basis:'ledger'}],
   [{date:'2026-09-01',reserved:0,total:2,revenue:0},{date:'2026-09-02',reserved:1,total:2,revenue:null}]].map(ctx.cleanHistory);
 const g = ctx.groupHistory(inputs,'raw');
 assert.equal(g[0].rate,1/3);
@@ -75,12 +75,14 @@ assert.equal(g[1].revenue,null);
 assert.equal(ctx.rollup([]).rate,null);
 console.log('PASS company identity, weighted occupancy, partial coverage and historical rates');
 
-const individual = {...entry,result:{...entry.result,revenue:65000,room_checks:[{room:'A',price_amount:65000,price_source:'selected_date',reserved:true},{room:'B',price_amount:85000,price_source:'selected_date',reserved:false}]}};
-assert.equal(ctx.businessValue(individual).revenue,65000);
+const individual = {...entry,result:{...entry.result,revenue:65000,room_checks:[{room:'A',price_amount:65000,price_source:'selected_date',matched:true,sale_confirmed:true},{room:'B',price_amount:85000,price_source:'selected_date',reserved:false}]}};
+assert.equal(ctx.businessValue(individual).revenue,null);
+individual.result.room_checks[0].price_source="manual"; assert.equal(ctx.businessValue(individual).revenue,65000);
 const good = ctx.businessValue(individual), bad = ctx.businessValue({...entry,review_recollection_pending:true});
 assert.equal(ctx.rollup([good,bad]).valid,false);
 assert.equal(ctx.rollup([good,bad]).rate,null);
 assert.equal(ctx.rollup([good,bad]).revenue,null);
 assert.equal(ctx.rollup([good,{valid:false,confirmedClosed:true}]).revenue,65000);
-assert.equal(ctx.rollup([good,{...good,revenue:null}]).valid,false);
+assert.equal(ctx.rollup([good,{...good,revenue:null}]).valid,true);
+assert.equal(ctx.rollup([good,{...good,revenue:null}]).revenue,null);
 console.log('PASS per-room revenue and complete campground exclusion while pending or partially unpriced');

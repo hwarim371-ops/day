@@ -149,3 +149,22 @@ class MerchantDatedItems(unittest.TestCase):
         self.assertEqual(urlsplit(url).path, MERCHANT + "/items", [(r["title"],r["itemUrl"],r["overnightEvidence"]) for r in raw["roomCards"]] + [raw["selectedStayText"],selected.get("occupancy_issue")])
         self.assertEqual([(r["title"],r["availabilityState"],r["saleConfirmed"]) for r in selected["roomCards"]],
                          [(TITLE, "closed",True),("A구역/강자갈 2","available",False)])
+
+    @unittest.skipUnless(shutil.which("chromium") and find_spec("playwright"), "requires local Chromium and Playwright")
+    def test_status_only_uses_booking_control_independently_of_displayed_amount(self):
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which("chromium"), args=["--no-sandbox"])
+            pg = browser.new_page()
+            pg.route("**/*", lambda route: route.fulfill(body="<main></main>", content_type="text/html; charset=utf-8"))
+            pg.goto(ITEMS)
+            for amount in ("", "999,000원", "60,000~80,000원"):
+                for label, expected in (("", False), ("<button>예약하기</button>", True),
+                                        ("<button disabled>예약하기</button>", False), ("예약마감", False)):
+                    pg.set_content(f'<article><a href="{MERCHANT}/items/987"><strong>A-1</strong></a>'
+                                   f'<p>캠핑사이트, 기준 2인</p><span>{amount}</span><div>{label}</div></article>')
+                    raw = pg.evaluate(core.EXTRACT_SCRIPT, {"statusKeys": WORDS, "statusOnly": True})["roomCards"][0]
+                    self.assertEqual(raw["availabilityEvidence"], expected, (amount, label))
+                    self.assertEqual(raw["reserved"], label == "예약마감")
+                    self.assertNotIn("priceAmount", raw)
+            browser.close()

@@ -135,7 +135,7 @@ function harness() {
 
 let tests = 0;
 function test(name, fn) { fn(); tests++; console.log('PASS ' + name); }
-test('leased full job reads only a validated, saved full collection from the selected week', () => {
+test('AI catalog reads validated historic full collections; daily booking jobs cannot import catalog history', () => {
   const h = harness();
   function archive(at, all) {
     h.setClock(at);
@@ -146,7 +146,14 @@ test('leased full job reads only a validated, saved full collection from the sel
   const good = archive('2026-11-28T22:00:00+09:00', true);
   archive('2026-11-28T23:12:00+09:00', false);
   h.setClock('2026-12-06T22:00:00+09:00');
-  const {id} = h.start(), claim = h.claim(id).value;
+  const daily = h.start().id, dailyClaim = h.claim(daily).value;
+  assert.equal(dailyClaim.catalog_history_as_of, null);
+  h.action(daily, dailyClaim.lease, 'progress', {progress: {}});
+  assert.equal(h.action(daily, dailyClaim.lease, 'catalog_history', {week: 1}).code, 'INVALID_ACTION');
+  h.action(daily, dailyClaim.lease, 'fail', {message: 'test complete'});
+  const id = requestId();
+  h.context.uiRequest('/api/start', {kind:'catalog', all:true, ai_monitor:true, revision:h.state.revision}, id);
+  const claim = h.claim(id).value;
   assert.equal(claim.catalog_history_as_of, '2026-12-06');
   assert.equal(h.action(id, claim.lease, 'catalog_history', {week: 1}).code, 'INVALID_ACTION');
   h.action(id, claim.lease, 'progress', {progress: {}});
@@ -182,11 +189,11 @@ test('daily trigger collects all entries once using the current Korean date', ()
   const job = h.context.findJob_(first.job_id);
   assert.equal(job.kind, 'collect'); assert.equal(job.payload.date, '2026-10-09');
   assert.equal(job.payload.all, true); assert.equal(job.payload.revision, h.state.revision);
-  assert.equal(job.payload.change_review, true);
+  assert.equal(job.payload.change_review, undefined);
   const publicJob = h.context.uiRequest('/api/state').value.daily_review_job;
   assert.equal(publicJob.id, first.job_id);
-  assert.equal(publicJob.change_review_requested, true); assert.equal(publicJob.change_review, null);
-  assert.equal(h.claim(first.job_id).value.job.payload.change_review, true);
+  assert.equal(publicJob.change_review_requested, false); assert.equal(publicJob.change_review, null);
+  assert.equal(h.claim(first.job_id).value.job.payload.change_review, undefined);
   h.reads.length = 0; h.context.scheduledDailyCollection_();
   assert.equal(h.dispatchCount(), 1); assert.equal(h.reads.length, 0);
 });
@@ -337,7 +344,7 @@ test('pre-start GitHub failure retries once with a new id and fences the old run
   assert.notEqual(second, first); assert.equal(h.dispatchCount(), 2);
   assert.equal(h.context.findJob_(second).retry_count, 1);
   assert.equal(h.context.uiRequest('/api/state').value.daily_review_job.id, second);
-  assert.equal(h.context.findJob_(second).payload.change_review, true);
+  assert.equal(h.context.findJob_(second).payload.change_review, undefined);
   assert.equal(h.context.findJob_(second).scheduled_date, '2026-11-16');
   assert.equal(h.claim(first).value.saved, false);
   assert.equal(h.context.findJob_(first).retry_job_id, second);
@@ -970,7 +977,7 @@ test('selected-day legacy close proofs hydrate from the same manifest once and l
   assert.equal(r.room_checks[0].sale_basis,'booking_closed');
   assert.deepEqual([...r.room_checks[0].source_status_labels],['예약마감']);
   assert.equal(r.room_checks[1].sale_confirmed,false);
-  assert.deepEqual(JSON.parse(JSON.stringify(r.reservation_fact)),{reserved:1,total:2,revenue:null});
+  assert.deepEqual(JSON.parse(JSON.stringify(r.reservation_fact)),{reserved:1,total:2,revenue:null,price_basis:'ledger'});
   assert.equal(r.raw_observation.confirmed_sold,1);assert.equal(row.review_reason_type,'pricing');
   assert.equal(r.room_checks[0].price_amount,null);assert.equal(r.room_checks[1].price_amount,75000);
   assert.equal(r.booking_labels_revalidated,true);
@@ -1002,10 +1009,30 @@ test('legacy display rejects mismatched dates, product or run, restrictions, dup
     h.context.restoreLegacyBookingLabels_({entries:[f.entry]},source.id);
     assert.equal(f.checks[0].sale_confirmed,false, String(change)); assert.equal(f.entry.result.reservation_fact,undefined,String(change));
   }
-  const f=legacyClosedSource(); f.cards[0].statusLabels=['마감'];f.checks[0].price_amount=12345;
+  const f=legacyClosedSource(); f.cards[0].statusLabels=['마감'];f.checks[0].price_amount=12345;f.checks[0].price_source='manual';
   source.setContent(JSON.stringify({catalogs:{c:f.catalog}}));
   h.context.restoreLegacyBookingLabels_({entries:[f.entry]},source.id);
   assert.equal(f.entry.result.reservation_fact.revenue,12345);
+});
+test('dated projected rates on archived results use per-room ledger receipts without carrying a booking-site quote', () => {
+  const h=harness(), m=h.context.current_(), key='b'.repeat(20), day='2026-12-06';
+  const item='/booking/3/bizes/12/items/100';
+  const room={room:'A',item_key:'product:'+item,source_url:'https://m.booking.naver.com'+item+'?startDate='+day+'&endDate=2026-12-07',
+    registered:true,availability_state:'closed',sale_confirmed:true,price_amount:75000,price_source:'selected_date'};
+  const sales={date:day,total:1,reserved:1,available:0,priced_reserved:1,revenue:75000,registered:1,added:0,rooms:[room]};
+  const file=h.files.get(m.files['history.json']), url='/api/desk-history?date='+day;
+  function history() {
+    const original=JSON.stringify({[key]:[{date:day,selected_day_sales:sales}]});
+    file.setContent(original);
+    const value=h.context.uiRequest(url).value.historyByKey[key][0].selected_day_sales;
+    assert.equal(file.getBlob().getDataAsString('UTF-8'),original);
+    return value;
+  }
+  let saved=history();
+  assert.equal(saved.reserved,1);assert.equal(saved.revenue,null);assert.equal(saved.priced_reserved,0);
+  room.price_source='catalog_high';room.price_amount=80000;
+  saved=history();assert.equal(saved.revenue,80000);assert.equal(saved.price_basis,'ledger');
+  delete sales.rooms;assert.equal(history().revenue,null);
 });
 test('desk history returns a single read from the current snapshot for the selected 14 calendar days', () => {
   const h = harness(), id = h.props.get('CURRENT_MANIFEST_ID'), manifest = h.context.current_();
@@ -1347,7 +1374,7 @@ test('a matching independent owner or 22:00 collection supplies the observation 
     }
     const job=h.context.findJob_(response.job_id);
     assert.equal(job.catalog_source_job_id,id); assert.equal(monitor().booking_observation.job_id,job.id);
-    if (scheduled) assert.equal(job.payload.change_review,true);
+    if (scheduled) assert.equal(job.payload.change_review,undefined);
     commit(job.id,datedOutcome(date,{completed:1,normal:0}));
     h.context.monitorAiReviewTimer_(); if (scheduled) h.context.scheduledDailyCollection_();
     assert.equal(h.dispatchCount(),2); assert.equal(monitor().booking_observation.unprocessed,1);

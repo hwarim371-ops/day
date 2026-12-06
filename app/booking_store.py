@@ -186,7 +186,7 @@ class Store:
                 rows = [{"date": v["date_text"], "reserved": v["reserved"], "total": v["total"],
                      "rate": v["reserved"] / v["total"] if v["total"] else None,
                      "price": v["price"], "revenue": v.get("revenue"),
-                     **{field: v[field] for field in ("occupancy_evidence", "observation_reason", "raw_observation", "reservation_fact")
+                     **{field: v[field] for field in ("occupancy_evidence", "observation_reason", "raw_observation", "reservation_fact", "price_basis")
                         if field in v}} for v in items]
                 histories[entry_key(entry)] = annotate_history(rows)
             self.history_cache = (stamp, histories)

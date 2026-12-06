@@ -6,7 +6,7 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-from test_manager import fixture, FakeCollector
+from test_manager import fixture, FakeCollector, DatedFakeCollector
 from test_cloud import FakeBridge
 from booking_manager import Manager, price_review_status, review_diagnosis
 from booking_store import entry_key
@@ -129,7 +129,7 @@ class PricingIntegration(unittest.TestCase):
                 "keys": [row["key"]], "revision": self.m.store.entries()[1], "date": "2026-11-15"}})
 
     def test_price_only_updates_excel_and_preserves_collection(self):
-        self.collect()
+        self.collect(DatedFakeCollector)
         key = self.m.state()["entries"][0]["key"]
         before = copy.deepcopy(self.m.data["results"][key])
         old_history = self.m.store.history(key)[0]
@@ -186,7 +186,7 @@ class PricingIntegration(unittest.TestCase):
         self.save(price="")
         self.assertEqual(self.m.store.meta["price_policy"][key]["mode"], "auto_max")
 
-    def test_selected_date_prices_sum_reserved_units_without_rewriting_db(self):
+    def test_selected_date_prices_do_not_set_rates_or_estimates(self):
         class PricedCollector(FakeCollector):
             def get_snapshot(self, company):
                 url, snapshot = super().get_snapshot(company)
@@ -202,14 +202,14 @@ class PricingIntegration(unittest.TestCase):
         self.assertEqual(row["rooms"], ["A-1", "A-2"])
         self.assertEqual(row["result"]["status"], "정상")
         self.assertFalse(row["result"]["stale"])
-        self.assertEqual(row["result"]["revenue"], 80000)
-        self.assertEqual([check["price_amount"] for check in row["result"]["room_checks"]], [80000, 90000])
-        self.assertEqual(self.m.store.history(row["key"])[-1]["revenue"], 80000)
+        self.assertIsNone(row["result"]["revenue"])
+        self.assertEqual([check["price_amount"] for check in row["result"]["room_checks"]], [None, None])
+        self.assertIsNone(self.m.store.history(row["key"])[-1]["revenue"])
         self.save(price="80000")
         self.collect(PricedCollector)
         self.assertEqual(self.m.state()["entries"][0]["price"], "80000")
 
-    def test_room_catalog_maxima_are_estimates_with_separate_dated_quotes(self):
+    def test_room_catalog_maxima_estimate_without_recording_dated_quotes(self):
         class Dated(FakeCollector):
             def get_snapshot(self, company):
                 url, snapshot = super().get_snapshot(company)
@@ -234,11 +234,11 @@ class PricingIntegration(unittest.TestCase):
         self.collect(Dated)
         result = self.m.state()["entries"][0]["result"]
         self.assertEqual((result["status"], result["reserved"], result["revenue"]), ("정상", 1, 95000))
-        self.assertEqual([(r["room"], r["price_amount"], r["price_source"], r["observed_price_amount"])
-                          for r in result["room_checks"]], [("A-1", 95000, "catalog_high", None),
-                          ("A-2", 120000, "catalog_high", 50000)])
+        self.assertEqual([(r["room"], r["price_amount"], r["price_source"]) for r in result["room_checks"]],
+                         [("A-1", 95000, "catalog_high"), ("A-2", 120000, "catalog_high")])
+        self.assertTrue(all("observed_price_amount" not in r for r in result["room_checks"]))
         self.assertEqual(result["room_checks"][0]["catalog_price"]["min_amount"], 70000)
-        self.assertEqual(result["reservation_fact"], {"reserved": 1, "total": 2, "revenue": 95000})
+        self.assertEqual(result["reservation_fact"], {"reserved": 1, "total": 2, "revenue": 95000, "price_basis": "ledger"})
         self.assertEqual(self.m.store.history(key)[0], old_history[0])
         self.assertEqual(self.m.store.history(key)[-1]["revenue"], 95000)
         rates[next(iter(rates))].update(amount=103000, max_amount=103000)
@@ -312,7 +312,7 @@ class PricingIntegration(unittest.TestCase):
                          unitEvidence=True, overnightEvidence=False)]}
         self.collect(UntypedCollector)
         self.assertEqual(self.m.state()["entries"][0]["price"], "5만원")
-        self.assertEqual(self.m.state()["entries"][0]["result"]["revenue"], 50000)
+        self.assertIsNone(self.m.state()["entries"][0]["result"]["revenue"])
 
     def test_price_does_not_turn_partial_room_matching_into_success(self):
         class PartialCollector(FakeCollector):
@@ -347,7 +347,7 @@ class PricingIntegration(unittest.TestCase):
         self.assertEqual(self.m.data["results"], state)
         self.assertFalse(self.m.store.meta.get("price_policy"))
 
-    def test_missing_current_price_excludes_all_counts_and_preserves_database(self):
+    def test_missing_rates_preserve_reservation_counts_and_database(self):
         class MissingPrice(FakeCollector):
             def get_snapshot(self, company):
                 url, snapshot = super().get_snapshot(company)
@@ -356,16 +356,15 @@ class PricingIntegration(unittest.TestCase):
         before = self.m.store.db.read_bytes()
         self.collect(MissingPrice)
         row = self.m.state()["entries"][0]
-        self.assertEqual(row["result"]["priced_rooms"], 1)
-        self.assertFalse(row["result"]["counting_eligible"])
+        self.assertEqual(row["result"]["priced_rooms"], 0)
+        self.assertTrue(row["result"]["counting_eligible"])
         self.assertFalse(row["result"]["pricing_verified"])
-        self.assertEqual(row["review_kind"], "source")
-        self.assertIsNone(row["result"]["reserved"])
-        self.assertIsNone(row["business_adjustment"])
+        self.assertEqual((row["result"]["reserved"], row["result"]["total"]), (1, 2))
+        self.assertIsNone(row["result"]["revenue"])
         self.assertEqual(self.m.store.db.read_bytes(), before)
 
     def test_review_saves_unit_prices_only_and_recollects_verified_sum(self):
-        self.collect()
+        self.collect(DatedFakeCollector)
         row = self.m.state()["entries"][0]
         self.m.apply({"revision": self.m.state()["revision"], "review_edit": True, "edits": [
             {**row, "price": "", "price_mode": "auto", "unit_prices": {"A-1": 71000, "A-2": 82000}}]})
@@ -373,12 +372,12 @@ class PricingIntegration(unittest.TestCase):
         self.assertTrue(row["review_recollection_pending"])
         self.assertFalse(row["review_recollection_attempted"])
         self.assertIsNone(row["business_adjustment"])
-        self.collect()
+        self.collect(DatedFakeCollector)
         row = self.m.state()["entries"][0]
         self.assertFalse(row["review_recollection_pending"])
         self.assertEqual(row["result"]["revenue"], 71000)
         self.assertEqual(row["result"]["room_checks"][0]["price_source"], "manual")
-        self.assertEqual(row["result"]["room_checks"][0]["observed_price_amount"], 50000)
+        self.assertNotIn("observed_price_amount", row["result"]["room_checks"][0])
         self.assertEqual(self.m.store.history(row["key"])[-1]["revenue"], 71000)
         with tempfile.TemporaryDirectory() as directory:
             unpack(pack(self.m), directory)
@@ -409,7 +408,7 @@ class PricingIntegration(unittest.TestCase):
         self.assertTrue(row["review_recollection_attempted"])
         self.assertFalse(row["result"]["counting_eligible"])
 
-    def test_manual_list_keeps_names_but_new_physical_room_requires_review(self):
+    def test_dated_new_physical_room_remains_outside_registered_inventory(self):
         self.save(room_authority="manual", price="50000", price_mode="manual")
         class AddedRoom(FakeCollector):
             def get_snapshot(self, company):
@@ -425,14 +424,14 @@ class PricingIntegration(unittest.TestCase):
         self.collect(AddedRoom)
         row = self.m.state()["entries"][0]
         self.assertEqual(row["rooms"], ["A-1", "A-2"])
-        self.assertEqual(row["proposal"]["added"], ["A-3"])
+        self.assertEqual(row["proposal"]["added"], [])
         self.assertIn({"title": "A-3", "itemKey": "product:/booking/3/bizes/777/items/5",
                        "reason": "수기 등록 목록 밖 · 이 분류의 집계 제외"}, row["proposal"]["excluded"])
-        self.assertEqual(row["review_kind"], "inventory")
-        self.assertFalse(row["result"]["counting_eligible"])
+        self.assertEqual(row["result"]["total"], 2)
+        self.assertTrue(row["result"]["counting_eligible"])
         self.assertEqual(self.m.store.db.read_bytes(), before)
 
-    def test_manual_list_cannot_hide_new_grouped_booking_product(self):
+    def test_dated_new_group_product_does_not_expand_manual_roster(self):
         self.save(room_authority="manual", price="50000", price_mode="manual")
         identity = "product:/booking/3/bizes/777/items/5"
         class AddedGroup(FakeCollector):
@@ -445,16 +444,16 @@ class PricingIntegration(unittest.TestCase):
         self.collect(AddedGroup)
         row = self.m.state()["entries"][0]
         self.assertEqual(row["rooms"], ["A-1", "A-2"])
-        self.assertEqual([item["title"] for item in row["proposal"]["review"]], ["C 사이트(C1-C4)"])
-        self.assertEqual(row["review_kind"], "inventory")
-        self.assertFalse(row["result"]["counting_eligible"])
+        self.assertEqual(row["proposal"]["review"], [])
+        self.assertEqual(row["result"]["total"], 2)
+        self.assertTrue(row["result"]["counting_eligible"])
         self.assertEqual(self.m.store.db.read_bytes(), before)
         # Older snapshots lacked the product ID and called both exclusions owner choices.
         old_exclusions = [{"title": "C 사이트(C1-C4)", "reason": "사용자가 제외한 상품"}]
         result = self.m.data["results"][row["key"]]
         self.m.data["proposals"][row["key"]]["excluded"] = old_exclusions
         result["excluded_items"] = old_exclusions
-        self.m.data["catalogs"][row["company_id"]]["checked_at"] = result["checked_at"]
+        self.m.data["dated_sources"][row["company_id"]]["checked_at"] = result["checked_at"]
         restored = self.m.state()["entries"][0]
         self.assertEqual(restored["proposal"]["excluded"], [
             {"title": "C 사이트(C1-C4)", "reason": "수기 등록 목록 밖 · 이 분류의 집계 제외", "itemKey": identity}])
@@ -470,7 +469,7 @@ class PricingIntegration(unittest.TestCase):
         self.assertIn({"title": "C 사이트(C1-C4)", "itemKey": identity, "reason": "사용자가 제외한 상품"},
                       row["proposal"]["excluded"])
 
-    def test_manual_list_keeps_new_room_type_in_review(self):
+    def test_unregistered_room_type_does_not_change_dated_counts(self):
         self.save(room_authority="manual", price="50000", price_mode="manual")
         class AddedType(FakeCollector):
             def get_snapshot(self, company):
@@ -481,11 +480,11 @@ class PricingIntegration(unittest.TestCase):
                 return url, snapshot
         self.collect(AddedType)
         row = self.m.state()["entries"][0]
-        self.assertEqual([item["title"] for item in row["proposal"]["review"]], ["가든 카라반"])
-        self.assertEqual(row["review_kind"], "inventory")
-        self.assertFalse(row["result"]["counting_eligible"])
+        self.assertEqual(row["proposal"]["review"], [])
+        self.assertEqual(row["result"]["total"], 2)
+        self.assertTrue(row["result"]["counting_eligible"])
 
-    def test_closed_hidden_prices_stay_reviewed_without_repeating_the_same_page(self):
+    def test_closed_room_is_counted_without_searching_for_its_hidden_price(self):
         reads = []
         class HiddenPrice(FakeCollector):
             def get_snapshot(self, company):
@@ -502,15 +501,15 @@ class PricingIntegration(unittest.TestCase):
             _, job = execute(FakeBridge(), self.m, {"kind": "collect", "payload": {
                 "keys": [row["key"]], "revision": self.m.state()["revision"], "date": "2026-11-15", "auto_review": True}})
         row = self.m.state()["entries"][0]
-        self.assertIn("마감 객실 1개 · 원본에 금액 미표시", row["result"]["status"])
-        self.assertEqual((row["review_kind"], row["review_reason_type"], row["review_blocked_count"]), ("source", "pricing", 1))
+        self.assertEqual(row["result"]["status"], "정상")
         check = row["result"]["room_checks"][0]
-        self.assertEqual(check["price_issue"], "closed_hidden")
+        self.assertEqual(check["price_issue"], "ledger")
         self.assertEqual(check["availability_state"], "closed")
         self.assertTrue(check["sale_confirmed"])
         self.assertEqual(check["source_url"], "https://m.booking.naver.com/booking/3/bizes/777/items/1")
-        self.assertFalse(row["result"]["counting_eligible"])
-        self.assertEqual(job["auto_review"]["deferred_pricing"], 1)
+        self.assertTrue(row["result"]["counting_eligible"])
+        self.assertIsNone(row["result"]["revenue"])
+        self.assertNotIn("auto_review", job)
         self.assertEqual(reads, [row["company_id"]])
 
     def test_duplicate_long_stay_db_items_show_inventory_action_without_changing_db(self):
@@ -556,7 +555,7 @@ class PricingIntegration(unittest.TestCase):
         saved = next(e for e in state["entries"] if e["key"] == row["key"])
         r = saved["result"]
         self.assertEqual((r["status"], r["db_count"], r["physical_room_count"], r["matched"]), ("정상", 3, 2, 2))
-        self.assertEqual((r["reserved"], r["total"], r["revenue"]), (1, 2, 80000))
+        self.assertEqual((r["reserved"], r["total"], r["revenue"]), (1, 2, None))
         self.assertEqual(r["duplicate_rate_plans"], {rooms[1]: rooms[0]})
         self.assertTrue(any("마감 1/2, 매칭 2/2 (DB 등록 3개, 연박 요금제 제외 1개) · 정상" in line["text"]
                             for line in state["job"]["logs"]))

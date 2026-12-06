@@ -228,9 +228,38 @@ function active_() {
   if (job && TERMINAL.includes(job.state)) props_().deleteProperty('ACTIVE_JOB_ID');
   return job;
 }
+// Project archived sales receipts without changing their saved snapshot.
+function legacySalesLedger_(sales, day) {
+  if (!sales || sales.price_basis === 'ledger') return;
+  const rows = sales.rooms;
+  sales.priced_reserved = 0;
+  sales.revenue = sales.reserved === 0 && sales.total > 0 ? 0 : null;
+  if (!Array.isArray(rows) || sales.date !== day || !/^\d{4}-\d\d-\d\d$/.test(day) || day >= '9999-12-31') return;
+  const stamp = Date.parse(day + 'T00:00:00Z');
+  if (!Number.isFinite(stamp) || new Date(stamp).toISOString().slice(0,10) !== day) return;
+  const next = new Date(stamp + 86400000).toISOString().slice(0,10);
+  if (rows.length !== sales.total || sales.total === 0 || sales.available + sales.reserved !== sales.total
+      || !rows.every(room => room && datedRoomLink_(room.source_url,room.item_key,day,next) &&
+        (room.availability_state === 'available' && room.sale_confirmed === false ||
+         room.availability_state === 'closed' && room.sale_confirmed === true))
+      || new Set(rows.map(room => room.item_key)).size !== rows.length) return;
+  const booked = rows.filter(room => room.sale_confirmed);
+  if (booked.length !== sales.reserved) return;
+  for (const room of rows) {
+    if (!['manual','catalog_high'].includes(room.price_source) || !legacyUnitPrice_(room.price_amount)) {
+      room.price_amount = null;
+      room.price_source = null;
+    }
+  }
+  const priced = booked.filter(room => room.price_amount !== null);
+  sales.price_basis = 'ledger';
+  sales.priced_reserved = priced.length;
+  sales.revenue = priced.length === booked.length ? priced.reduce((sum,room) => sum + room.price_amount, 0) : null;
+}
 function compactState_(state) {
   // Raw page text remains in the private snapshot; the editor needs labels only.
   (state.entries || []).forEach(entry => {
+    legacySalesLedger_(entry.result && entry.result.selected_day_sales, entry.result && entry.result.date);
     Object.keys(entry.item_groups || {}).forEach(group => {
       entry.item_groups[group] = entry.item_groups[group].map(item => {
         const small = {};
@@ -366,7 +395,7 @@ function legacySalesRow_(entry, card, check, period, state) {
   const catalog = legacyCatalogPrice_((entry.catalog_prices || {})[id] || (check && check.catalog_price), id, period.day);
   return {room:check ? check.room : card.title, item_key:id, source_url:check ? check.source_url : card.itemUrl,
     availability_state:state, sale_confirmed:state === 'closed', registered:!!check,
-    price_amount:manual || catalog || observed || null, price_source:manual ? 'manual' : catalog ? 'catalog_high' : observed ? 'selected_date' : null,
+    price_amount:manual || catalog || null, price_source:manual ? 'manual' : catalog ? 'catalog_high' : null,
     observed_price_amount:observed, observed_price_origin:origin || null,
     observed_price_issue:observed ? null : (check && check.observed_price_issue || (state === 'closed' ? 'closed_hidden' : 'missing'))};
 }
@@ -477,7 +506,7 @@ function legacySalesForEntry_(entry, work, peers, period) {
   const booked = rows.filter(x => x.sale_confirmed), priced = booked.filter(x => x.price_amount !== null);
   if (!sameCapture && (rows.length !== fact.total || booked.length !== fact.reserved)) return null;
   return {date:period.day, reserved:booked.length, available:rows.length-booked.length, total:rows.length,
-    registered:entry.rooms.length, added:rows.filter(x => !x.registered).length, priced_reserved:priced.length,
+    registered:entry.rooms.length, added:rows.filter(x => !x.registered).length, priced_reserved:priced.length, price_basis:'ledger',
     revenue:priced.length === booked.length ? priced.reduce((sum,row) => sum + row.price_amount,0) : null, rooms:rows};
 }
 
@@ -560,7 +589,7 @@ function restoreLegacyBookingLabels_(state, workspaceId, outcome) {
       if (check.availability_state === 'closed' && card.availabilityState === 'closed' && card.availabilityEvidence !== true
           && !labels.has('예약가능') && card.detailAvailability !== 'available' && (label || check.sale_confirmed === true)) {
         if (label) receipts.push([check,label]);
-        prices.push(check.price_amount);
+        prices.push(['manual','catalog_high'].includes(check.price_source) ? check.price_amount : null);
       } else if (check.availability_state !== 'available' || card.availabilityState !== 'available'
                  || card.availabilityEvidence !== true || check.sale_confirmed === true || card.saleConfirmed === true
                  || card.detailAvailability === 'sold' || label || ['매진','예약완료','예매완료','판매완료'].some(s => labels.has(s))) continue;
@@ -574,7 +603,7 @@ function restoreLegacyBookingLabels_(state, workspaceId, outcome) {
       check.sale_confirmed = true; check.sale_basis = 'booking_closed'; check.source_status_labels = [label];
     }
     const sum = prices.every(p => Number.isSafeInteger(p) && p > 0) ? prices.reduce((a,b) => a+b,0) : null;
-    r.reservation_fact = {reserved:prices.length, total:names.size, revenue:Number.isSafeInteger(sum) ? sum : null};
+    r.reservation_fact = {reserved:prices.length, total:names.size, price_basis:'ledger', revenue:Number.isSafeInteger(sum) ? sum : null};
     r.booking_labels_revalidated = true;
     if (raw) raw.confirmed_sold = prices.length;
     if (r.status === '예약마감 관측 · 실제 매진 미확인') {
@@ -652,13 +681,14 @@ function deskHistory_(date) {
     for (const record of records) {
       if (!record || !(start <= record.date && record.date <= date)) continue;
       const row = pick(record, ['date', 'reserved', 'total', 'revenue', 'occupancy_evidence', 'counting_eligible',
-        'pricing_verified', 'observation_reason', 'review_recollection_pending']);
+        'pricing_verified', 'price_basis', 'observation_reason', 'review_recollection_pending']);
       if (record.business_adjustment) row.business_adjustment = pick(record.business_adjustment,
         ['policy_version', 'date', 'reason', 'assumed_closed', 'day_type', 'sufficient', 'weekday_rate', 'weekend_rate']);
-      if (record.reservation_fact) row.reservation_fact = pick(record.reservation_fact, ['reserved', 'total', 'revenue']);
+      if (record.reservation_fact) row.reservation_fact = pick(record.reservation_fact, ['reserved', 'total', 'revenue', 'price_basis']);
       if (Object.prototype.hasOwnProperty.call(record, 'selected_day_sales')) {
+        legacySalesLedger_(record.selected_day_sales,record.date);
         row.selected_day_sales = record.selected_day_sales ? pick(record.selected_day_sales,
-          ['date', 'reserved', 'available', 'total', 'revenue', 'priced_reserved', 'registered', 'added']) : null;
+          ['date', 'reserved', 'available', 'total', 'revenue', 'priced_reserved', 'registered', 'added', 'price_basis']) : null;
       }
       if (record.raw_observation) row.raw_observation = pick(record.raw_observation, ['closed', 'total', 'confirmed_sold']);
       days.set(record.date, row);
@@ -930,7 +960,7 @@ function scheduledDailyCollection_() {
     if (active && !TERMINAL.includes(active.state)) return;
     const state = json_(current_().files['state.json']);
     if (!state.entries.some(e => !e.archived && !e.held)) return;
-    const result = dispatch_('collect', {kind: 'collect', date: date, all: true, change_review: true, revision: state.revision}, id, {scheduled_date: date});
+    const result = dispatch_('collect', {kind: 'collect', date: date, all: true, revision: state.revision}, id, {scheduled_date: date});
     props_().setProperty('DAILY_COLLECTION_DATE', date);
     return result;
   });
@@ -1139,14 +1169,14 @@ function worker_(payload, nonce, context) {
     const saveReview = job.kind === 'approve-review' || (job.kind === 'apply' && job.payload.review_edit === true);
     const workerPayload = saveReview ? Object.assign({}, job.payload, {collect_after: false}) : job.payload;
     return {lease: job.lease, job: {kind: job.kind, payload: workerPayload}, bundle: Utilities.base64Encode(bundle), sha256: manifest.sha256,
-      catalog_history_as_of: job.kind === 'collect' && job.payload.all === true ? job.started_at.slice(0, 10) : null};
+      catalog_history_as_of: job.kind === 'catalog' && job.payload.all === true ? job.started_at.slice(0, 10) : null};
   }
   if (!same_(job.lease, payload.lease) || job.execution !== payload.execution) throw bridgeError_('INVALID_LEASE', '이 작업을 처리할 실행 권한이 일치하지 않습니다.');
   if (payload.action === 'commit' && current_().job_id === job.id) return {saved: true};
   if (TERMINAL.includes(job.state) || props_().getProperty('ACTIVE_JOB_ID') !== job.id) throw bridgeError_('JOB_NOT_ACTIVE', '종료되거나 중단된 작업입니다. 화면에서 새 작업을 시작해 주세요.');
   if (payload.action === 'catalog_history') {
-    if (job.kind !== 'collect' || job.payload.all !== true || !job.worker_started || ![1, 2, 3].includes(payload.week))
-      throw bridgeError_('INVALID_ACTION', '전체 수집의 객실 목록 대조 요청만 가능합니다.');
+    if (job.kind !== 'catalog' || job.payload.all !== true || !job.worker_started || ![1, 2, 3].includes(payload.week))
+      throw bridgeError_('INVALID_ACTION', 'AI 정보수집에서만 이전 객실 목록을 대조할 수 있습니다.');
     if (job.stopRequested) return {stopRequested: true};
     context.stage = 'catalog_history';
     return weeklyCatalogBundle_(job, payload.week);

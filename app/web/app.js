@@ -196,7 +196,7 @@ function normal(e) {
     !e.result.stale &&
     e.result.date === $("#checkin").value &&
     !e.changed && !e.proposal?.changed && !e.review_recollection_pending &&
-    e.result.counting_eligible === true && e.result.pricing_verified === true && !needsAttention(e)
+    e.result.counting_eligible === true && (e.result.price_basis === "ledger" || e.result.pricing_verified === true) && !needsAttention(e)
   );
 }
 function datedBookingItem(link, day, nextDay) {
@@ -391,11 +391,11 @@ function reviewKind(e) {
   if (e.archived) return null;
   if (e.result && !confirmedClosure(e) && (e.result.counting_eligible === undefined || e.result.pricing_verified === undefined)) return "source";
   if (e.review_kind !== undefined) {
-    return ["inventory", "source"].includes(e.review_kind) ? e.review_kind : e.result && !confirmedClosure(e) && (e.result.counting_eligible === false || e.result.pricing_verified === false) ? "source" : null;
+    return ["inventory", "source"].includes(e.review_kind) ? e.review_kind : e.result && !confirmedClosure(e) && (e.result.counting_eligible === false || (e.result.price_basis !== "ledger" && e.result.pricing_verified === false)) ? "source" : null;
   }
   const p = e.proposal || {}, r = e.result;
   const issue = r && ((r.status !== "정상" && !confirmedClosure(e))
-    || r.counting_eligible === false || r.pricing_verified === false
+    || r.counting_eligible === false || (r.price_basis !== "ledger" && r.pricing_verified === false)
     || (r.stale && !r.legacy && r.parser_stale_only !== true));
   if (!(e.changed || p.changed || p.collection_review || r?.collection_review || issue)) return null;
   if (p.error || p.collection_review || p.manual || e.room_authority === "manual") return "source";
@@ -543,7 +543,7 @@ async function refresh(force = false) {
     );
     $("#connection").dataset.status = data.preview ? "preview" : "ok";
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.22.0 · 수집기 " + data.version;
+    $("#version").textContent = "화면 2.22.1 · 수집기 " + data.version;
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -702,6 +702,24 @@ function rawObservationText(raw) {
 function observationReason(record) {
   return typeof record?.observation_reason === "string" ? record.observation_reason.trim() : "";
 }
+function ledgerUnitPrice(room) {
+  return ["manual", "catalog_high"].includes(room?.price_source) &&
+    Number.isSafeInteger(room.price_amount) && room.price_amount > 0 && room.price_amount <= 100000000 ? room.price_amount : null;
+}
+function ledgerSummaryRevenue(record) {
+  if (!Number.isInteger(record?.total) || record.total <= 0 ||
+      !Number.isInteger(record.reserved) || record.reserved < 0 || record.reserved > record.total) return null;
+  if (record.reserved === 0) return 0;
+  if (Object.hasOwn(record,"priced_reserved") && record.priced_reserved !== record.reserved) return null;
+  return record.price_basis === "ledger" && Number.isSafeInteger(record.revenue) &&
+    record.revenue > 0 ? record.revenue : null;
+}
+function historyLedgerRevenue(row) {
+  const sales = row.selected_day_sales;
+  if (sales && sales.date === row.date && sales.reserved === row.reserved && sales.total === row.total)
+    return ledgerSummaryRevenue(sales);
+  return ledgerSummaryRevenue(row);
+}
 function businessValue(e, mode = "adjusted") {
   const r = e.result;
   const plans = r?.duplicate_rate_plans || {}, groups = r?.excluded_group_offers || {};
@@ -715,11 +733,25 @@ function businessValue(e, mode = "adjusted") {
     && validInventory && r.total === expected && Number.isInteger(r.reserved) && r.reserved >= 0 && r.reserved <= r.total;
   const currentResult = r?.date === $("#checkin").value && !r.stale && !e.archived && !e.changed && !e.proposal?.changed && !e.review_recollection_pending;
   const confirmedClosed = evidence === "closed" && currentResult;
-  const priced = valid && Number.isFinite(e.price_amount) && e.price_amount >= 0;
+  let revenue = null;
+  if (valid) {
+    const sales = r.selected_day_sales;
+    if (sales && sales.date === r.date && sales.reserved === r.reserved && sales.total === r.total) {
+      revenue = ledgerSummaryRevenue(sales);
+    } else if (Array.isArray(r.room_checks)) {
+      const booked = r.room_checks.filter(c => c?.matched && c.sale_confirmed === true && !omitted.has(c.room));
+      if (booked.length === r.reserved && new Set(booked.map(c => c.room)).size === booked.length &&
+          booked.every(c => e.rooms.includes(c.room) && ledgerUnitPrice(c) !== null)) {
+        revenue = booked.reduce((sum,c) => sum + c.price_amount, 0);
+      }
+    } else {
+      revenue = ledgerSummaryRevenue(r);
+    }
+  }
   const raw = {valid, evidence, confirmedClosed, rawObservation:currentResult ? r.raw_observation : null,
     observation_reason:currentResult ? observationReason(r) : "",
     reserved: valid ? r.reserved : 0, total: valid ? r.total : 0,
-    rate: valid ? r.reserved / r.total : null, revenue: valid && Number.isFinite(r.revenue) ? r.revenue : priced ? r.reserved * e.price_amount : null};
+    rate: valid ? r.reserved / r.total : null, revenue};
   return operatingValue(raw, valid ? e.business_adjustment : null, r?.date, mode);
 }
 function operatingValue(raw, adjustment, date, mode) {
@@ -747,7 +779,7 @@ function occupancyValueText(value) {
 function historyValue(h, mode) {
   const evidence = occupancyEvidence(h), valid = evidence === "verified" || evidence === "legacy";
   return {...h, ...operatingValue({valid, evidence, confirmedClosed:evidence === "closed", rawObservation:h.raw_observation, reserved:h.reserved,
-    total:h.total, rate:h.rate, revenue:h.revenue}, valid ? h.business_adjustment : null, h.date, mode),
+    total:h.total, rate:h.rate, revenue:historyLedgerRevenue(h)}, valid ? h.business_adjustment : null, h.date, mode),
     rawReserved:h.reserved, rawTotal:h.total};
 }
 const expandedCompanies = new Set();
@@ -769,7 +801,7 @@ function rollup(values, expected = values.length) {
   const valid = values.filter(v => v.valid), priced = valid.filter(v => v.revenue != null);
   const sum = (rows, field) => rows.reduce((n,v) => n + v[field], 0);
   const closedCount = values.filter(v => v.confirmedClosed).length;
-  const complete = values.length === expected && valid.length + closedCount === expected && priced.length === valid.length;
+  const complete = values.length === expected && valid.length + closedCount === expected;
   const total = complete ? sum(valid, "total") : 0, reserved = complete ? sum(valid, "reserved") : 0;
   const verified = valid.filter(v => v.evidence === "verified").length;
   return {valid:complete && valid.length > 0, complete, observed:valid.length, priced:priced.length, total, reserved,
@@ -797,9 +829,9 @@ function unitDetail(e, value) {
     if (typeof baseRoom === "string") return `<tr class="unit-row"><td>　　${esc(room)}</td><td>연박 요금제 · 객실 수 제외</td><td colspan="5">${esc(baseRoom)}</td></tr>`;
     const sold = checked && (e.result.reserved === e.result.total || booked.has(room));
     const check = (e.result?.room_checks || []).find(item => item.room === room);
-    const price = check ? check.price_amount : e.price_amount;
+    const price = ledgerUnitPrice(check);
     const amount = !checked ? null : value.closed || !sold ? 0 : price;
-    const priceLabel = check ? ({selected_date:"선택 날짜 수집", manual:"직접 입력", catalog_high:"AI 원장 최고단가", catalog:"이전 참고 가격"}[check.price_source] || "금액 미확인") : e.rooms.length === 1 ? "개별 단가" : "분류 기준단가";
+    const priceLabel = price === null ? "원장 단가 미확인" : check.price_source === "manual" ? "직접 입력" : "AI 원장 최고가";
     return `<tr class="unit-row"><td>　　${esc(room)}</td><td>${value.confirmedClosed ? "영업 제외 확인" : !checked ? "미확인" : value.closed ? "미영업 추정" : sold ? "예약 마감" : "마감 아님"}</td><td></td><td>${money(price)}</td><td>${money(amount)}</td><td>${priceLabel}</td><td><button class="icon-button" data-unit-price="${e.key}" data-unit-index="${i}" title="이 동의 단가 수정" aria-label="${esc(room)} 단가 수정" ${data.busy ? "disabled" : ""}>${icon("pencil")}</button></td></tr>`;
   }).join("");
 }
@@ -862,7 +894,7 @@ function cleanHistory(history) {
         total:null, reserved:null, rate:null, revenue:null});
       continue;
     }
-    days.set(date, {...h, date, stamp, rate: h.reserved / h.total, revenue: Number.isFinite(h.revenue) && h.revenue >= 0 ? h.revenue : null});
+    days.set(date, {...h, date, stamp, rate: h.reserved / h.total, revenue: historyLedgerRevenue(h)});
   }
   return [...days.values()].sort((a, b) => a.stamp - b.stamp);
 }
@@ -1478,7 +1510,7 @@ function openReviewEditor(entry) {
     <label>개별 객실 목록 <small>한 줄에 실제 객실 하나</small><textarea id="reviewRoomNames" rows="8">${esc(initial)}</textarea></label>
     <div id="reviewInventoryHint"></div><div id="reviewRoomDiff" aria-live="polite"></div>
     <label class="review-base-price">공통 기준금액 (원)<input id="reviewBasePrice" inputmode="numeric" value="${esc(initialPrice)}" placeholder="자동 수집하려면 비워 두세요"><small>객실별 직접 금액이 우선 적용됩니다. 수집 가격과 직접 입력을 구분해 저장합니다.</small></label>
-    <div class="review-price-wrap"><table class="review-prices"><thead><tr><th>객실</th><th>선택 날짜 수집 금액</th><th>직접 금액 (원)</th></tr></thead><tbody id="reviewRoomPrices"></tbody></table></div>
+    <div class="review-price-wrap"><table class="review-prices"><thead><tr><th>객실</th><th>수집 시 원장 단가</th><th>직접 금액 (원)</th></tr></thead><tbody id="reviewRoomPrices"></tbody></table></div>
     <p class="review-save-help">DB 저장만 진행합니다. 수정한 캠핑장은 모아서 일괄 재집계하고, 객실 수·예약 상태·금액이 확인되면 통계에 다시 포함됩니다.</p></div>`,
     [["닫기", () => { $("#dialog").close(); renderChanges(); icons(); }], ["DB 수정 저장", async () => {
       const draft = {rooms: $("#reviewRoomNames").value, price: $("#reviewBasePrice").value, unit_prices: {...unitPrices}, revision};
@@ -1519,7 +1551,7 @@ function openReviewEditor(entry) {
     $("#reviewRoomDiff").innerHTML = `<p>현재 DB ${entry.rooms.length}개 → 저장할 목록 ${rooms.length}개</p>${diffNotes({added, removed})}${removed.length ? '<label class="manual-authority"><input type="checkbox" id="reviewRemovalConfirmed">이름 변경·삭제로 목록에서 빠지는 객실을 확인했습니다</label>' : ""}`;
     $("#reviewRoomPrices").innerHTML = rooms.map((room, index) => {
       const check = checks.get(room);
-      const observedAmount = check?.observed_price_amount ?? (check?.price_source === "selected_date" ? check.price_amount : null);
+      const observedAmount = ledgerUnitPrice(check);
       const observed = currentPrices && Number.isFinite(observedAmount) ? money(observedAmount) : "미확인";
       return `<tr><th scope="row">${esc(room)}</th><td>${esc(observed)}</td><td><input data-review-price="${index}" data-review-room="${esc(room)}" aria-label="${esc(room)} 직접 금액" inputmode="numeric" value="${esc(unitPrices[room] ?? "")}" placeholder="자동 / 공통금액"></td></tr>`;
     }).join("");
@@ -2034,7 +2066,7 @@ function renderChanges() {
     const excludedLabel = excluded === ratePlans ? "연박 요금제" : "선택일 판매상품";
     const expected = match?.expected ?? r.physical_room_count ?? e.rooms.length;
     const prices = Number.isInteger(r.priced_rooms) ? `적용 단가 ${r.priced_rooms}/${expected}` : "적용 단가 미확인";
-    const sourceOnly = {title: "숙박일 예약 원본 확인", action: r.status || "숙박일의 객실 판매 상태와 1박 표시가를 확인하세요."};
+    const sourceOnly = {title: "숙박일 예약 원본 확인", action: r.status || "선택일의 객실별 예약 상태를 확인하세요."};
     const guidance = decisions.length ? {title:"객실 포함·제외 후보", action:decisions.map(item =>
       item.title + (item.reason ? " · " + item.reason : "")).join(" / ")} : stage === "saved" ? action :
       !roomReview && !["pricing", "availability"].includes(stage) ? sourceOnly : diagnosis || action;
@@ -2275,6 +2307,7 @@ function changeReviewText(job) {
       && Number.isSafeInteger(unsaved.collection_failed) && unsaved.collection_failed >= 0 && unsaved.collection_failed <= unsaved.pending) {
     return `점검 결과 미저장 · 시작 시 점검 대상 ${unsaved.pending}개 분류 · 수집 실패·미완료 ${unsaved.collection_failed}개`;
   }
+  if (job.change_review_requested === false && job.kind === "collect" && job.scheduled_date) return "등록 사이트의 당일 예약 상태 수집";
   if (!job.scheduled_date && !job.change_review_requested) return "";
   if (job.state === "queued") return "변경 점검 대기 중";
   if (job.state === "running") return "수집 중 · 변경 점검 결과 저장 전";

@@ -57,8 +57,8 @@ READ_DETAIL = r"""
       const statuses = indicators.filter(n => visible(n) && !n.closest('nav,[role="navigation"],[role="progressbar"],[class*="step" i]'))
         .map(n => {
           const label = text(n) || n.getAttribute('aria-label') || '';
-          if ((n.disabled === true || n.getAttribute('aria-disabled') === 'true')
-              && /^(?:예약하기|예약가능|즉시예약|지금예약|예약신청)$/.test(norm(label))) return '예약불가';
+          if (/^(?:예약하기|예약가능|즉시예약|지금예약|예약신청)$/.test(norm(label)))
+            return n.disabled === true || n.closest('[aria-disabled="true"],fieldset[disabled]') ? '예약불가' : '예약가능';
           return label;
         }).filter(label => label.length <= 32);
       blocks.set(value, statuses);
@@ -80,14 +80,14 @@ READ_DETAIL = r"""
 # A booking form can render the stay selector before it renders the invoice.
 # Re-read the same bounded DOM after a short settle when either field is absent.
 SETTLED_DETAIL = """
-async title => {
+async ({title, statusOnly}) => {
   const read = (""" + READ_DETAIL + """);
   const initial = read(title);
   if (!initial || initial.blocked) return initial;
-  const hasQuote = initial.blocks.some(section => /[0-9,]+\\s*원/.test(section.text));
+  const hasQuote = !statusOnly && initial.blocks.some(section => /[0-9,]+\\s*원/.test(section.text));
   const hasStatus = initial.blocks.some(section => section.statuses.some(label =>
-      /^(?:매진|마감|예약마감|예약완료|예매완료|판매완료|휴장|휴무|예약불가)$/.test(label.replace(/\\s/g, ''))));
-  if (hasQuote && hasStatus) return initial;
+      /^(?:매진|마감|예약마감|예약가능|예약완료|예매완료|판매완료|휴장|휴무|예약불가)$/.test(label.replace(/\\s/g, ''))));
+  if (hasStatus && (statusOnly || hasQuote)) return initial;
   await new Promise(resolve => setTimeout(resolve, 850));
   return read(title);
 }
@@ -98,7 +98,7 @@ QUOTE = re.compile(r"(?:1\s*박\s*(?:요금|가격|금액)|(?:기본\s*)?(?:숙�
 STATUSES = CONFIRMED_SALE_LABELS | DETAIL_NON_OPERATING | DETAIL_UNAVAILABLE | BOOKING_CLOSED_LABELS | {"예약가능"}
 
 
-def detail_proof(page, card, checkin):
+def detail_proof(page, card, checkin, *, status_only=False):
     if not dated_item_url(page.get("url"), card["itemKey"], checkin) or normalize(page.get("title")) != normalize(card["title"]):
         return {"detailCheck": "unverified"}
     amounts, labels, verified, ambiguous = set(), set(), False, False
@@ -120,6 +120,8 @@ def detail_proof(page, card, checkin):
         lines = [line.strip() for line in block.splitlines() if line.strip()]
         if any(WEATHER_CLOSURE.fullmatch(normalize(label)) for label in [*lines, *section.get("statuses", [])]):
             labels.add("휴장")
+        if status_only:
+            continue
         for index, line in enumerate(lines):
             for candidate in (line, line + " " + lines[index + 1] if index + 1 < len(lines) else ""):
                 quote = QUOTE.fullmatch(candidate)
@@ -131,10 +133,12 @@ def detail_proof(page, card, checkin):
                 ambiguous = True
     if not verified:
         return {"detailCheck": "unverified"}
-    amount = next(iter(amounts)) if len(amounts) == 1 and 0 not in amounts and not ambiguous else None
-    proof = {"detailCheck": "verified", "detailPriceAmount": amount, "detailStatusLabels": sorted(labels)}
+    proof = {"detailCheck": "verified", "detailStatusLabels": sorted(labels)}
     if page.get("overnightUnit") is True:
         proof["detailOvernightUnit"] = True
+    if status_only:
+        return proof
+    proof["detailPriceAmount"] = next(iter(amounts)) if len(amounts) == 1 and 0 not in amounts and not ambiguous else None
     if ambiguous:
         proof["detailPriceIssue"] = "range"
     elif len(amounts) > 1 or 0 in amounts:
@@ -150,8 +154,8 @@ class DetailReader:
         self.remaining_seconds = 360
         self.blocked = False
 
-    def read(self, context, cards, checkin):
-        candidates = {(checkin, card["itemKey"], normalize(card["title"])): card for card in cards
+    def read(self, context, cards, checkin, *, status_only=False):
+        candidates = {(checkin, card["itemKey"], normalize(card["title"]), status_only): card for card in cards
                       if dated_item_url(card.get("itemUrl"), card.get("itemKey", ""), checkin)}
         titles_per_item = Counter(key[1] for key in candidates)
         unseen = [(key, card) for key, card in candidates.items() if titles_per_item[key[1]] == 1
@@ -188,12 +192,12 @@ class DetailReader:
                         if key in self.cache:
                             continue
                         try:
-                            value = page.wait_for_function(SETTLED_DETAIL, arg=card["title"], polling=250,
+                            value = page.wait_for_function(SETTLED_DETAIL, arg={"title": card["title"], "statusOnly": status_only}, polling=250,
                                                            timeout=self._timeout(deadline, 2500)).json_value()
                             if value.get("blocked"):
                                 self.blocked = True
                                 break
-                            self.cache[key] = detail_proof(value, card, checkin)
+                            self.cache[key] = detail_proof(value, card, checkin, status_only=status_only)
                         except Exception:
                             self.cache[key] = {"detailCheck": "unavailable"}
                 finally:

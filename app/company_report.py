@@ -5,7 +5,7 @@ import math
 import re
 from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Font, PatternFill
-from booking_pricing import PRICE_SOURCE_LABELS, pending_detail_reads
+from booking_pricing import PRICE_SOURCE_LABELS, ledger_rate, pending_detail_reads
 from booking_business import (entry_counting_blocked, normalize_history, observed_day_sales, percent_number_format,
                               reviewed_histories, selected_sales_summary, unique_dated_entries, valid_counts, valid_day)
 
@@ -110,7 +110,7 @@ def _add_review_view(wb, state, protected):
     ws["J1"].comment = Comment("선택 날짜·상품이 확인된 마감, 예약마감, 매진 및 판매 완료 표시를 예약 완료로 집계합니다. 휴장·판매 제한·원본 미확인은 제외합니다.", "Camping Insights")
     labels = {"pricing": "금액 확인", "availability": "마감 원인 확인", "inventory": "객실 구성 확인", "source": "예약 원본 확인"}
     actions = {
-        "pricing": "금액 미확인 객실의 원본 금액 확인·입력 → DB 저장 → 수정 캠핑장 일괄 재집계",
+        "pricing": "금액 미확인 객실은 AI 정보 수집으로 기준 단가 확인 또는 직접 단가 입력 → 일괄 저장",
         "availability": "객실별 예약 상태와 휴장·판매중지 등 충돌 여부 확인 → 필요한 DB 수정·저장 → 일괄 재집계",
         "inventory": "실물 객실 수·판매상품 중복 확인 → 객실 목록 수정·저장 → 일괄 재집계",
         "source": "예약 원본 경로·누락 객실 확인 → DB 대조 및 필요한 수정·저장 → 일괄 재집계",
@@ -144,7 +144,8 @@ def _add_review_view(wb, state, protected):
             sum(c.get("sale_confirmed") is True and availability(c) == "closed" for c in matched_checks)
             if matched_checks and all(type(c.get("sale_confirmed")) is bool for c in matched_checks) else "미확인")
         identified = [c for c in checks if c.get("matched") is True or c.get("identity_item_key")]
-        missing_price = [c["room"] for c in identified if c.get("room") and (not _amount(c.get("price_amount")) or c.get("price_amount") == 0)]
+        priced_rooms = sum(ledger_rate(c) is not None for c in identified)
+        missing_price = [c["room"] for c in identified if c.get("room") and ledger_rate(c) is None]
         missing_rooms = [c["room"] for c in checks if c.get("room") and c.get("matched") is not True and not c.get("identity_item_key")]
         if not checks:
             missing_rooms = r.get("missing_rooms") or []
@@ -155,8 +156,8 @@ def _add_review_view(wb, state, protected):
         waiting = pending and not entry.get("review_recollection_attempted")
         status = "DB 저장 완료 · 재집계 대기" if waiting else "저장 DB 유지 · 재점검 필요" if pending else "집계 제외 · 점검 필요"
         action = "수정 캠핑장 일괄 재집계" if waiting else actions[kind]
-        if not waiting and kind in {"pricing", "availability"} and pending_detail_reads(checks, sale=kind == "availability"):
-            action = "선택 날짜 상품 상세 재조회 · 동별 단가 시트에서 객실별 조회 사유 확인"
+        if not waiting and kind == "availability" and pending_detail_reads(checks, sale=True):
+            action = "선택 날짜 상품 상세에서 예약 상태 재확인"
         reason = (r.get("previous_status") if r.get("status") == "수정 저장 완료 · 재수집 대기" else r.get("status"))
         reason = reason or proposal.get("review_reason") or proposal.get("error") or "객실 DB 변경 확인 필요"
         match = entry.get("room_match") or {}
@@ -165,15 +166,15 @@ def _add_review_view(wb, state, protected):
         catalog_label = {"matched": "등록 객실의 상품 ID 전부 확인", "partial": "일부 등록 객실만 연결",
                          "registered": "등록 ID 원본 재확인", "unverified": "상품 ID 미확인"}.get(catalog.get("status"))
         if not waiting and (catalog.get("status") == "matched" or match.get("status") == "matched"):
-            if kind in {"availability", "pricing", "source"}:
-                action = "등록 객실명 유지 · 선택 날짜의 예약 원본과 표시가 재조회"
+            if kind in {"availability", "source"}:
+                action = "등록 객실명 유지 · 선택 날짜의 예약 상태 재확인"
         if not waiting and group.get("status") == "matched" and group.get("matched_groups") == len(entry["rooms"]):
-            action = "등록 구역명 유지 · 구역에 연결된 개별 상품의 선택 날짜 재고·표시가 재조회"
+            action = "등록 구역명 유지 · 구역에 연결된 개별 상품의 선택 날짜 예약 상태 재확인"
         match_label = {"matched": "객실 목록 일치", "partial": "일부 객실 일치", "quantity": "실물 수량 확인 필요",
                        "unverified": "객실 목록 미확인"}.get(match.get("status"), "판정 기록 없음")
         _append(ws, [str(entry.get("company_id", "")), entry.get("major") or entry["sheet_title"], entry["sheet_title"],
                      day, labels[kind], len(entry.get("rooms", [])), r.get("matched"), available, closed, confirmed,
-                     r.get("priced_rooms"), "\n".join(missing_price), "\n".join(missing_rooms), status, reason, action, url, previous_url,
+                     priced_rooms if checks else None, "\n".join(missing_price), "\n".join(missing_rooms), status, reason, action, url, previous_url,
                      match_label, match.get("matched"), match.get("expected"), match.get("excluded_offers"),
                      catalog_label, catalog.get("matched"), catalog.get("registered_only"), catalog.get("source_checked_at"),
                      group.get("matched_groups"), group.get("matched_units"), group.get("source_checked_at")], (), ())
@@ -235,12 +236,15 @@ def add_company_views(wb, state, histories):
                 coverage.append(f"과거 근거 미기록 {legacy}")
             if unpriced:
                 coverage.append(f"금액 미확인 {unpriced}")
-            incomplete_company = label == "업체 합계" and (len(measured) + closed < count or unpriced)
+            legacy_unpriced = any(not _amount(h.get("revenue")) and h.get("price_basis") != "ledger" for h in measured)
+            incomplete_company = label == "업체 합계" and (len(measured) + closed < count or legacy_unpriced)
             if incomplete_company:
                 coverage.append("업체 합계 제외")
             empty = [None, None, None, None, 0]
             raw = empty if incomplete_company else _summary(rows, False)
             adjusted = empty if incomplete_company else _summary(rows, True)
+            if unpriced:
+                raw[3] = adjusted[3] = None
             facts = [r["reservation_fact"] for r in rows if r.get("reservation_fact")
                      and r.get("occupancy_evidence") != "closed" and not r.get("review_recollection_pending")]
             chosen = [fact for row in rows if (fact := selected_sales_summary(row.get("selected_day_sales"), d))]
@@ -305,10 +309,7 @@ def add_company_views(wb, state, histories):
                                      "연박 요금제 · 객실 수 제외", None, base_room, None, None, None], (), (5,8,10))
                     continue
                 check = checks.get(room, {})
-                price = check.get("price_amount")
-                if (not _amount(price) or price == 0
-                        or check.get("price_source") not in PRICE_SOURCE_LABELS):
-                    price = None
+                price = ledger_rate(check)
                 room_identifiable = (ok and check.get("matched") is True and type(check.get("reserved")) is bool
                                      if check else identifiable)
                 sold = room_identifiable and (check["reserved"] if check else
@@ -334,9 +335,7 @@ def add_company_views(wb, state, histories):
                         status, room_identifiable, sold, closed = "예약 완료", True, True, False
                     elif check.get("availability_state") == "available":
                         status, room_identifiable, sold, closed = "예약 가능", True, False, False
-                source = PRICE_SOURCE_LABELS.get(check.get("price_source"))
-                if source and check.get("price_source") == "selected_date" and check.get("observed_price_origin") == "detail":
-                    source = "선택 날짜 상품 상세"
+                source = PRICE_SOURCE_LABELS[check["price_source"]] if price is not None else None
                 _append(detail, [str(cid), name, e["sheet_title"], room, price, r.get("date"), status,
                                  None if not room_identifiable else 0 if closed or not sold else price, display,
                                  check.get("observed_price_amount"), source, detail_status.get(check.get("detail_check"))], (), (5,8,10))

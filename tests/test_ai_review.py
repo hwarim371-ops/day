@@ -54,17 +54,17 @@ class CodexReviewedRooms(unittest.TestCase):
         self.assertFalse(self.manager.busy())
         return self.manager.job
 
-    def test_verified_addition_recounts_saved_db_and_survives_cloud_roundtrip(self):
+    def test_legacy_dated_review_counts_only_registered_sites_and_survives_cloud_roundtrip(self):
         before = self.manager.store.db.read_bytes()
         job = self.run_review(self.snapshot("B-1", "B-2", "B-3"))
         report = job["ai_review"]
         self.assertEqual(job["normal"], 1, job["message"])
-        self.assertEqual((report["changed_entries"], report["verified_after_fix"]), (1, 1))
-        self.assertEqual(report["rows"][0]["added"], [{"title": "B-3", "item_key": "product:/booking/3/bizes/200/items/3"}])
-        self.assertEqual(report["rows"][0]["outcome"], "fixed_verified")
-        self.assertEqual(self.manager.data["results"][self.key]["total"], 3)
-        self.assertEqual(self.manager.store.entries()[0][2].rooms, ["B-1", "B-2", "B-3"])
-        self.assertEqual(next(self.manager.store.home.glob("수정전_*/" + self.manager.store.db.name)).read_bytes(), before)
+        self.assertEqual((report["changed_entries"], report["verified_after_fix"]), (0, 0))
+        self.assertFalse(report["rows"][0].get("added"))
+        self.assertEqual(report["rows"][0]["outcome"], "verified")
+        self.assertEqual(self.manager.data["results"][self.key]["total"], 2)
+        self.assertEqual(self.manager.store.entries()[0][2].rooms, ["B-1", "B-2"])
+        self.assertEqual(self.manager.store.db.read_bytes(), before)
         with ZipFile(BytesIO(pack(self.manager))) as archive:
             current = json.loads(archive.read("state.json"))
             self.assertEqual(current["job"]["ai_review"], report)
@@ -72,14 +72,14 @@ class CodexReviewedRooms(unittest.TestCase):
         self.assertEqual(replay["ai_review"]["changed_entries"], 0)
         self.assertEqual(replay["ai_review"]["rows"][0]["outcome"], "verified")
 
-    def test_stable_product_rename_keeps_existing_rate(self):
+    def test_stable_product_with_different_display_name_preserves_registered_name_and_rate(self):
         original = self.snapshot("B-1", "B-2")
         self.manager.data["catalogs"][self.entry.company_id] = {"snapshot": original}
         self.manager.store.meta["unit_prices"] = {self.key: {"B-1": 45000}}
         job = self.run_review(self.snapshot("숲속-1", "B-2"))
-        self.assertEqual(self.manager.store.entries()[0][2].rooms, ["숲속-1", "B-2"], job["message"])
-        self.assertEqual(self.manager.store.meta["unit_prices"][self.key], {"숲속-1": 45000})
-        self.assertEqual(job["ai_review"]["rows"][0]["renamed"][0]["before"], "B-1")
+        self.assertEqual(self.manager.store.entries()[0][2].rooms, ["B-1", "B-2"], job["message"])
+        self.assertEqual(self.manager.store.meta["unit_prices"][self.key], {"B-1": 45000})
+        self.assertFalse(job["ai_review"]["rows"][0].get("renamed"))
 
     def test_changed_second_read_manual_and_wrong_date_do_not_modify_ledger(self):
         before = self.manager.store.db.read_bytes()
@@ -93,7 +93,7 @@ class CodexReviewedRooms(unittest.TestCase):
         self.manager.store.meta["manual_rooms"] = {self.key: {"rooms": self.entry.rooms}}
         report = self.run_review(valid)["ai_review"]
         self.assertEqual(self.manager.store.db.read_bytes(), before)
-        self.assertEqual(report["needs_review"], 1)
+        self.assertEqual(report["changed_entries"], 0)
         self.assertTrue(report["rows"][0]["reason"])
 
     def restored_unit(self, number):
@@ -107,7 +107,7 @@ class CodexReviewedRooms(unittest.TestCase):
             u["itemKey"]: {"mode": "include", "title": u["title"]} for u in units}}
         return meta["room_rules"][self.entry.company_id]
 
-    def test_restores_only_confirmed_returning_products_and_preserves_existing_prices(self):
+    def test_returning_products_remain_archived_until_catalog_collection(self):
         units = [self.restored_unit(i) for i in (3, 4, 5)]
         self.configure_inactive(*units)
         prices = {"B-1": 47000, "B-3": 52000}
@@ -117,17 +117,17 @@ class CodexReviewedRooms(unittest.TestCase):
         job = self.run_review(view)
         self.assertEqual(job["normal"], 1, job["message"])
         row = job["ai_review"]["rows"][0]
-        self.assertEqual(row["outcome"], "fixed_verified")
-        self.assertEqual(row["restored"], [{"title": u["title"], "item_key": u["itemKey"]} for u in units[:2]])
-        self.assertEqual(row["added"], [])
-        self.assertEqual(self.manager.store.meta["auto_inactive_rooms"][self.key], [units[2]])
+        self.assertEqual(row["outcome"], "verified")
+        self.assertFalse(row.get("restored"))
+        self.assertFalse(row.get("added"))
+        self.assertEqual(self.manager.store.meta["auto_inactive_rooms"][self.key], units)
         self.assertEqual(self.manager.store.meta["unit_prices"][self.key], prices)
-        self.assertEqual(self.manager.store.entries()[0][2].rooms, ["B-1", "B-2", "B-3", "B-4"])
-        self.assertEqual(self.manager.data["results"][self.key]["total"], 4)
-        self.assertEqual(next(self.manager.store.home.glob("수정전_*/" + self.manager.store.db.name)).read_bytes(), before)
+        self.assertEqual(self.manager.store.entries()[0][2].rooms, ["B-1", "B-2"])
+        self.assertEqual(self.manager.data["results"][self.key]["total"], 2)
+        self.assertEqual(self.manager.store.db.read_bytes(), before)
         with ZipFile(BytesIO(pack(self.manager))) as archive:
             self.assertEqual(json.loads(archive.read("state.json"))["job"]["ai_review"]["rows"][0], row)
-            self.assertEqual(json.loads(archive.read("catalog.json"))["auto_inactive_rooms"][self.key], [units[2]])
+            self.assertEqual(json.loads(archive.read("catalog.json"))["auto_inactive_rooms"][self.key], units)
         self.assertEqual(self.run_review(view)["ai_review"]["changed_entries"], 0)
 
     def test_unproven_restorations_preserve_ledger_and_archive(self):

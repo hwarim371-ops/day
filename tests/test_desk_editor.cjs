@@ -3,11 +3,11 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs"), vm = require("node:vm");
 const app = fs.readFileSync("app/web/app.js","utf8");
-const helpers = app.slice(app.indexOf("function datedBookingItem"), app.indexOf("function savedRoomIdentities"))
+const helpers = app.slice(app.indexOf("function ledgerUnitPrice"),app.indexOf("function ledgerSummaryRevenue")) + app.slice(app.indexOf("function datedBookingItem"), app.indexOf("function savedRoomIdentities"))
   + app.slice(app.indexOf("function confirmedClosure"), app.indexOf("function rawAvailabilityOnly"))
   + app.slice(app.indexOf("function historyStamp"), app.indexOf("function cleanHistory"));
 const metrics = fs.readFileSync("app/web/desk-metrics.js","utf8");
-Object.assign(global,vm.runInNewContext(helpers + metrics + "\n({deskCheckedItem,deskReservationClearsReview,deskSelectedRooms})", {URL}));
+Object.assign(global,vm.runInNewContext(helpers + metrics + "\n({ledgerUnitPrice,deskCheckedItem,deskReservationClearsReview,deskSelectedRooms})", {URL}));
 const {render, selectedChecks, observation} = require("../app/web/desk-editor.js");
 
 const day = "2026-12-06";
@@ -17,12 +17,11 @@ const available = {room:"A", matched:true, identity_item_key:"product:/booking/3
 const entry = {company_id:"123", key:"123-a", major:"업체", sheet_title:"객실분류", rooms:["A", "B"],
   unit_prices:{A:110000}, price:"", result:{date:day, room_checks:[available]}};
 
-test("업체 원본의 선택일 표시가와 사용자 입력 단가를 구별한다", () => {
+test("당일 예약 상태와 원장 단가를 표시하고 예약 원본의 가격은 사용하지 않는다", () => {
   const html = render(entry, null, {day});
-  assert.match(html, /134,000원/);
+  assert.doesNotMatch(html, /134,000원/);
   assert.match(html, /data-desk-room-price[^>]+value="110000"/);
-  assert.match(html, /표시가 134,000원/);
-  assert.doesNotMatch(html, /110,000원/);
+  assert.match(html, /수집 시 원장 단가 110,000원/);
   assert.match(html, /checkin=20261206&amp;checkout=20261207/);
   assert.equal((html.match(/data-desk-room-name /g) || []).length, 2);
   assert.match(render({...entry, archived:true}, null, {day}), /<fieldset[^>]+disabled/);
@@ -34,7 +33,7 @@ test("과거·미수집·기존 자료는 당일 방별 예약값 또는 가격�
       {result:{...entry.result, date:"2026-12-05"}}, {result:{...entry.result, stale:true}}, {result:{...entry.result, superseded:true}}]) {
     const html = render({...entry, ...changed}, null, {day});
     assert.doesNotMatch(html, /134,000원|desk-room-available/);
-    assert.match(html, /표시가 미확인/);
+    assert.match(html, /예약 상태 미확인/);
   }
   assert.equal(selectedChecks({...entry, result:{date:day,room_checks:[available, available]}}, day).get("A"), null);
 });
@@ -45,7 +44,7 @@ test("확인된 예약마감은 예약 완료로 표시하고 제한·충돌은 
   assert.equal(observation({...closed, sale_confirmed:true}).label, "예약 완료");
   assert.equal(observation({...closed, sale_confirmed:true, detail_availability:"conflict"}).label, "표시 충돌");
   assert.equal(observation({...closed, sale_confirmed:true, matched:false}).label, "미확인");
-  assert.equal(observation({price_amount:20000,price_source:"manual"}).amount, null);
+  assert.equal(observation({price_amount:20000,price_source:"manual"}).label, "미확인");
 });
 
 test("재접속한 로컬 편집의 객실·단가·확인과 소스 텍스트를 보존한다", () => {
@@ -118,7 +117,7 @@ test("날짜 미지정 원장 상품과 최고단가를 선택일 표시가·직
   assert.match(html,/AI 기준가 95,000원/); assert.match(html,/60,000–95,000원 · 2026-12-03 10:23/);
   assert.match(html,/원본 표시 · 1박 60,000~95,000원/);
   assert.match(html,/원장 연결 미확인 · 가격 미확인/);
-  assert.match(html,/134,000원/);assert.match(html,/data-desk-room-price[^>]+value="110000"/);
+  assert.doesNotMatch(html,/134,000원/);assert.match(html,/data-desk-room-price[^>]+value="110000"/);
   assert.doesNotMatch(html,/체크인 2026-12-03/);
   const grouped=render({...e,catalog_review:{...review,source_inventory_complete:false,unresolved_count:2}},null,{day});
   assert.match(grouped,/실물 수량 미확인 상품 2개/);
@@ -127,7 +126,7 @@ test("날짜 미지정 원장 상품과 최고단가를 선택일 표시가·직
   assert.match(untrusted,/AI 기준가 미확인/);
   const older={...available,price_source:"catalog_high",price_amount:95000,catalog_price:{...stored,item_key:item}};
   const cleared=render({...e,catalog_prices:{},result:{...e.result,room_checks:[older]}},null,{day});
-  assert.match(cleared,/선택일 적용 95,000원 · 원장 최고단가/);
+  assert.match(cleared,/수집 시 원장 단가 95,000원 · AI 원장 최고가/);
   assert.match(cleared,/AI 기준가 미확인/); assert.doesNotMatch(cleared,/<strong>AI 기준가 95,000원/);
   const failed=render({...entry, catalog_review:{...review,verified:false,reason:"상품 목록 미확인",needs_review:true}},null,{day});
   assert.match(failed,/판매상품 원본 미확인/); assert.doesNotMatch(failed,/판매상품 2개|AI 기준가 95,000원/);
@@ -147,7 +146,7 @@ test("수정 후 같은 원장을 재수집한 날에는 확인된 개별 자리
   const [live,ledger] = render(sample,null,{day}).split('<details class="desk-registered-editor"');
   assert.equal((live.match(/data-desk-live-room /g) || []).length,2);
   assert.match(live,/판매 자리 <b>2개<\/b> · 예약 가능 <b>1개<\/b> · 예약 완료 <b>1개/);
-  assert.match(live,/마감 후 미표시<\/td><td>50,000원<small>직접 입력/);
+  assert.match(live,/50,000원<small>직접 입력<\/small><\/td><td>50,000원/);
   assert.doesNotMatch(live,/통대관 A|재고 미확인|data-desk-room-name|data-desk-remove/);
   assert.equal((ledger.match(/data-desk-room-name /g) || []).length,4);
   assert.match(ledger,/대관 상품 예약 가능/); assert.match(ledger,/실물 객실 수 확인 필요/);
@@ -163,7 +162,7 @@ test("새로 판매한 개별 자리는 선택일 목록에만 추가하고 원�
   const saved={...entry,result:{...entry.result,checked_at:day+"T12:00:00",
     selected_day_sales:{date:day,total:1,available:1,reserved:0,added:1,registered:0,revenue:0,priced_reserved:0,rooms:[added]}}};
   const [live,ledger]=render(saved,null,{day}).split('<details class="desk-registered-editor"');
-  assert.match(live,/새 자리<\/a><small>원장 미등록/); assert.match(live,/40,000원/);
+  assert.match(live,/새 자리<\/a><small>원장 미등록/); assert.doesNotMatch(live,/40,000원/);
   assert.doesNotMatch(live,/data-desk-room-name|>A<\/a>/);
   assert.doesNotMatch(ledger,/새 자리|기존 이름 \d개가 목록에서 빠지는/);
   assert.equal((ledger.match(/data-desk-room-name /g)||[]).length,2);

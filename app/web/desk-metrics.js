@@ -114,7 +114,7 @@ function deskSelectedRooms(entry, day) {
 
 function deskSumRooms(category, rooms, day) {
   const booked = rooms.filter(room => room.sale_confirmed);
-  const priced = booked.filter(room => Number.isSafeInteger(room.price_amount) && room.price_amount > 0);
+  const priced = booked.filter(room => ledgerUnitPrice(room) !== null);
   category.capacity = rooms.length;
   category.reserved = booked.length;
   category.reservationRate = booked.length / rooms.length;
@@ -188,11 +188,9 @@ function deskCategory(entry, day, historyByKey, mode, parserVersion) {
     category.reason = "객실별 판매 근거와 집계 수량 대조 필요";
     return category;
   }
-  // Prices remain the collector's stored estimates; availability has its own evidence.
-  const fact = r.reservation_fact;
-  const sameFact = fact?.total === included.length && fact.reserved === booked.length;
-  const estimate = sameFact ? fact.revenue : r.status === "정상" && r.pricing_verified === true && r.counting_eligible === true ? r.revenue : null;
-  const revenue = Number.isSafeInteger(estimate) && estimate >= 0 ? estimate : null;
+  const bookedChecks = r.room_checks.filter(c => booked.includes(c.room));
+  category.missingPrices = bookedChecks.filter(c => ledgerUnitPrice(c) === null).length;
+  const revenue = category.missingPrices ? null : bookedChecks.reduce((sum,c) => sum + c.price_amount, 0);
   if (revenue === null) category.reason = "예약 완료 객실의 단가 확인";
   return deskApplyOperation(category, {date:day, reserved:booked.length, total:included.length, revenue},
     entry.business_adjustment, mode);
@@ -216,8 +214,8 @@ function deskHistoryCategory(category, row, mode) {
     category.reserved = sales.reserved;
     category.capacity = sales.total;
     category.reservationRate = sales.reserved / sales.total;
-    category.missingPrices = sales.reserved - sales.priced_reserved;
-    const revenue = !category.missingPrices && Number.isSafeInteger(sales.revenue) && sales.revenue >= 0 ? sales.revenue : null;
+    category.missingPrices = sales.reserved - (sales.price_basis === "ledger" ? sales.priced_reserved : 0);
+    const revenue = !category.missingPrices ? ledgerSummaryRevenue(sales) : null;
     category.partial = sales.total - sales.added < sales.registered;
     return deskApplyOperation(category, {...sales, revenue, date:row.date}, null, "raw");
   }
@@ -228,9 +226,9 @@ function deskHistoryCategory(category, row, mode) {
     category.capacity = fact.total;
     category.reserved = fact.reserved;
     category.reservationRate = fact.reserved / fact.total;
-    return deskApplyOperation(category, {...fact, date:row.date}, row.business_adjustment, mode);
+    return deskApplyOperation(category, {...fact, revenue:ledgerSummaryRevenue(fact), date:row.date}, row.business_adjustment, mode);
   }
-  if (row.occupancy_evidence !== "verified" || row.counting_eligible === false || row.pricing_verified === false
+  if (row.occupancy_evidence !== "verified" || row.counting_eligible === false || (row.pricing_verified === false && row.price_basis !== "ledger")
       || !deskQuantity(row.total, row.reserved)) return category;
   // Most historical rows only contain an occupancy estimate. Keep the
   // reservation rate empty unless the same stored observation confirms every sale.
@@ -240,7 +238,7 @@ function deskHistoryCategory(category, row, mode) {
     category.capacity = row.total;
     category.reservationRate = row.reserved / row.total;
   }
-  return deskApplyOperation(category, row, row.business_adjustment, mode);
+  return deskApplyOperation(category, {...row, revenue:ledgerSummaryRevenue(row)}, row.business_adjustment, mode);
 }
 
 function deskApplyOperation(category, result, adjustment, mode) {

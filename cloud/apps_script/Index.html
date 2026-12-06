@@ -1991,9 +1991,8 @@ dialog::backdrop {
 .desk-room-line + .desk-room-line { border-top: 1px solid #e7ede9; }
 .desk-room-head > :nth-child(3), .desk-room-line [data-desk-room-price] { text-align: right; }
 .desk-room-source { display: flex; gap: 2px 8px; align-items: baseline; flex-wrap: wrap; }
-.desk-room-observed, .desk-room-quoted { font-size: 12px; line-height: 1.5; }
-.desk-room-available, .desk-room-confirmed { color: var(--edit-green); font-weight: 600; }
-.desk-room-unknown, .desk-unquoted { color: var(--edit-amber); }
+.desk-room-quoted { font-size: 12px; line-height: 1.5; }
+.desk-unquoted { color: var(--edit-amber); }
 .desk-editor button { cursor: pointer; }
 .desk-editor .desk-room-remove {
   display: inline-flex; align-items: center; justify-content: center;
@@ -2078,7 +2077,9 @@ dialog::backdrop {
 .desk-room-source > small { flex-basis: 100%; font-size: 11px; color: var(--edit-muted); }
 @media (max-width: 760px) {
   .desk-sales-table th, .desk-sales-table td { padding: 6px 4px; font-size: 12px; }
-  .desk-sales-table :is(th,td):first-child { width: 33%; }
+  .desk-sales-table :is(th,td):first-child { width: 30%; }
+  .desk-sales-table :is(th,td):nth-child(2) { width: 25%; }
+  .desk-sales-table .desk-status { padding: 2px 4px; gap: 3px; font-size: 11px; }
 }
 
 :root {
@@ -2327,8 +2328,6 @@ body {
 .desk-selection-actions button[data-desk-action=collect]:enabled { color: var(--desk-green); border-color: #75a58f; }
 .desk-selection-actions svg { width: 14px; height: 14px; }
 .desk-table .desk-company.is-selected > td { background: #eff7f2; }
-.desk-table .desk-status[data-state=held] { color: #63512d; }
-.desk-table .desk-status[data-state=held]::before { background: #a68b58; }
 .desk-table .desk-company > td {
   height: 47px;
   padding: 7px 15px;
@@ -2365,17 +2364,28 @@ body {
 }
 .desk-expand:hover { color: var(--desk-green); background: transparent; }
 .desk-expand svg { width: 16px; height: 16px; }
-.desk-status { display: inline-flex; align-items: center; gap: 7px; color: #34473f; font-size: 12px; font-weight: 650; }
-.desk-status::before { content: ""; width: 8px; height: 8px; flex: none; border-radius: 50%; background: #7c8986; }
-.desk-status[data-state=ok]::before { background: #228456; }
-.desk-status[data-state=review] { color: #79500c; }
-.desk-status[data-state=review]::before { background: #c88719; }
-.desk-status[data-state=draft], .desk-status[data-state=pending] { color: #235a79; }
-.desk-status[data-state=draft]::before { background: #277eb4; }
-.desk-status[data-state=pending]::before { background: #459195; }
-.desk-status[data-state=conflict] { color: #983725; }
-.desk-status[data-state=conflict]::before { background: #b24330; }
-.desk-status[data-state=missing] { color: var(--desk-muted); }
+.desk-status {
+  --badge-bg: #f1f3f4; --badge-fg: #424e59; --badge-edge: #c3cbd0; --badge-sign: "?";
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%; vertical-align: middle;
+  padding: 2px 7px; border: 1px solid var(--badge-edge); border-radius: 5px;
+  background: var(--badge-bg); color: var(--badge-fg); font-size: 12px; font-weight: 650;
+  line-height: 1.45; word-break: keep-all; overflow-wrap: anywhere; text-align: start;
+}
+.desk-status-mark { flex: none; width: 12px; text-align: center; font: bold 13px/1 Arial, sans-serif; }
+.desk-status-mark::before { content: var(--badge-sign); }
+.desk-status[data-state=ok], .desk-status[data-state=available] {
+  --badge-bg: #e7f4ed; --badge-fg: #165b3d; --badge-edge: #9ec5ad; --badge-sign: "○";
+}
+.desk-status[data-state=ok] { --badge-sign: "✓"; }
+.desk-status[data-state=confirmed], .desk-status[data-state=draft], .desk-status[data-state=pending] {
+  --badge-bg: #eaf1fc; --badge-fg: #244c81; --badge-edge: #abc1e0; --badge-sign: "●";
+}
+.desk-status[data-state=draft] { --badge-sign: "✎"; }
+.desk-status[data-state=pending] { --badge-sign: "…"; }
+.desk-status[data-state=review] { --badge-bg: #fff2d8; --badge-fg: #754700; --badge-edge: #d9b971; --badge-sign: "!"; }
+.desk-status[data-state=held] { --badge-sign: "Ⅱ"; }
+.desk-status[data-state=conflict] { --badge-bg: #ffebe6; --badge-fg: #8a3024; --badge-edge: #dfafa4; --badge-sign: "×"; }
+.desk-status-reason { display: block; margin-top: 3px; color: var(--desk-muted); font-size: 11px; line-height: 1.4; }
 .desk-row-detail > td { max-width: 0; padding: 14px clamp(12px, 2vw, 32px) 18px; border-bottom: 1px solid #bcccc5; background: #fafcfb; }
 .desk-category { min-width: 0; }
 .desk-category + .desk-category { border-top: 1px solid var(--desk-rule); padding-top: 14px; margin-top: 16px; }
@@ -2483,18 +2493,17 @@ body {
   .desk-table .desk-company.is-open { background: #e9f4ef; }
   .desk-table .desk-company > td { display: block; padding: 0; height: auto; min-width: 0; border: 0; background: transparent; font-size: 13px; }
   .desk-table .desk-company > td:first-child { grid-column: 1 / 3; grid-row: 1; }
-  .desk-table .desk-company > td:nth-child(2) { grid-column: 1 / 3; grid-row: 2; color: var(--desk-muted); font-size: 11px; padding-left: 23px; }
+  .desk-table .desk-company > td:nth-child(2) { grid-column: 1; grid-row: 2; color: var(--desk-muted); font-size: 11px; padding-left: 23px; }
   .desk-table .desk-company > td:nth-child(2)::before { content: "확인된 자리 "; }
   .desk-table .desk-company > td:nth-child(3)::before { content: "예약률"; }
   .desk-table .desk-company > td:nth-child(4)::before { content: "추정 가동률"; }
   .desk-table .desk-company > td:nth-child(5)::before { content: "예상 매출"; }
   .desk-table .desk-company > td:nth-child(n+3):nth-child(-n+5) { grid-row: 3; }
   .desk-table .desk-company > td:nth-child(n+3):nth-child(-n+5)::before { display: block; margin: 0 0 1px; color: var(--desk-muted); font-weight: 500; font-size: 10px; }
-  .desk-table .desk-company > td:nth-child(6) { grid-column: 3; grid-row: 2; align-self: start; text-align: end; }
+  .desk-table .desk-company > td:nth-child(6) { grid-column: 2 / 4; grid-row: 2; align-self: start; text-align: end; }
   .desk-table .desk-company > td.desk-choice { grid-column: 3; grid-row: 1; justify-self: end; align-self: start; }
   .desk-table .desk-company > td.desk-choice label { min-height: 27px; }
   .desk-company .desk-status { font-size: 11px; gap: 4px; }
-  .desk-company .desk-status::before { width: 6px; height: 6px; }
   .desk-expand { min-height: 24px; gap: 6px; }
   .desk-place-link { font-size: 13px; }
   .desk-company-cell small { font-size: 10px; }
@@ -2608,7 +2617,7 @@ body {
           <label class="date-field"><i data-lucide="calendar-days"></i>
             <input id="checkin" type="date" aria-label="체크인 날짜" /></label>
           <button id="stop" class="danger hidden"><i data-lucide="square"></i>중지</button>
-          <button id="collectAll" title="당일 예약 목록의 사이트명과 마감 상태를 원장과 대조합니다"><i data-lucide="refresh-cw"></i><span class="desk-collect-caption">전체 수집<small>오늘 예약</small></span></button>
+          <button id="collectAll" title="등록 사이트를 당일 예약 목록과 대조해 예약 가능·마감 상태만 수집합니다"><i data-lucide="refresh-cw"></i><span class="desk-collect-caption">전체 수집<small>오늘 예약</small></span></button>
           <button id="deskAiCollect" class="primary" hidden title="상품 소개에서 사이트명·개수·사이트별 최고가를 수집합니다"><i data-lucide="scan-eye"></i><span class="desk-collect-caption">AI 정보 수집<small>사이트·최고가</small></span></button>
         </div>
       </header>
@@ -2809,7 +2818,7 @@ body {
             </div>
           </div>
           <div class="review-selection" id="reviewTriage">
-            <div><strong>최근 저장된 객실 대조 결과</strong><p>등록명과 예약상품의 연결 근거를 분류별로 확인할 수 있습니다. 예약 상태와 금액은 각 수집일 기준입니다.</p></div>
+            <div><strong>최근 저장된 객실 대조 결과</strong><p>등록명과 예약상품의 연결 근거를 분류별로 확인할 수 있습니다. 예약 상태는 선택한 날짜의 기록이며, 예상 매출은 수집 당시 원장 단가로 계산합니다.</p></div>
             <button data-triage="check" aria-pressed="true">객실·수량·원본 점검</button>
             <button data-triage="matched" aria-pressed="false">객실 연결 완료 · 예약·금액 확인</button>
             <button data-triage="decision" aria-pressed="false" hidden>객실 포함·제외 후보</button>
@@ -3421,7 +3430,7 @@ function deskSelectedRooms(entry, day) {
 
 function deskSumRooms(category, rooms, day) {
   const booked = rooms.filter(room => room.sale_confirmed);
-  const priced = booked.filter(room => Number.isSafeInteger(room.price_amount) && room.price_amount > 0);
+  const priced = booked.filter(room => ledgerUnitPrice(room) !== null);
   category.capacity = rooms.length;
   category.reserved = booked.length;
   category.reservationRate = booked.length / rooms.length;
@@ -3495,11 +3504,9 @@ function deskCategory(entry, day, historyByKey, mode, parserVersion) {
     category.reason = "객실별 판매 근거와 집계 수량 대조 필요";
     return category;
   }
-  // Prices remain the collector's stored estimates; availability has its own evidence.
-  const fact = r.reservation_fact;
-  const sameFact = fact?.total === included.length && fact.reserved === booked.length;
-  const estimate = sameFact ? fact.revenue : r.status === "정상" && r.pricing_verified === true && r.counting_eligible === true ? r.revenue : null;
-  const revenue = Number.isSafeInteger(estimate) && estimate >= 0 ? estimate : null;
+  const bookedChecks = r.room_checks.filter(c => booked.includes(c.room));
+  category.missingPrices = bookedChecks.filter(c => ledgerUnitPrice(c) === null).length;
+  const revenue = category.missingPrices ? null : bookedChecks.reduce((sum,c) => sum + c.price_amount, 0);
   if (revenue === null) category.reason = "예약 완료 객실의 단가 확인";
   return deskApplyOperation(category, {date:day, reserved:booked.length, total:included.length, revenue},
     entry.business_adjustment, mode);
@@ -3523,8 +3530,8 @@ function deskHistoryCategory(category, row, mode) {
     category.reserved = sales.reserved;
     category.capacity = sales.total;
     category.reservationRate = sales.reserved / sales.total;
-    category.missingPrices = sales.reserved - sales.priced_reserved;
-    const revenue = !category.missingPrices && Number.isSafeInteger(sales.revenue) && sales.revenue >= 0 ? sales.revenue : null;
+    category.missingPrices = sales.reserved - (sales.price_basis === "ledger" ? sales.priced_reserved : 0);
+    const revenue = !category.missingPrices ? ledgerSummaryRevenue(sales) : null;
     category.partial = sales.total - sales.added < sales.registered;
     return deskApplyOperation(category, {...sales, revenue, date:row.date}, null, "raw");
   }
@@ -3535,9 +3542,9 @@ function deskHistoryCategory(category, row, mode) {
     category.capacity = fact.total;
     category.reserved = fact.reserved;
     category.reservationRate = fact.reserved / fact.total;
-    return deskApplyOperation(category, {...fact, date:row.date}, row.business_adjustment, mode);
+    return deskApplyOperation(category, {...fact, revenue:ledgerSummaryRevenue(fact), date:row.date}, row.business_adjustment, mode);
   }
-  if (row.occupancy_evidence !== "verified" || row.counting_eligible === false || row.pricing_verified === false
+  if (row.occupancy_evidence !== "verified" || row.counting_eligible === false || (row.pricing_verified === false && row.price_basis !== "ledger")
       || !deskQuantity(row.total, row.reserved)) return category;
   // Most historical rows only contain an occupancy estimate. Keep the
   // reservation rate empty unless the same stored observation confirms every sale.
@@ -3547,7 +3554,7 @@ function deskHistoryCategory(category, row, mode) {
     category.capacity = row.total;
     category.reservationRate = row.reserved / row.total;
   }
-  return deskApplyOperation(category, row, row.business_adjustment, mode);
+  return deskApplyOperation(category, {...row, revenue:ledgerSummaryRevenue(row)}, row.business_adjustment, mode);
 }
 
 function deskApplyOperation(category, result, adjustment, mode) {
@@ -3625,24 +3632,23 @@ var BookingDeskEditor = (() => {
     }
     return checks;
   }
-  function observed(check) {
-    const value = check?.observed_price_amount ?? (check?.price_source === "selected_date" ? check.price_amount : null);
-    return Number.isSafeInteger(value) && value > 0 ? value : null;
-  }
   function observation(check) {
-    if (!check) return {label:"미확인", tone:"unknown", amount:null, note:""};
+    if (!check) return {label:"미확인", tone:"unknown", note:""};
     let label = "미확인", tone = "unknown";
-    if (check.matched === true && check.detail_availability === "conflict") label = "표시 충돌";
-    else if (check.matched === true && (check.detail_availability === "restricted" || check.availability_state === "unavailable")) label = "운영 제한";
+    if (check.matched === true && check.detail_availability === "conflict") { label = "표시 충돌"; tone = "conflict"; }
+    else if (check.matched === true && (check.detail_availability === "restricted" || check.availability_state === "unavailable")) { label = "운영 제한"; tone = "held"; }
     else if (check.matched === true && check.availability_state === "available") {
-      if (check.sale_confirmed === true) label = "표시 충돌";
+      if (check.sale_confirmed === true) { label = "표시 충돌"; tone = "conflict"; }
       else { label = "예약 가능"; tone = "available"; }
     }
     else if (check.matched === true && check.availability_state === "closed") {
       if (check.sale_confirmed === true) { label = "예약 완료"; tone = "confirmed"; }
-      else label = "마감 · 사유 미확인";
+      else { label = "마감 · 사유 미확인"; tone = "review"; }
     }
-    return {label, tone, amount:observed(check), note:check.issue || ""};
+    return {label, tone, note:check.issue || ""};
+  }
+  function roomBadge(status, label = status.label) {
+    return `<span class="desk-status desk-room-${status.tone}" data-state="${status.tone}" title="${escape(status.note || label)}"><span class="desk-status-mark" aria-hidden="true"></span>${escape(label)}</span>`;
   }
   function sourceUrl(entry, day) {
     if (!/^\d+$/.test(entry.company_id)) return "";
@@ -3804,25 +3810,17 @@ var BookingDeskEditor = (() => {
     const group = name && sameDate(entry,day) && (own(entry.result.group_offer_reviews,name) || own(entry.result.excluded_group_offers,name));
     const label = group ? (check ? "대관 상품 " + o.label : "대관 상품 · 판매 상태 미확인") : (o.label === "미확인" ? "예약 상태 미확인" : o.label);
     const groupNote = group ? `<small>${own(entry.result.group_offer_reviews,name) ? "대관 구역의 실물 객실 수 확인 필요" : "선택일 개별 객실 집계 제외"}</small>` : "";
-    const applied = check?.price_source === "catalog_high" ? "원장 최고단가" :
-      (check?.price_source === "manual" && o.tone === "confirmed" ? "직접 입력" : "");
-    return `<span class="desk-room-observed desk-room-${o.tone}" title="${escape(o.note || label)}">${escape(label)}</span>
-      <span class="desk-room-quoted ${o.amount === null ? "desk-unquoted" : ""}">${o.amount === null ? "원본 표시가 미확인" : "원본 표시가 " + o.amount.toLocaleString("ko-KR") + "원"}</span>` +
-      (applied && Number.isSafeInteger(check.price_amount) && check.price_amount > 0
-        ? `<small>선택일 적용 ${check.price_amount.toLocaleString("ko-KR")}원 · ${applied}</small>` : "") + groupNote;
+    const amount = ledgerUnitPrice(check);
+    const applied = check?.price_source === "manual" ? "직접 입력" : "AI 원장 최고가";
+    return roomBadge(o,label) +
+      (amount !== null ? `<small>수집 시 원장 단가 ${amount.toLocaleString("ko-KR")}원 · ${applied}</small>` : "") + groupNote;
   }
   function confirmedRooms(entry, day, checks, category) {
     if (entry.held || entry.archived || category?.off) return [];
     const r = entry.result;
     const projected = category?.confirmedRooms ?? (typeof deskSelectedRooms === "function" ? deskSelectedRooms(entry,day) : null);
     if (projected != null) {
-      return projected.map(row => {
-        const prior = checks.get(row.room);
-        const sameItem = prior && deskCheckedItem(entry, prior, day, nextNight(day)) === row.item_key;
-        return {...row, matched:true, identity_item_key:row.item_key,
-          observed_price_amount:row.observed_price_amount ?? (sameItem ? observed(prior) : null),
-          observed_price_issue:row.observed_price_issue ?? (sameItem ? prior.observed_price_issue : null)};
-      });
+      return projected.map(row => ({...row, matched:true, identity_item_key:row.item_key}));
     }
     if (!sameDate(entry,day) || r.selected_day_sales != null || r.occupancy_scope === "room_type"
         || (r.status === "휴장 확인" && r.occupancy_evidence === "closed")
@@ -3844,20 +3842,17 @@ var BookingDeskEditor = (() => {
     const next = nextNight(day);
     const available = rooms.filter(row => row.availability_state === "available").length;
     const counts = `<p class="desk-category-figures">판매 자리 <b>${rooms.length}개</b> · 예약 가능 <b>${available}개</b> · 예약 완료 <b>${rooms.length - available}개</b></p>`;
-    const priceNames = {manual:"직접 입력", catalog_high:"AI 원장 최고가", selected_date:"예약 사이트 표시가"};
     const rows = rooms.map(row => {
-      const o = observation(row);
-      const quote = o.amount !== null ? o.amount.toLocaleString("ko-KR") + "원" :
-        (row.observed_price_issue === "closed_hidden" ? "마감 후 미표시" : "미확인");
-      const source = own(priceNames,row.price_source) ? priceNames[row.price_source] : "";
-      const amount = Number.isSafeInteger(row.price_amount) && row.price_amount > 0 && source
-        ? row.price_amount.toLocaleString("ko-KR") + "원" : "";
-      const estimate = o.tone === "available" ? "—" : amount ? amount + "<small>" + source + "</small>" : "단가 미확인";
+      const o = observation(row), price = ledgerUnitPrice(row);
+      const amount = price !== null ? price.toLocaleString("ko-KR") + "원" : "";
+      const source = row.price_source === "manual" ? "직접 입력" : "AI 원장 최고가";
+      const basis = amount ? amount + "<small>" + source + "</small>" : "단가 미확인";
+      const estimate = o.tone === "available" ? "—" : amount || "단가 미확인";
       return `<tr><td>${productAnchor(row.room,productUrl(row.item_key,day,next),"data-desk-live-room")}${row.registered === false ? "<small>원장 미등록</small>" : ""}</td>
-        <td class="desk-room-${o.tone}">${o.label}</td><td>${quote}</td><td>${estimate}</td></tr>`;
+        <td>${roomBadge(o)}</td><td>${basis}</td><td>${estimate}</td></tr>`;
     }).join("");
     return counts + `<table class="desk-sales-table"><caption class="desk-sr">${escape(day)} 개별 자리 예약 현황</caption>
-      <thead><tr><th scope="col">판매 자리</th><th scope="col">예약 상태</th><th scope="col">예약 사이트 표시가</th><th scope="col">예약 건 추정 매출</th></tr></thead><tbody>${rows}</tbody></table>`;
+      <thead><tr><th scope="col">판매 자리</th><th scope="col">예약 상태</th><th scope="col">수집 시 원장 단가</th><th scope="col">예약 건 추정 매출</th></tr></thead><tbody>${rows}</tbody></table>`;
   }
   function nameCounts(rows) {
     const counts = new Map();
@@ -3927,7 +3922,7 @@ var BookingDeskEditor = (() => {
         <div class="desk-edit-controls"><label class="desk-base-line"><span>공통 단가 <small>원 / 1박</small></span><input data-desk-base type="text" inputmode="numeric" aria-invalid="${invalidBase}" value="${escape(form.price)}" placeholder="자동 수집" aria-label="공통 단가 (원)"></label>
           <details class="desk-meta" ${draft && invalidMeta ? "open" : ""}><summary>업체·분류 정보</summary><div>${Object.entries(fieldLabels).map(([key,label]) =>
               `<label>${label}<input data-desk-field="${key}" maxlength="${key === "major" ? 120 : key === "region" ? 150 : 31}" aria-invalid="${invalidMetadata(key, form[key] ?? entry[key])}" value="${escape(form[key] ?? entry[key])}"></label>`).join("")}</div></details></div>
-        <div class="desk-room-grid"><div class="desk-room-head" aria-hidden="true"><span>등록 객실명</span><span>선택일 예약 상태 · 표시가</span><span>직접 단가 (원)</span><span></span></div>
+        <div class="desk-room-grid"><div class="desk-room-head" aria-hidden="true"><span>등록 객실명</span><span>선택일 예약 상태</span><span>직접 단가 (원)</span><span></span></div>
           <div data-desk-lines>${rows.map((row, i) => line(row, checks.get(row.name.trim()), i, counts, entry, day)).join("")}</div></div>
         <div class="desk-edit-actions"><button type="button" data-desk-add>＋ 객실 추가</button><button type="button" data-desk-toggle-text aria-expanded="false">여러 이름 붙여넣기</button>
           ${proposalReadyNow ? '<button type="button" data-desk-proposal>검증된 객실 목록 가져오기</button>' : ""}
@@ -4262,7 +4257,11 @@ const CampingDesk = (() => {
     }
     return model;
   }
-  const tone = (state, text) => `<span class="desk-status" data-state="${state}">${esc(text)}</span>`;
+  function tone(state, text) {
+    const label = state === "review" ? "점검 필요" : text;
+    const detail = state === "review" ? `<small class="desk-status-reason">${esc(text)}</small>` : "";
+    return `<span class="desk-status" data-state="${state}"><span class="desk-status-mark" aria-hidden="true"></span>${esc(label)}</span>${detail}`;
+  }
   function stateOf(group) {
     if (group.entries.some(e => drafts.conflict(e))) return ["conflict", "원장 변경 · 비교 필요"];
     if (group.entries.some(e => drafts.has(e.key) && drafts.problem(e))) return ["conflict", "입력 확인"];
@@ -4293,7 +4292,7 @@ const CampingDesk = (() => {
     const list = [
       ["예약률", rate(totals.reservationRate), measured(totals.reservationCompanies, totals.capacity == null ? "예약 상태 미확인" : `예약 ${formatNumber(totals.reserved)} / 확인 ${formatNumber(totals.capacity)}자리`)],
       ["추정 가동률", rate(totals.occupancyRate), measured(totals.occupancyCompanies, totals.occupancyCapacity == null ? "영업 객실 근거 미확인" : `가동 ${formatNumber(totals.occupancyReserved)} / 확인 ${formatNumber(totals.occupancyCapacity)}자리`)],
-      ["예상 매출", won(totals.revenue), measured(totals.revenueCompanies, totals.revenue == null ? "예약·단가 근거 미확인" : "단가가 확인된 업체 합계")]
+      ["예상 매출", won(totals.revenue), measured(totals.revenueCompanies, totals.revenue == null ? "예약·단가 근거 미확인" : "원장 단가 확인 업체 합계")]
     ];
     $("#deskKpis").innerHTML = list.map(([label,value,detail]) => `<div class="desk-kpi"><span>${label}</span><strong${value === "미확인" ? ' class="desk-unknown"' : ""}>${value}</strong><small>${detail}</small></div>`).join("");
   }
@@ -4891,7 +4890,7 @@ function normal(e) {
     !e.result.stale &&
     e.result.date === $("#checkin").value &&
     !e.changed && !e.proposal?.changed && !e.review_recollection_pending &&
-    e.result.counting_eligible === true && e.result.pricing_verified === true && !needsAttention(e)
+    e.result.counting_eligible === true && (e.result.price_basis === "ledger" || e.result.pricing_verified === true) && !needsAttention(e)
   );
 }
 function datedBookingItem(link, day, nextDay) {
@@ -5086,11 +5085,11 @@ function reviewKind(e) {
   if (e.archived) return null;
   if (e.result && !confirmedClosure(e) && (e.result.counting_eligible === undefined || e.result.pricing_verified === undefined)) return "source";
   if (e.review_kind !== undefined) {
-    return ["inventory", "source"].includes(e.review_kind) ? e.review_kind : e.result && !confirmedClosure(e) && (e.result.counting_eligible === false || e.result.pricing_verified === false) ? "source" : null;
+    return ["inventory", "source"].includes(e.review_kind) ? e.review_kind : e.result && !confirmedClosure(e) && (e.result.counting_eligible === false || (e.result.price_basis !== "ledger" && e.result.pricing_verified === false)) ? "source" : null;
   }
   const p = e.proposal || {}, r = e.result;
   const issue = r && ((r.status !== "정상" && !confirmedClosure(e))
-    || r.counting_eligible === false || r.pricing_verified === false
+    || r.counting_eligible === false || (r.price_basis !== "ledger" && r.pricing_verified === false)
     || (r.stale && !r.legacy && r.parser_stale_only !== true));
   if (!(e.changed || p.changed || p.collection_review || r?.collection_review || issue)) return null;
   if (p.error || p.collection_review || p.manual || e.room_authority === "manual") return "source";
@@ -5238,7 +5237,7 @@ async function refresh(force = false) {
     );
     $("#connection").dataset.status = data.preview ? "preview" : "ok";
     $("#connection").textContent = data.preview ? "미리보기 · 연결 전" : data.cloud ? "클라우드 연결됨" : "PC 연결됨";
-    $("#version").textContent = "화면 2.22.0 · 수집기 " + data.version;
+    $("#version").textContent = "화면 2.22.1 · 수집기 " + data.version;
     if (data.cloud) {
       for (const link of document.querySelectorAll(".file-links a")) {
         const role = link.dataset.role || link.getAttribute("href").split("/").at(-1);
@@ -5397,6 +5396,24 @@ function rawObservationText(raw) {
 function observationReason(record) {
   return typeof record?.observation_reason === "string" ? record.observation_reason.trim() : "";
 }
+function ledgerUnitPrice(room) {
+  return ["manual", "catalog_high"].includes(room?.price_source) &&
+    Number.isSafeInteger(room.price_amount) && room.price_amount > 0 && room.price_amount <= 100000000 ? room.price_amount : null;
+}
+function ledgerSummaryRevenue(record) {
+  if (!Number.isInteger(record?.total) || record.total <= 0 ||
+      !Number.isInteger(record.reserved) || record.reserved < 0 || record.reserved > record.total) return null;
+  if (record.reserved === 0) return 0;
+  if (Object.hasOwn(record,"priced_reserved") && record.priced_reserved !== record.reserved) return null;
+  return record.price_basis === "ledger" && Number.isSafeInteger(record.revenue) &&
+    record.revenue > 0 ? record.revenue : null;
+}
+function historyLedgerRevenue(row) {
+  const sales = row.selected_day_sales;
+  if (sales && sales.date === row.date && sales.reserved === row.reserved && sales.total === row.total)
+    return ledgerSummaryRevenue(sales);
+  return ledgerSummaryRevenue(row);
+}
 function businessValue(e, mode = "adjusted") {
   const r = e.result;
   const plans = r?.duplicate_rate_plans || {}, groups = r?.excluded_group_offers || {};
@@ -5410,11 +5427,25 @@ function businessValue(e, mode = "adjusted") {
     && validInventory && r.total === expected && Number.isInteger(r.reserved) && r.reserved >= 0 && r.reserved <= r.total;
   const currentResult = r?.date === $("#checkin").value && !r.stale && !e.archived && !e.changed && !e.proposal?.changed && !e.review_recollection_pending;
   const confirmedClosed = evidence === "closed" && currentResult;
-  const priced = valid && Number.isFinite(e.price_amount) && e.price_amount >= 0;
+  let revenue = null;
+  if (valid) {
+    const sales = r.selected_day_sales;
+    if (sales && sales.date === r.date && sales.reserved === r.reserved && sales.total === r.total) {
+      revenue = ledgerSummaryRevenue(sales);
+    } else if (Array.isArray(r.room_checks)) {
+      const booked = r.room_checks.filter(c => c?.matched && c.sale_confirmed === true && !omitted.has(c.room));
+      if (booked.length === r.reserved && new Set(booked.map(c => c.room)).size === booked.length &&
+          booked.every(c => e.rooms.includes(c.room) && ledgerUnitPrice(c) !== null)) {
+        revenue = booked.reduce((sum,c) => sum + c.price_amount, 0);
+      }
+    } else {
+      revenue = ledgerSummaryRevenue(r);
+    }
+  }
   const raw = {valid, evidence, confirmedClosed, rawObservation:currentResult ? r.raw_observation : null,
     observation_reason:currentResult ? observationReason(r) : "",
     reserved: valid ? r.reserved : 0, total: valid ? r.total : 0,
-    rate: valid ? r.reserved / r.total : null, revenue: valid && Number.isFinite(r.revenue) ? r.revenue : priced ? r.reserved * e.price_amount : null};
+    rate: valid ? r.reserved / r.total : null, revenue};
   return operatingValue(raw, valid ? e.business_adjustment : null, r?.date, mode);
 }
 function operatingValue(raw, adjustment, date, mode) {
@@ -5442,7 +5473,7 @@ function occupancyValueText(value) {
 function historyValue(h, mode) {
   const evidence = occupancyEvidence(h), valid = evidence === "verified" || evidence === "legacy";
   return {...h, ...operatingValue({valid, evidence, confirmedClosed:evidence === "closed", rawObservation:h.raw_observation, reserved:h.reserved,
-    total:h.total, rate:h.rate, revenue:h.revenue}, valid ? h.business_adjustment : null, h.date, mode),
+    total:h.total, rate:h.rate, revenue:historyLedgerRevenue(h)}, valid ? h.business_adjustment : null, h.date, mode),
     rawReserved:h.reserved, rawTotal:h.total};
 }
 const expandedCompanies = new Set();
@@ -5464,7 +5495,7 @@ function rollup(values, expected = values.length) {
   const valid = values.filter(v => v.valid), priced = valid.filter(v => v.revenue != null);
   const sum = (rows, field) => rows.reduce((n,v) => n + v[field], 0);
   const closedCount = values.filter(v => v.confirmedClosed).length;
-  const complete = values.length === expected && valid.length + closedCount === expected && priced.length === valid.length;
+  const complete = values.length === expected && valid.length + closedCount === expected;
   const total = complete ? sum(valid, "total") : 0, reserved = complete ? sum(valid, "reserved") : 0;
   const verified = valid.filter(v => v.evidence === "verified").length;
   return {valid:complete && valid.length > 0, complete, observed:valid.length, priced:priced.length, total, reserved,
@@ -5492,9 +5523,9 @@ function unitDetail(e, value) {
     if (typeof baseRoom === "string") return `<tr class="unit-row"><td>　　${esc(room)}</td><td>연박 요금제 · 객실 수 제외</td><td colspan="5">${esc(baseRoom)}</td></tr>`;
     const sold = checked && (e.result.reserved === e.result.total || booked.has(room));
     const check = (e.result?.room_checks || []).find(item => item.room === room);
-    const price = check ? check.price_amount : e.price_amount;
+    const price = ledgerUnitPrice(check);
     const amount = !checked ? null : value.closed || !sold ? 0 : price;
-    const priceLabel = check ? ({selected_date:"선택 날짜 수집", manual:"직접 입력", catalog_high:"AI 원장 최고단가", catalog:"이전 참고 가격"}[check.price_source] || "금액 미확인") : e.rooms.length === 1 ? "개별 단가" : "분류 기준단가";
+    const priceLabel = price === null ? "원장 단가 미확인" : check.price_source === "manual" ? "직접 입력" : "AI 원장 최고가";
     return `<tr class="unit-row"><td>　　${esc(room)}</td><td>${value.confirmedClosed ? "영업 제외 확인" : !checked ? "미확인" : value.closed ? "미영업 추정" : sold ? "예약 마감" : "마감 아님"}</td><td></td><td>${money(price)}</td><td>${money(amount)}</td><td>${priceLabel}</td><td><button class="icon-button" data-unit-price="${e.key}" data-unit-index="${i}" title="이 동의 단가 수정" aria-label="${esc(room)} 단가 수정" ${data.busy ? "disabled" : ""}>${icon("pencil")}</button></td></tr>`;
   }).join("");
 }
@@ -5557,7 +5588,7 @@ function cleanHistory(history) {
         total:null, reserved:null, rate:null, revenue:null});
       continue;
     }
-    days.set(date, {...h, date, stamp, rate: h.reserved / h.total, revenue: Number.isFinite(h.revenue) && h.revenue >= 0 ? h.revenue : null});
+    days.set(date, {...h, date, stamp, rate: h.reserved / h.total, revenue: historyLedgerRevenue(h)});
   }
   return [...days.values()].sort((a, b) => a.stamp - b.stamp);
 }
@@ -6173,7 +6204,7 @@ function openReviewEditor(entry) {
     <label>개별 객실 목록 <small>한 줄에 실제 객실 하나</small><textarea id="reviewRoomNames" rows="8">${esc(initial)}</textarea></label>
     <div id="reviewInventoryHint"></div><div id="reviewRoomDiff" aria-live="polite"></div>
     <label class="review-base-price">공통 기준금액 (원)<input id="reviewBasePrice" inputmode="numeric" value="${esc(initialPrice)}" placeholder="자동 수집하려면 비워 두세요"><small>객실별 직접 금액이 우선 적용됩니다. 수집 가격과 직접 입력을 구분해 저장합니다.</small></label>
-    <div class="review-price-wrap"><table class="review-prices"><thead><tr><th>객실</th><th>선택 날짜 수집 금액</th><th>직접 금액 (원)</th></tr></thead><tbody id="reviewRoomPrices"></tbody></table></div>
+    <div class="review-price-wrap"><table class="review-prices"><thead><tr><th>객실</th><th>수집 시 원장 단가</th><th>직접 금액 (원)</th></tr></thead><tbody id="reviewRoomPrices"></tbody></table></div>
     <p class="review-save-help">DB 저장만 진행합니다. 수정한 캠핑장은 모아서 일괄 재집계하고, 객실 수·예약 상태·금액이 확인되면 통계에 다시 포함됩니다.</p></div>`,
     [["닫기", () => { $("#dialog").close(); renderChanges(); icons(); }], ["DB 수정 저장", async () => {
       const draft = {rooms: $("#reviewRoomNames").value, price: $("#reviewBasePrice").value, unit_prices: {...unitPrices}, revision};
@@ -6214,7 +6245,7 @@ function openReviewEditor(entry) {
     $("#reviewRoomDiff").innerHTML = `<p>현재 DB ${entry.rooms.length}개 → 저장할 목록 ${rooms.length}개</p>${diffNotes({added, removed})}${removed.length ? '<label class="manual-authority"><input type="checkbox" id="reviewRemovalConfirmed">이름 변경·삭제로 목록에서 빠지는 객실을 확인했습니다</label>' : ""}`;
     $("#reviewRoomPrices").innerHTML = rooms.map((room, index) => {
       const check = checks.get(room);
-      const observedAmount = check?.observed_price_amount ?? (check?.price_source === "selected_date" ? check.price_amount : null);
+      const observedAmount = ledgerUnitPrice(check);
       const observed = currentPrices && Number.isFinite(observedAmount) ? money(observedAmount) : "미확인";
       return `<tr><th scope="row">${esc(room)}</th><td>${esc(observed)}</td><td><input data-review-price="${index}" data-review-room="${esc(room)}" aria-label="${esc(room)} 직접 금액" inputmode="numeric" value="${esc(unitPrices[room] ?? "")}" placeholder="자동 / 공통금액"></td></tr>`;
     }).join("");
@@ -6729,7 +6760,7 @@ function renderChanges() {
     const excludedLabel = excluded === ratePlans ? "연박 요금제" : "선택일 판매상품";
     const expected = match?.expected ?? r.physical_room_count ?? e.rooms.length;
     const prices = Number.isInteger(r.priced_rooms) ? `적용 단가 ${r.priced_rooms}/${expected}` : "적용 단가 미확인";
-    const sourceOnly = {title: "숙박일 예약 원본 확인", action: r.status || "숙박일의 객실 판매 상태와 1박 표시가를 확인하세요."};
+    const sourceOnly = {title: "숙박일 예약 원본 확인", action: r.status || "선택일의 객실별 예약 상태를 확인하세요."};
     const guidance = decisions.length ? {title:"객실 포함·제외 후보", action:decisions.map(item =>
       item.title + (item.reason ? " · " + item.reason : "")).join(" / ")} : stage === "saved" ? action :
       !roomReview && !["pricing", "availability"].includes(stage) ? sourceOnly : diagnosis || action;
@@ -6970,6 +7001,7 @@ function changeReviewText(job) {
       && Number.isSafeInteger(unsaved.collection_failed) && unsaved.collection_failed >= 0 && unsaved.collection_failed <= unsaved.pending) {
     return `점검 결과 미저장 · 시작 시 점검 대상 ${unsaved.pending}개 분류 · 수집 실패·미완료 ${unsaved.collection_failed}개`;
   }
+  if (job.change_review_requested === false && job.kind === "collect" && job.scheduled_date) return "등록 사이트의 당일 예약 상태 수집";
   if (!job.scheduled_date && !job.change_review_requested) return "";
   if (job.state === "queued") return "변경 점검 대기 중";
   if (job.state === "running") return "수집 중 · 변경 점검 결과 저장 전";
