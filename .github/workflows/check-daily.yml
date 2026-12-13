@@ -1,0 +1,40 @@
+name: Daily collection check
+
+on:
+  schedule:
+    - cron: '25 13 * * *' # 22:25 KST
+    - cron: '17 14 * * *' # 23:17 KST
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Check the request or completion
+        type: choice
+        options: [request, completion]
+        default: completion
+      date:
+        description: 'Optional collection date in Korea (YYYY-MM-DD)'
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check GitHub Actions records
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_PHASE: ${{ inputs.phase || (github.event.schedule == '25 13 * * *' && 'request') || 'completion' }}
+          CHECK_DATE: ${{ inputs.date }}
+        run: |
+          args=(--phase "$CHECK_PHASE")
+          if [[ -n "$CHECK_DATE" ]]; then
+            args+=(--date "$CHECK_DATE")
+          fi
+          python3 -m cloud.check_daily "${args[@]}"
