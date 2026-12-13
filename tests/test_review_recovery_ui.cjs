@@ -16,7 +16,11 @@ for(const job of [null,{...failure,kind:'apply'},{...failure,state:'running'},{.
 assert.equal(ctx.unstartedCollectionFailure({...failure,message:'[GITHUB_FAILURE]',worker_started:false}),true);
 assert.equal(ctx.unstartedCollectionFailure({...failure,message:'[GITHUB_FAILURE]',stage:'authenticate'}),true);
 ctx.renderJobAlert();assert.equal(node('#jobAlert').classList.hidden,true);
+ctx.data={daily_warning:'전일 자동 수집 기록 미확인'};ctx.renderJobAlert();
+assert.equal(node('#dailyWarning').classList.hidden,false);
+assert.equal(node('#dailyWarning').textContent,ctx.data.daily_warning);
 ctx.data={job:failure,busy:false};ctx.renderJobAlert();
+assert.equal(node('#dailyWarning').classList.hidden,true);
 assert.equal(node('#jobAlertMessage').textContent,failure.message);
 assert.equal(node('#jobStartupRecovery').classList.hidden,false);
 node('#reviewSearch').value='old search';node('#batchCollectScope').value='saved';

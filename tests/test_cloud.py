@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime, timezone
 import hashlib
 import hmac
 import io
@@ -348,6 +349,71 @@ class CloudTests(unittest.TestCase):
         with patch('cloud.runner.execute', side_effect=work):
             run(bridge)
         self.assertEqual([x[0] for x in bridge.calls], ['claim', 'progress', 'progress', 'commit'])
+
+    def test_saved_partial_daily_run_is_flagged_without_a_failure_write_or_rerun(self):
+        bundle = pack(self.manager)
+        bridge = FakeBridge()
+        responses = [
+            {'lease':'test', 'bundle':base64.b64encode(bundle).decode(), 'sha256':digest(bundle),
+             'job':{'kind':'collect', 'payload':{}, 'scheduled_date':'2026-12-12'}},
+            {'stopRequested':False}, {'stopRequested':False}, {'saved':True, 'daily_complete':False},
+        ]
+        with patch.object(bridge, 'call', side_effect=responses) as call, \
+                patch('cloud.runner.execute', return_value=({}, {'state':'issues', 'completed':2, 'total':2, 'issues':1})):
+            with self.assertRaises(BridgeRequestError) as error:
+                run(bridge)
+            self.assertEqual(error.exception.code, 'DAILY_INCOMPLETE')
+            self.assertEqual([item.args[0] for item in call.call_args_list], ['claim', 'progress', 'progress', 'commit'])
+
+        with patch.object(bridge, 'call', return_value={
+                'terminal':True, 'saved':True, 'state':'issues', 'daily_complete':False}) as call:
+            with self.assertRaises(BridgeRequestError) as error:
+                run(bridge)
+            self.assertEqual(error.exception.code, 'DAILY_INCOMPLETE')
+            call.assert_called_once_with('claim', startup_recovery=True)
+
+    def test_scheduled_observations_after_midnight_do_not_replace_the_earlier_result(self):
+        class Clock(datetime):
+            current = datetime(2026, 12, 12, 14, 59, tzinfo=timezone.utc)
+
+            @classmethod
+            def now(cls, tz=None):
+                if tz is None:
+                    return cls.current.replace(tzinfo=None)
+                return cls.current.astimezone(tz)
+
+        class MidnightCollector(FakeCollector):
+            reads = 0
+            fail_after_midnight = False
+
+            def get_snapshot(self, company):
+                MidnightCollector.reads += 1
+                if MidnightCollector.reads == 2:
+                    Clock.current = datetime(2026, 12, 12, 15, 0, tzinfo=timezone.utc)
+                    if MidnightCollector.fail_after_midnight:
+                        raise RuntimeError('simulated collector timeout')
+                return super().get_snapshot(company)
+
+        day = '2026-12-12'
+        for fail_after_midnight in (False, True):
+            with self.subTest(fail_after_midnight=fail_after_midnight), tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp)
+                fixture(folder)
+                manager = Manager(folder)
+                payload = {'all':True, 'date':day, 'revision':manager.state()['revision']}
+                job = {'kind':'collect', 'payload':payload, 'scheduled_date':day}
+                Clock.current = datetime(2026, 12, 12, 14, 59, tzinfo=timezone.utc)
+                MidnightCollector.reads = 0
+                MidnightCollector.fail_after_midnight = fail_after_midnight
+                with patch('booking_manager.datetime', Clock), patch.object(core, 'BrowserCollector', MidnightCollector):
+                    _, result = execute(FakeBridge(), manager, job)
+                    self.assertEqual(result['state'], 'stopped')
+                    self.assertEqual(result['completed'], 1)
+                    self.assertTrue(result['date_closed'])
+                    self.assertEqual(MidnightCollector.reads, 2)
+                    self.assertEqual(sum(row.get('date') == day for row in manager.data['results'].values()), 1)
+                    with self.assertRaisesRegex(ValueError, '날짜가 지나'):
+                        execute(FakeBridge(), manager, job)
 
     def test_daily_commit_protects_the_master_even_for_partial_results_and_legacy_claims(self):
         from openpyxl import load_workbook

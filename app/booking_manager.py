@@ -538,7 +538,7 @@ class Manager:
             raise ValueError("작업할 활성 항목이 없습니다.")
         return selected
 
-    def start(self, kind, payload, *, published_state=None):
+    def start(self, kind, payload, *, published_state=None, scheduled_date=None):
         with self.lock:
             if self.busy():
                 raise ValueError("작업 중입니다. 완료 또는 중지 후 다시 실행해 주세요.")
@@ -554,6 +554,9 @@ class Manager:
                 checkin = None
             else:
                 checkin = core.parse_date(payload.get("date") or date.today().isoformat())
+            if scheduled_date and (kind != "collect" or checkin.isoformat() != scheduled_date
+                    or datetime.now(timezone(timedelta(hours=9))).date() != checkin):
+                raise ValueError("예약 수집 대상 날짜가 지나 새 관측을 시작하지 않았습니다.")
             review_all = payload.get("review_all") is True
             if payload.get("company_scope") is True and kind != "collect":
                 raise ValueError("선택 업체 수집 범위를 확인해 주세요.")
@@ -595,6 +598,8 @@ class Manager:
             self.job = {"id": datetime.now().strftime("%Y%m%d_%H%M%S_%f"), "kind": kind,
                 "state": "running", "date": checkin.isoformat() if checkin else None, "started_at": now(),
                 "message": "작업 준비 중", "total": len(selected), "completed": 0, "normal": 0, "issues": 0, "logs": []}
+            if scheduled_date:
+                self.job["scheduled_date"] = scheduled_date
             self.data["jobs"].insert(0, self.job)
             self.data["jobs"] = self.data["jobs"][:100]
             self.persist()
@@ -1001,6 +1006,15 @@ class Manager:
                     return
                 yield entry, True
 
+    def _scheduled_observation_open(self):
+        scheduled_date = self.job.get("scheduled_date")
+        if not scheduled_date or datetime.now(timezone(timedelta(hours=9))).date().isoformat() == scheduled_date:
+            return True
+        self.stop.set()
+        self.job["date_closed"] = True
+        self.log("한국 날짜가 바뀌어 새 예약 관측을 중단했습니다. 날짜 변경 전에 확인한 자료만 저장합니다.")
+        return False
+
     def _inspect(self, kind, entries, checkin, *, reviews=None):
         words = core.normalize_words(core.DEFAULT_STATUS_WORDS)
         _, rev = self.store.entries()
@@ -1056,7 +1070,7 @@ class Manager:
                     configure(previous_catalogs, {e.company_id: self.rules(e.company_id) for e in entries}, bindings,
                               catalog_item_sources=catalog_item_sources)
                 for e, reviewing in self._review_queue(entries, processed, reviews is not None):
-                    if self.stop.is_set():
+                    if self.stop.is_set() or not self._scheduled_observation_open():
                         break
                     key = entry_key(e)
                     if reviewing:
@@ -1084,6 +1098,9 @@ class Manager:
                                 break
                         else:
                             url, snapshot = collector.get_snapshot(e.company_id)
+                        # An observation that returned after midnight cannot describe the prior day.
+                        if not self._scheduled_observation_open():
+                            break
                         previous_proposal = self.data["proposals"].get(key, {})
                         if kind == "collect":
                             snapshot, manual_source = self._manual_source_recheck(e, snapshot, collector, allow_catalog=False)
@@ -1138,11 +1155,15 @@ class Manager:
                             matches = [card for _, card in units]
                         enrich = getattr(collector, "enrich_matched_details", None)
                         if kind == "collect" and enrich:
+                            if not self._scheduled_observation_open():
+                                break
                             supplied = self.store.meta.get("unit_prices", {}).get(key, {})
                             if self.store.meta.get("price_policy", {}).get(key, {}).get("mode") == "manual" and exact_price(e.price):
                                 supplied = set(e.rooms)
                             snapshot, matches = enrich(snapshot, counted.rooms, matches, supplied,
                                                        self.data["results"].get(key, {}).get("room_checks", []))
+                            if not self._scheduled_observation_open():
+                                break
                         if kind == "collect":
                             snapshot = {**snapshot, **core.status_snapshot(snapshot)}
                         result = core.analyze_entry_snapshot(counted, snapshot, words, "matched", url)
@@ -1397,6 +1418,8 @@ class Manager:
                         if changes["summary"] not in {"객실 구성 동일", "등록 객실 예약 상태 확인"}:
                             self.log(f"{e.sheet_title}: {changes['summary']}")
                     except Exception as exc:
+                        if not self._scheduled_observation_open():
+                            break
                         resolved_reviews.pop(key, None)
                         if reviewing:
                             self.log(f"{e.sheet_title}: 자동 재점검 실패 · 기존 점검 내역 유지 ({exc})")
