@@ -817,12 +817,62 @@ function state_(knownManifest, knownJobs) {
   return state;
 }
 
-function doGet() {
+function doGet(e) {
   try {
     owner_();
+    if (e?.parameter?.setup === 'daily') {
+      if (!dailySetupAllowed_()) return HtmlService.createHtmlOutput('이 배포에서는 예약 수집 설정을 열 수 없습니다.');
+      return dailySetupPage_();
+    }
     return HtmlService.createHtmlOutputFromFile('Index').setTitle('캠핑 인사이트 | 클라우드')
       .addMetaTag('viewport', 'width=device-width, initial-scale=1');
   } catch (_) { return HtmlService.createHtmlOutput('소유자 Google 계정으로 로그인해 주세요.'); }
+}
+
+function dailySetupAllowed_() {
+  return props_().getProperty('GH_REPO') === 'hwarim371-ops/day';
+}
+
+function dailySetupPage_() {
+  return HtmlService.createHtmlOutput(`<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <style>
+    body { margin: 0; background: #f5f7f4; color: #14261b; font: 1rem/1.6 system-ui, sans-serif; }
+    main { max-width: 28rem; margin: 8vh auto 0; padding: 1.5rem; }
+    h1 { font-size: 1.5rem; line-height: 1.3; }
+    button { width: 100%; min-height: 3rem; padding: .75rem 1rem; border: 0; border-radius: .6rem;
+      background: #17613c; color: white; font: inherit; font-weight: 650; cursor: pointer; }
+    button:disabled { background: #65776c; cursor: default; }
+    #status { min-height: 3em; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>예약 자동 수집 설정</h1>
+    <p>한국 시간 22시 기본 수집과 22시 15분 이후 예비 점검을 등록합니다.</p>
+    <button type="button" id="install">기본·예비 타이머 등록 확인</button>
+    <p id="status" role="status" aria-live="polite"></p>
+  </main>
+  <script>
+    const button = document.getElementById('install');
+    const statusText = document.getElementById('status');
+    button.addEventListener('click', () => {
+      if (button.disabled) return;
+      button.disabled = true;
+      statusText.textContent = '타이머 등록 상태를 확인하고 있습니다.';
+      google.script.run.withSuccessHandler(result => {
+        statusText.textContent = result.message;
+        button.disabled = result.status === 'ready';
+      }).withFailureHandler(() => {
+        statusText.textContent = '타이머를 확인하지 못했습니다. 잠시 후 다시 눌러 주세요.';
+        button.disabled = false;
+      }).confirmDailyCollectionSetup();
+    });
+  </script>
+</body>
+</html>`).setTitle('예약 자동 수집 설정').addMetaTag('viewport', 'width=device-width, initial-scale=1');
 }
 
 function historicalListing_(source, day, next) {
@@ -1226,6 +1276,31 @@ function installDailyCollection() {
     if (!props_().getProperty('DAILY_INSTALLED_ON')) props_().setProperty('DAILY_INSTALLED_ON', iso_().slice(0,10));
     return '한국시간 매일 22시 자동 집계와 22시 15분 이후 10분 간격 예비 점검이 등록되어 있습니다.';
   });
+}
+
+function confirmDailyCollectionSetup() {
+  try {
+    owner_();
+    if (!dailySetupAllowed_()) return {status:'unavailable', message:'이 배포에서는 예약 수집을 설정할 수 없습니다.'};
+    dailyOwner_();
+  } catch (_) {
+    return {status:'unavailable', message:'소유자 Google 계정으로 로그인해 주세요.'};
+  }
+  try {
+    installDailyCollection();
+    const triggers = ScriptApp.getProjectTriggers();
+    const primary = triggers.filter(t => t.getHandlerFunction() === 'scheduledDailyCollection_');
+    const backup = triggers.filter(t => t.getHandlerFunction() === 'dailyCollectionWatchdog_');
+    if (primary.length !== 1 || backup.length !== 1) {
+      return {status:'attention', message:`타이머 확인이 필요합니다. 기본 ${primary.length}개, 예비 ${backup.length}개가 등록돼 있습니다.`};
+    }
+    if ([...primary, ...backup].some(t => t.getEventType() !== ScriptApp.EventType.CLOCK)) {
+      return {status:'attention', message:'기본과 예비 작업의 시간 기반 실행 설정을 확인해 주세요.'};
+    }
+    return {status:'ready', message:'등록을 확인했습니다. 기본 타이머 1개, 예비 타이머 1개가 준비됐습니다.'};
+  } catch (_) {
+    return {status:'unverified', message:'타이머 등록을 확인하지 못했습니다. 잠시 후 다시 눌러 주세요.'};
+  }
 }
 
 // The private handlers cannot be invoked through google.script.run.

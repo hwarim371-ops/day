@@ -79,10 +79,10 @@ function harness() {
     console: {error: value => errors.push(JSON.parse(value))},
     CacheService: {getScriptCache: () => ({get: key => cache.get(key), put: (key, value) => cache.set(key, value), remove: key => cache.delete(key)})},
     Session: {getActiveUser: () => ({getEmail: () => email}), getEffectiveUser: () => ({getEmail: () => email})},
-    ScriptApp: {getProjectTriggers: () => triggers, deleteTrigger:t => triggers.splice(triggers.indexOf(t),1), newTrigger: handler => ({timeBased() {return this;},
+    ScriptApp: {EventType:{CLOCK:'CLOCK'}, getProjectTriggers: () => triggers, deleteTrigger:t => triggers.splice(triggers.indexOf(t),1), newTrigger: handler => ({timeBased() {return this;},
       atHour(hour) {assert.equal(hour,22); return this;}, nearMinute(minute) {assert.equal(minute,30); return this;},
       everyDays(n) {assert.equal(n,1); return this;}, inTimezone(zone) {assert.equal(zone,'Asia/Seoul'); return this;},
-      everyMinutes(value) {assert.equal(value, handler === 'dailyCollectionWatchdog_' ? 10 : 1); return this;}, create() {triggers.push({getHandlerFunction: () => handler});}})},
+      everyMinutes(value) {assert.equal(value, handler === 'dailyCollectionWatchdog_' ? 10 : 1); return this;}, create() {triggers.push({getHandlerFunction: () => handler, getEventType: () => 'CLOCK'});}})},
     DriveApp: {Permission:{EDIT:'EDIT'}, Access:{PRIVATE:'PRIVATE'}, getFileById: id => {if (!files.has(id)) throw Error('missing file'); return files.get(id);}, getFolderById: id => files.get(id)},
     Utilities: {
       DigestAlgorithm: {SHA_256: 'SHA_256'}, getUuid: requestId,
@@ -110,7 +110,8 @@ function harness() {
         url.includes('?') ? {workflow_runs: githubRun ? [githubRun] : []} : githubRun)};
     }},
     ContentService: {MimeType: {JSON: 'json'}, createTextOutput: text => ({text, setMimeType() {return this;}})},
-    HtmlService: {createHtmlOutput: text => text, createHtmlOutputFromFile: name => ({name, setTitle() {return this;}, addMetaTag() {return this;}})}
+    HtmlService: {createHtmlOutput: text => ({text, setTitle() {return this;}, addMetaTag() {return this;}}),
+      createHtmlOutputFromFile: name => ({name, setTitle() {return this;}, addMetaTag() {return this;}})}
   });
   vm.runInContext(code, context);
   context.setup();
@@ -200,6 +201,66 @@ test('only owner can install timers and repeated setup keeps one primary and one
   h.context.ScriptApp.deleteTrigger(timers[1]); h.context.installDailyCollection();
   assert.equal(timers.length,2);
   assert.equal(h.dispatchCount(), 0);
+});
+test('the setup GET is owner and repository gated and never installs timers', () => {
+  const h = harness(), event = {parameter:{setup:'daily'}};
+  assert.equal(h.context.doGet().name,'Index');
+  assert.equal(h.context.doGet({parameter:{setup:'other'}}).name,'Index');
+  assert.match(h.context.doGet(event).text,/이 배포에서는/);
+  assert.equal(h.context.confirmDailyCollectionSetup().status,'unavailable');
+  h.props.set('GH_REPO','hwarim371-ops/day');
+  h.setEmail('other@example.com');
+  assert.match(h.context.doGet(event).text,/소유자/);
+  assert.equal(h.context.confirmDailyCollectionSetup().status,'unavailable');
+  h.setEmail('owner@example.com');
+  assert.match(h.context.doGet(event).text,/기본·예비 타이머 등록 확인/);
+  assert.equal(h.context.ScriptApp.getProjectTriggers().length,0);
+  assert.equal(h.props.has('DAILY_INSTALLED_ON'),false);
+  assert.equal(h.dispatchCount(),0);
+});
+test('the setup click verifies actual trigger counts and suppresses internal errors', () => {
+  const h = harness(); h.props.set('GH_REPO','hwarim371-ops/day');
+  assert.equal(h.context.confirmDailyCollectionSetup().status,'ready');
+  assert.equal(h.context.confirmDailyCollectionSetup().status,'ready');
+  h.context.ScriptApp.newTrigger('scheduledDailyCollection_').create();
+  const duplicate = h.context.confirmDailyCollectionSetup();
+  assert.equal(duplicate.status,'attention');
+  assert.match(duplicate.message,/기본 2개, 예비 1개/);
+  const triggers = h.context.ScriptApp.getProjectTriggers();
+  h.context.ScriptApp.deleteTrigger(triggers[2]);
+  triggers[0].getEventType = () => 'ON_OPEN';
+  assert.match(h.context.confirmDailyCollectionSetup().message,/시간 기반/);
+  h.setEmail('other@example.com');
+  assert.equal(h.context.confirmDailyCollectionSetup().status,'unavailable');
+  h.setEmail('owner@example.com');
+  h.context.ScriptApp.getProjectTriggers = () => {throw new Error('internal-detail');};
+  const failed = h.context.confirmDailyCollectionSetup();
+  assert.equal(failed.status,'unverified');
+  assert.doesNotMatch(failed.message,/internal-detail/);
+  assert.equal(h.dispatchCount(),0);
+});
+test('the setup page only calls the installer on an explicit click and ignores repeated clicks', () => {
+  const h = harness(); h.props.set('GH_REPO','hwarim371-ops/day');
+  const html = h.context.doGet({parameter:{setup:'daily'}}).text;
+  const [, script] = /<script>([\s\S]+)<\/script>/.exec(html);
+  let click, success, failure, calls = 0;
+  const button = {disabled:false, addEventListener(name, handler) {assert.equal(name,'click'); click = handler;}};
+  const status = {textContent:''};
+  const run = {
+    withSuccessHandler(handler) {success = handler; return this;},
+    withFailureHandler(handler) {failure = handler; return this;},
+    confirmDailyCollectionSetup() {calls++;}
+  };
+  vm.runInNewContext(script, {document:{getElementById:id => id === 'install' ? button : status}, google:{script:{run}}});
+  assert.equal(calls,0);
+  click(); click();
+  assert.equal(calls,1);
+  failure(new Error('internal-detail'));
+  assert.doesNotMatch(status.textContent,/internal-detail/);
+  click(); success({status:'ready',message:'타이머 등록 확인'}); click();
+  assert.equal(calls,2);
+  assert.equal(button.disabled,true);
+  assert.equal(status.textContent,'타이머 등록 확인');
 });
 test('watchdog retries admission when the primary timer is absent and the first check is busy', () => {
   const h = harness(); h.setClock('2026-12-12T22:14:59+09:00');
@@ -758,7 +819,7 @@ test('owner identity is required even on anonymous deployment', () => {
   for (const email of ['', 'someone@example.com']) {
     h.setEmail(email);
     assert.equal(h.context.uiRequest('/api/state').ok, false);
-    assert.match(h.context.doGet(), /로그인/);
+    assert.match(h.context.doGet().text, /로그인/);
     assert.throws(() => h.context.setup());
   }
 });
