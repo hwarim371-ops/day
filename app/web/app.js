@@ -611,6 +611,9 @@ function unstartedCollectionFailure(job) {
   return githubFailure && beforeCollection;
 }
 function renderJobAlert() {
+  const warning = data?.daily_warning || "";
+  $("#dailyWarning").classList.toggle("hidden", !warning);
+  $("#dailyWarning").textContent = warning;
   const job = data?.job, failed = ["failed", "interrupted"].includes(job?.state);
   $("#jobAlert").classList.toggle("hidden", !failed);
   $("#jobAlertMessage").textContent = failed ? job.message || "작업을 완료하지 못했습니다." : "";

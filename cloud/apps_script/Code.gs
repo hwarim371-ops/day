@@ -786,7 +786,7 @@ function state_(knownManifest, knownJobs) {
   const state = knownManifest === manifestId ? {not_modified: true} : compactState_(json_(manifest.files['state.json']));
   if (!state.not_modified) restoreLegacyBookingLabels_(state, manifest.files['workspace.json'], manifest.outcome);
   state.manifest = manifestId;
-  state.ai_monitor = readAiMonitor_();
+  state.ai_monitor = optionalAiMonitor_();
   state.supports_catalog_booking_chain = true;
   state.display_order = snapshot.order.keys;
   state.order_revision = snapshot.order.revision;
@@ -805,6 +805,7 @@ function state_(knownManifest, knownJobs) {
     state.daily_review_job = {...state.daily_review_job, scheduled_date: snapshot.dailyDate, kind: 'collect'};
   }
   if (!state.daily_review_job.scheduled_date) state.daily_review_job = null;
+  state.daily_warning = dailyWarning_(state.daily_review_job);
   state.busy = !!blocked || !!job && !TERMINAL.includes(job.state);
   state.cloud = true;
   if (!state.not_modified && !state.version) state.version = '2.9.2';
@@ -1146,7 +1147,8 @@ function dispatch_(kind, payload, requestId, origin) {
     }
   }
   // A matching independent full or scheduled run can supply the observation on the published catalog.
-  const monitor = kind === 'collect' && payload.all === true && readAiMonitor_();
+  const monitor = kind === 'collect' && payload.all === true &&
+    (job.scheduled_date ? optionalAiMonitor_() : readAiMonitor_());
   const booking = monitor && monitor.booking_observation;
   if (booking && booking.date === payload.date && booking.date === job.started_at.slice(0,10) && !payload.review_all && !payload.review_batch && !payload.ai_monitor && !payload.ai_review &&
       ((booking.state === 'waiting' && job.base_manifest === monitor.base_manifest) ||
@@ -1206,58 +1208,139 @@ function dispatch_(kind, payload, requestId, origin) {
 function installDailyCollection() {
   owner_();
   return locked_(() => {
-    const existing = ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'scheduledDailyCollection_');
-    if (existing.length) return '매일 한국시간 오후 10시 자동 집계가 이미 등록되어 있습니다.';
-    ScriptApp.newTrigger('scheduledDailyCollection_').timeBased().everyMinutes(1).create();
-    return '매일 한국시간 오후 10시 자동 집계를 등록했습니다.';
+    const handlers = ScriptApp.getProjectTriggers().map(t => t.getHandlerFunction());
+    if (!handlers.includes('scheduledDailyCollection_'))
+      ScriptApp.newTrigger('scheduledDailyCollection_').timeBased().everyMinutes(1).create();
+    // A different clock trigger can enter the same locked admission path if the minute timer stops.
+    if (!handlers.includes('dailyCollectionBackup_'))
+      ScriptApp.newTrigger('dailyCollectionBackup_').timeBased().atHour(22).nearMinute(30)
+        .everyDays(1).inTimezone('Asia/Seoul').create();
+    if (!props_().getProperty('DAILY_INSTALLED_ON')) props_().setProperty('DAILY_INSTALLED_ON', iso_().slice(0,10));
+    return '한국시간 매일 22시 자동 집계와 22시 30분 전후 예비 점검이 등록되어 있습니다.';
   });
 }
 
-// The private handler cannot be invoked through google.script.run.
-function scheduledDailyCollection_() {
-  const stamp = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd HH');
-  const date = stamp.slice(0, 10), hour = Number(stamp.slice(11));
-  const needsDispatch = hour >= 22 && props_().getProperty('DAILY_COLLECTION_DATE') !== date;
-  const needsMonitor = (props_().getProperty('ACTIVE_JOB_ID') || props_().getProperty('STARTUP_RETRY_JOB_ID'))
-    && Date.now() >= Number(props_().getProperty('JOB_MONITOR_AFTER') || 0);
-  const needsAi = pendingAiWork_(readAiMonitor_());
-  if (!needsDispatch && !needsMonitor && !needsAi) return;
+// The private handlers cannot be invoked through google.script.run.
+function dailyOwner_() {
   const email = Session.getEffectiveUser().getEmail().toLowerCase();
   if (!email || email !== setting_('OWNER_EMAIL').toLowerCase()) throw new Error('자동 집계는 소유자 계정에서 설정해야 합니다.');
-  if (needsMonitor) monitorActiveJob_();
-  if (!needsDispatch) { if (needsAi) runAiMonitorTick_(); return; }
-  return locked_(() => {
-    if (props_().getProperty('DAILY_COLLECTION_DATE') === date) return;
-    // Stable job identity also prevents duplicates after a timeout or a partial write.
-    const id = stableJobId_('daily-collection:' + date);
-    let existing;
-    try { existing = findJob_(id); }
+}
+
+function scheduledDailyCollection_() {
+  const stamp = iso_(), date = stamp.slice(0, 10);
+  const needsDispatch = stamp.slice(11, 13) >= '22' && props_().getProperty('DAILY_COLLECTION_DATE') !== date;
+  const needsMonitor = (props_().getProperty('ACTIVE_JOB_ID') || props_().getProperty('STARTUP_RETRY_JOB_ID'))
+    && Date.now() >= Number(props_().getProperty('JOB_MONITOR_AFTER') || 0);
+  // Do not parse optional catalog state before admitting the daily job.
+  const needsAi = !needsDispatch && pendingAiWork_(optionalAiMonitor_());
+  if (!needsDispatch && !needsMonitor && !needsAi) return;
+  dailyOwner_();
+  if (needsMonitor) {
+    try { monitorActiveJob_(); }
     catch (error) {
-      // The scheduled ID already exists. Keep that day's record and never create a second one.
-      if (error.jobRecordUnavailable) return;
-      throw error;
+      if (!needsDispatch) throw error;
+      // Admission still checks the active lease under the lock. Never assume the worker stopped.
+      console.error(JSON.stringify({event:'daily_monitor_deferred', date}));
     }
-    if (existing) {
-      let lastId = id;
-      if (existing.retry_job_id) {
-        try { if (findJob_(existing.retry_job_id)) lastId = existing.retry_job_id; }
-        catch (error) {
-          if (!error.jobRecordUnavailable) throw error;
-          lastId = existing.retry_job_id;
-        }
+  }
+  if (needsDispatch) return admitDailyCollection_(date, 'primary');
+  if (needsAi) runAiMonitorTick_();
+}
+
+function dailyCollectionBackup_() {
+  const stamp = iso_();
+  if (stamp.slice(11, 13) < '22') return;
+  dailyOwner_();
+  return admitDailyCollection_(stamp.slice(0,10), 'backup');
+}
+
+function recordDailyCheck_(date, source, reason) {
+  // A diagnostic write must never prevent admission or make a submitted job look unsuccessful.
+  const record = {date, source, reason, checked_at:iso_()};
+  try { props_().setProperty('DAILY_LAST_CHECK', JSON.stringify(record)); }
+  catch (_) { console.error(JSON.stringify({event:'daily_check_write_failed', date})); }
+  if (!['submitted','existing'].includes(reason))
+    console.error(JSON.stringify({event:'daily_collection_check', ...record}));
+}
+
+function admitDailyCollection_(date, source) {
+  const note = reason => recordDailyCheck_(date, source, reason);
+  let stage = 'lock';
+  try {
+    return locked_(() => {
+      if (iso_().slice(0,10) !== date) return note('expired');
+      const marked = props_().getProperty('DAILY_COLLECTION_DATE') === date;
+      if (marked && source === 'primary') return;
+      stage = 'job_lookup';
+      const id = stableJobId_('daily-collection:' + date);
+      let existing;
+      try { existing = findJob_(id); }
+      catch (error) {
+        if (error.jobRecordUnavailable) return note('unreadable');
+        throw error;
       }
-      props_().setProperty('LAST_DAILY_COLLECTION_JOB_ID', lastId);
+      if (existing) {
+        let lastId = id;
+        if (existing.retry_job_id) {
+          try { if (findJob_(existing.retry_job_id)) lastId = existing.retry_job_id; }
+          catch (error) {
+            if (!error.jobRecordUnavailable) throw error;
+            lastId = existing.retry_job_id;
+          }
+        }
+        props_().setProperty('LAST_DAILY_COLLECTION_JOB_ID', lastId);
+        props_().setProperty('DAILY_COLLECTION_DATE', date);
+        return note('existing');
+      }
+      // A lost record is not proof that the job never started.
+      if (marked) return note('missing_record');
+      stage = 'active_check';
+      const active = active_();
+      if (active && !TERMINAL.includes(active.state)) return note('busy');
+      stage = 'inventory';
+      const state = json_(current_().files['state.json']);
+      if (!state.entries.some(e => !e.archived && !e.held)) return note('no_targets');
+      if (iso_().slice(0,10) !== date) return note('expired');
+      stage = 'dispatch';
+      const result = dispatch_('collect', {kind:'collect', date, all:true, revision:state.revision}, id, {scheduled_date:date});
       props_().setProperty('DAILY_COLLECTION_DATE', date);
-      return;
-    }
-    const active = active_();
-    if (active && !TERMINAL.includes(active.state)) return;
-    const state = json_(current_().files['state.json']);
-    if (!state.entries.some(e => !e.archived && !e.held)) return;
-    const result = dispatch_('collect', {kind: 'collect', date: date, all: true, revision: state.revision}, id, {scheduled_date: date});
-    props_().setProperty('DAILY_COLLECTION_DATE', date);
-    return result;
-  });
+      note('submitted');
+      return result;
+    });
+  } catch (error) {
+    note(stage);
+    throw error;
+  }
+}
+
+function dailyWarning_(daily) {
+  const now = iso_(), today = now.slice(0,10);
+  const due = now.slice(11,16) >= '22:10' ? today
+    : new Date(Date.parse(today + 'T00:00:00Z') - 86400000).toISOString().slice(0,10);
+  const installed = props_().getProperty('DAILY_INSTALLED_ON');
+  let check;
+  try { check = JSON.parse(props_().getProperty('DAILY_LAST_CHECK') || 'null'); }
+  catch (_) { /* A missing diagnostic never blocks the owner dashboard. */ }
+  if (daily && daily.scheduled_date >= due) {
+    if (daily.job_record_unavailable) return daily.scheduled_date + ' 자동 수집 작업 기록을 읽을 수 없습니다.';
+    if (['queued','running'].includes(daily.state) && Date.now() - Date.parse(daily.started_at) >= 30 * 60000)
+      return daily.scheduled_date + ' 자동 수집을 요청한 지 30분이 지났습니다. 저장 완료를 확인해 주세요.';
+    if (['completed','issues'].includes(daily.state) && daily.total > 0 && daily.completed < daily.total)
+      return daily.scheduled_date + ' 자동 수집 중 일부만 처리됐습니다. 수집 기록을 확인해 주세요.';
+    if (['failed','interrupted','stopped'].includes(daily.state))
+      return daily.scheduled_date + ' 자동 수집이 완료되지 않았습니다. 수집 기록을 확인해 주세요.';
+    return '';
+  }
+  const reason = check && check.date === due && check.reason;
+  if (!daily && !reason && (!installed || installed > due)) return '';
+  const messages = {
+    busy:'다른 작업이 진행 중이었습니다.', no_targets:'수집할 활성 업체가 없었습니다.',
+    unreadable:'기존 작업 기록을 읽지 못했습니다.', missing_record:'접수 표시와 작업 기록이 일치하지 않습니다.',
+    lock:'다른 요청으로 작업 잠금을 얻지 못했습니다.', job_lookup:'작업 기록 조회에 실패했습니다.',
+    active_check:'진행 중인 작업 확인에 실패했습니다.', inventory:'업체 목록 조회에 실패했습니다.',
+    dispatch:'실행 요청 단계에서 오류가 발생했습니다.', expired:'요청 중 날짜가 바뀌었습니다.'
+  };
+  return due + ' 22시 자동 수집 기록이 확인되지 않습니다. ' + (messages[reason] || '자동 실행 설정을 확인해 주세요.');
 }
 
 // Runs on the existing timer, including when the owner's browser and PC are closed.
@@ -1595,6 +1678,15 @@ function storeBundle_(bytes, jobId, outcome, response) {
 }
 
 // An owner-approved receipt selects categories. Only the collector decides what its source proves.
+// Keep the corrupt property for diagnosis. AI writes still require the strict reader.
+function optionalAiMonitor_() {
+  try { return readAiMonitor_(); }
+  catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    console.error(JSON.stringify({event:'ai_monitor_invalid'}));
+    return null;
+  }
+}
 function readAiMonitor_() {
   const text = props_().getProperty('AI_REVIEW_MONITOR');
   return text ? JSON.parse(text) : null;
