@@ -82,7 +82,7 @@ function harness() {
     ScriptApp: {getProjectTriggers: () => triggers, deleteTrigger:t => triggers.splice(triggers.indexOf(t),1), newTrigger: handler => ({timeBased() {return this;},
       atHour(hour) {assert.equal(hour,22); return this;}, nearMinute(minute) {assert.equal(minute,30); return this;},
       everyDays(n) {assert.equal(n,1); return this;}, inTimezone(zone) {assert.equal(zone,'Asia/Seoul'); return this;},
-      everyMinutes(value) {assert.equal(value, 1); return this;}, create() {triggers.push({getHandlerFunction: () => handler});}})},
+      everyMinutes(value) {assert.equal(value, handler === 'dailyCollectionWatchdog_' ? 10 : 1); return this;}, create() {triggers.push({getHandlerFunction: () => handler});}})},
     DriveApp: {Permission:{EDIT:'EDIT'}, Access:{PRIVATE:'PRIVATE'}, getFileById: id => {if (!files.has(id)) throw Error('missing file'); return files.get(id);}, getFolderById: id => files.get(id)},
     Utilities: {
       DigestAlgorithm: {SHA_256: 'SHA_256'}, getUuid: requestId,
@@ -193,12 +193,26 @@ test('only owner can install timers and repeated setup keeps one primary and one
   const h = harness(); h.setEmail('other@example.com');
   assert.throws(() => h.context.installDailyCollection(), /소유자/);
   assert.equal(h.context.ScriptApp.getProjectTriggers().length, 0);
-  h.setEmail('owner@example.com'); h.context.installDailyCollection(); h.context.installDailyCollection();
+  h.setEmail('owner@example.com'); h.context.ScriptApp.newTrigger('dailyCollectionBackup_').create();
+  h.context.installDailyCollection(); h.context.installDailyCollection();
   const timers = h.context.ScriptApp.getProjectTriggers();
-  assert.deepEqual(timers.map(t=>t.getHandlerFunction()),['scheduledDailyCollection_','dailyCollectionBackup_']);
+  assert.deepEqual(timers.map(t=>t.getHandlerFunction()),['scheduledDailyCollection_','dailyCollectionWatchdog_']);
   h.context.ScriptApp.deleteTrigger(timers[1]); h.context.installDailyCollection();
   assert.equal(timers.length,2);
   assert.equal(h.dispatchCount(), 0);
+});
+test('watchdog retries admission when the primary timer is absent and the first check is busy', () => {
+  const h = harness(); h.setClock('2026-12-12T22:14:59+09:00');
+  h.context.dailyCollectionWatchdog_(); assert.equal(h.dispatchCount(),0);
+  const manual = h.start();
+  h.setClock('2026-12-12T22:18:00+09:00'); h.context.dailyCollectionWatchdog_();
+  assert.equal(JSON.parse(h.props.get('DAILY_LAST_CHECK')).reason,'busy');
+  h.context.uiRequest('/api/stop', {}); assert.equal(h.context.findJob_(manual.id).state,'stopped');
+  h.setClock('2026-12-12T22:28:00+09:00');
+  const {job_id:id} = h.context.dailyCollectionWatchdog_();
+  assert.equal(h.context.findJob_(id).scheduled_date,'2026-12-12');
+  h.setClock('2026-12-12T22:38:00+09:00'); h.context.dailyCollectionWatchdog_();
+  assert.equal(h.dispatchCount(),2);
 });
 test('a missing primary trigger is caught and the backup admits only that Korean day once', () => {
   const h = harness(); h.setClock('2026-12-11T16:00:00+09:00'); h.context.installDailyCollection();
@@ -283,7 +297,14 @@ test('admission is not completion and a partial result is flagged separately', (
   const daily = {scheduled_date:'2026-12-12', started_at:'2026-12-12T22:00:00+09:00',state:'queued'};
   assert.match(h.context.dailyWarning_(daily),/30분/);
   assert.match(h.context.dailyWarning_({...daily,state:'issues',completed:1,total:3}),/일부/);
+  assert.match(h.context.dailyWarning_({...daily,state:'issues',completed:3,total:3}),/점검이 필요한/);
   assert.equal(h.context.dailyWarning_({...daily,state:'completed',completed:3,total:3}),'');
+});
+
+test('a dashboard without any installed or recorded nightly schedule surfaces setup', () => {
+  const h = harness(); h.setClock('2026-12-12T22:20:00+09:00');
+  assert.match(h.context.uiRequest('/api/state').value.daily_warning,/등록 기록이 없습니다/);
+  assert.equal(h.dispatchCount(),0);
 });
 
 test('date change during admission prevents a backdated dispatch', () => {
@@ -458,6 +479,28 @@ test('scheduled collection never starts for yesterday after midnight', () => {
   h.advance(11 * 60000);
   assert.equal(h.claim(id).value.state, 'interrupted');
   assert.equal(h.props.get('DAILY_COLLECTION_DATE'), '2026-11-16');
+});
+test('midnight rejects a leased job that has not started but accepts observations already collected', () => {
+  for (const started of [false, true]) {
+    const h = harness(); h.setClock('2026-12-12T23:58:00+09:00');
+    const {job_id:id} = h.context.scheduledDailyCollection_();
+    const claim = h.claim(id).value;
+    assert.equal(claim.job.scheduled_date,'2026-12-12');
+    if (started) h.action(id, claim.lease, 'progress', {progress:{completed:1}});
+    const previous = h.props.get('CURRENT_MANIFEST_ID');
+    h.setClock('2026-12-13T00:01:00+09:00');
+    const commit = h.action(id, claim.lease, 'commit', commitPayload(h));
+    if (started) {
+      assert.equal(commit.value.saved,true);
+      assert.equal(commit.value.daily_complete,false);
+      assert.notEqual(h.props.get('CURRENT_MANIFEST_ID'),previous);
+      assert.equal(h.claim(id).value.daily_complete,false);
+    } else {
+      assert.equal(commit.code,'JOB_NOT_ACTIVE');
+      assert.equal(h.context.findJob_(id).state,'interrupted');
+      assert.equal(h.props.get('CURRENT_MANIFEST_ID'),previous);
+    }
+  }
 });
 test('pre-start GitHub failure retries once with a new id and fences the old runner', () => {
   const h = harness(); h.setClock('2026-11-16T22:00:00+09:00');
@@ -1393,7 +1436,7 @@ test('undated AI catalogs receive review while the nightly job measures dated bo
   const ordinary=harness();ordinary.start();assert.equal(ordinary.context.uiRequest('/api/state').value.ai_monitor,null);
   const daily=harness();daily.setClock(date+'T22:00:01+09:00');daily.context.installDailyCollection();
   const job=daily.context.scheduledDailyCollection_();assert.equal(daily.context.findJob_(job.job_id).payload.ai_monitor,undefined);assert.equal(daily.context.findJob_(job.job_id).payload.date,date);
-  assert.equal(daily.context.ScriptApp.getProjectTriggers().map(t=>t.getHandlerFunction()).join(),'scheduledDailyCollection_,dailyCollectionBackup_');
+  assert.equal(daily.context.ScriptApp.getProjectTriggers().map(t=>t.getHandlerFunction()).join(),'scheduledDailyCollection_,dailyCollectionWatchdog_');
   assert.equal(daily.context.readAiMonitor_(),null);assert.equal(monitor().schema_type,'catalog');assert.equal(monitor().date,null);assert.equal(monitor().source_catalog.prices_saved,2);assert.equal(h.context.publicJob_(h.context.findJob_(id)).catalog_review.prices_saved,2);
   const unfinished=publishedAiSource({outcome:{completed:0}});
   assert.equal(unfinished.monitor().state,'failed');

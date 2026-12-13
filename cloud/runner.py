@@ -170,7 +170,7 @@ def execute(bridge, manager, job, published_state=None):
         payload = {"date": payload["date"], "revision": response["revision"], "keys": response["keys"]}
     if kind not in {"collect", "scan", "discover", "verify", "catalog"}:
         raise ValueError("Unsupported job kind")
-    manager.start(kind, payload, published_state=published_state)
+    manager.start(kind, payload, published_state=published_state, scheduled_date=job.get("scheduled_date"))
     try:
         while manager.busy():
             with manager.lock:
@@ -256,6 +256,8 @@ def run(bridge):
         raise
     if claim.get("terminal"):
         if claim.get("saved") is True and claim.get("state") in {"completed", "issues"}:
+            if claim.get("daily_complete") is False:
+                raise BridgeRequestError("예약 수집 결과는 저장됐으며 점검이 필요한 항목이 있습니다.", "DAILY_INCOMPLETE", "claim")
             print("Job snapshot already saved; no collection repeated.")
             return
         raise BridgeRequestError("Job ended without a successful saved snapshot.", "JOB_NOT_COMPLETED", "claim")
@@ -271,6 +273,8 @@ def run(bridge):
             if backfill_catalogs(bridge, manager, claim):
                 raise RuntimeError("Job stopped before collection")
             response, progress = execute(bridge, manager, claim["job"], published_state)
+            if progress.get("date_closed") and not progress.get("completed"):
+                raise RuntimeError("한국 날짜가 바뀌어 새 예약 관측을 시작하지 않았습니다. 마지막 저장 결과를 유지합니다.")
             bridge.call("progress", progress={**progress, "message": "Google Drive에 결과 저장 중"})
             bundle = pack(manager)
             if master_before is not None and master_signature(manager) != master_before:
@@ -287,6 +291,9 @@ def run(bridge):
         except Exception:
             pass
         raise
+    if result.get("daily_complete") is False:
+        # The saved snapshot is authoritative. Surface the incomplete result without retrying or marking it unsaved.
+        raise BridgeRequestError("예약 수집 결과는 저장됐으며 점검이 필요한 항목이 있습니다.", "DAILY_INCOMPLETE", "commit")
 
 
 if __name__ == "__main__":
@@ -294,7 +301,10 @@ if __name__ == "__main__":
         run(Bridge(os.environ["BRIDGE_URL"], os.environ["BRIDGE_SECRET"], os.environ["JOB_ID"],
             os.environ.get("GITHUB_RUN_ID", "local") + ":" + os.environ.get("GITHUB_RUN_ATTEMPT", "1")))
     except BridgeRequestError as exc:
-        print(f"Cloud connection failed [{exc.code}; {exc.action}; {exc.cause_code}]. Open the private web app for details.", file=sys.stderr)
+        if exc.code == "DAILY_INCOMPLETE":
+            print(f"::warning::{exc} 운영 화면에서 수집 기록을 확인해 주세요.", file=sys.stderr)
+        else:
+            print(f"Cloud connection failed [{exc.code}; {exc.action}; {exc.cause_code}]. Open the private web app for details.", file=sys.stderr)
         sys.exit(1)
     except Exception:
         # Avoid dumping URLs, request envelopes or local workbook content into Actions logs.

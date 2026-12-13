@@ -68,6 +68,8 @@ def assess(runs, day, phase):
         if any(not run.get('display_title') or (run.get('status') in ACTIVE_STATUSES
                 and not run['display_title'].startswith('Camping job ')) for run in runs):
             return 'error', '실행 제목이 확정되지 않아 예약 수집 접수 여부를 확인할 수 없습니다.'
+        if phase == 'request':
+            return 'warning', '예약 수집 요청이 아직 확인되지 않습니다. 예비 타이머 동작과 최종 점검을 확인해 주세요.'
         return 'error', '예약 수집 요청 누락. 해당 날짜의 자동 수집 실행을 GitHub에서 찾지 못했습니다.'
 
     details = ', '.join(
@@ -84,7 +86,7 @@ def assess(runs, day, phase):
         return None, f'예약 수집 GitHub 실행 성공. {details}'
     if active:
         return 'error', f'예약 수집 완료 지연. 점검 시각까지 실행이 완료되지 않았습니다. {details}'
-    return 'error', f'예약 수집 실패 또는 중지. 성공한 실행이 없습니다. {details}'
+    return 'error', f'예약 수집 실패, 중지 또는 일부 확인 필요. 운영 화면에서 저장 상태를 확인해 주세요. {details}'
 
 
 def main():

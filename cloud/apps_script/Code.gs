@@ -207,14 +207,15 @@ function recoverJob_(job) {
   const queueAge = Date.now() - Date.parse(job.started_at);
   const verifiedWaiting = ['queued', 'in_progress', 'waiting', 'pending', 'requested'].includes(job.github_status)
     && Date.now() - Date.parse(job.github_checked_at || '') < 5 * 60 * 1000;
-  const targetDay = job.scheduled_date || (job.catalog_source_job_id && job.payload.date);
+  const targetDay = job.scheduled_date || ((job.catalog_source_job_id || job.payload.today_only === true) && job.payload.date);
   const dateExpired = targetDay && targetDay !== iso_().slice(0,10);
-  const expired = job.state === 'queued'
-    ? dateExpired || queueAge > QUEUE_MAX_MS || (!verifiedWaiting && queueAge > QUEUE_UNVERIFIED_MS)
-    : age > (startup ? 15 : 5) * 60 * 1000;
+  const missedStart = dateExpired && !job.worker_started;
+  const expired = missedStart || (job.state === 'queued'
+    ? queueAge > QUEUE_MAX_MS || (!verifiedWaiting && queueAge > QUEUE_UNVERIFIED_MS)
+    : age > (startup ? 15 : 5) * 60 * 1000);
   if (expired) {
-    const reason = job.state === 'queued'
-      ? (dateExpired ? '자동수집 대상 날짜가 지나 시작하지 않았습니다.' : 'GitHub 실행 대기 한도를 초과했습니다. 객실 수집은 시작하지 않았습니다.')
+    const reason = missedStart ? '예약 수집 대상 날짜가 지나 시작하지 않았습니다.' : job.state === 'queued'
+      ? 'GitHub 실행 대기 한도를 초과했습니다. 객실 수집은 시작하지 않았습니다.'
       : (job.worker_started ? '수집 중 클라우드 연결이 끊겼습니다.' : '수집 시작 전 클라우드 연결 대기 시간을 초과했습니다.');
     const message = reason + ' 마지막 저장 결과는 유지됩니다.';
     Object.assign(job, {state: 'interrupted', message: message, finished_at: iso_()});
@@ -1157,6 +1158,8 @@ function dispatch_(kind, payload, requestId, origin) {
   }
   if (origin && origin.catalog_booking_source_id && job.catalog_source_job_id !== origin.catalog_booking_source_id)
     throw new Error('요청 날짜 또는 상품 원장이 바뀌어 오늘 예약 조회를 시작하지 않았습니다.');
+  if (job.scheduled_date && job.scheduled_date !== iso_().slice(0,10))
+    throw new Error('예약 수집 대상 날짜가 지나 실행을 요청하지 않았습니다.');
   props_().deleteProperty('STARTUP_RETRY_JOB_ID');
   saveJob_(job);
   if (payload.ai_monitor === true || payload.ai_review === true) props_().deleteProperty('AI_REVIEW_ACTIVE_CHECK_AFTER');
@@ -1173,6 +1176,10 @@ function dispatch_(kind, payload, requestId, origin) {
   props_().setProperty('JOB_MONITOR_AFTER', String(Date.now() + 120000));
   const ids = JSON.parse(props_().getProperty('RECENT_JOB_IDS') || '[]');
   props_().setProperty('RECENT_JOB_IDS', JSON.stringify([job.id].concat(ids).slice(0, 30)));
+  if (job.scheduled_date && job.scheduled_date !== iso_().slice(0,10)) {
+    failJob_(job, '예약 수집 대상 날짜가 지나 실행을 요청하지 않았습니다.');
+    throw new Error(job.message);
+  }
   try {
     const response = UrlFetchApp.fetch('https://api.github.com/repos/' + repo + '/actions/workflows/collect.yml/dispatches', {
       method: 'post', contentType: 'application/json', muteHttpExceptions: true,
@@ -1208,15 +1215,16 @@ function dispatch_(kind, payload, requestId, origin) {
 function installDailyCollection() {
   owner_();
   return locked_(() => {
-    const handlers = ScriptApp.getProjectTriggers().map(t => t.getHandlerFunction());
+    const triggers = ScriptApp.getProjectTriggers();
+    const handlers = triggers.map(t => t.getHandlerFunction());
     if (!handlers.includes('scheduledDailyCollection_'))
       ScriptApp.newTrigger('scheduledDailyCollection_').timeBased().everyMinutes(1).create();
-    // A different clock trigger can enter the same locked admission path if the minute timer stops.
-    if (!handlers.includes('dailyCollectionBackup_'))
-      ScriptApp.newTrigger('dailyCollectionBackup_').timeBased().atHour(22).nearMinute(30)
-        .everyDays(1).inTimezone('Asia/Seoul').create();
+    if (!handlers.includes('dailyCollectionWatchdog_'))
+      ScriptApp.newTrigger('dailyCollectionWatchdog_').timeBased().everyMinutes(10).create();
+    // Keep the old backup until its replacement is installed successfully.
+    triggers.filter(t => t.getHandlerFunction() === 'dailyCollectionBackup_').forEach(t => ScriptApp.deleteTrigger(t));
     if (!props_().getProperty('DAILY_INSTALLED_ON')) props_().setProperty('DAILY_INSTALLED_ON', iso_().slice(0,10));
-    return '한국시간 매일 22시 자동 집계와 22시 30분 전후 예비 점검이 등록되어 있습니다.';
+    return '한국시간 매일 22시 자동 집계와 22시 15분 이후 10분 간격 예비 점검이 등록되어 있습니다.';
   });
 }
 
@@ -1226,13 +1234,17 @@ function dailyOwner_() {
   if (!email || email !== setting_('OWNER_EMAIL').toLowerCase()) throw new Error('자동 집계는 소유자 계정에서 설정해야 합니다.');
 }
 
-function scheduledDailyCollection_() {
+function scheduledDailyCollection_() { return dailyCollectionTick_('primary'); }
+function dailyCollectionWatchdog_() { return dailyCollectionTick_('backup'); }
+
+function dailyCollectionTick_(source) {
   const stamp = iso_(), date = stamp.slice(0, 10);
-  const needsDispatch = stamp.slice(11, 13) >= '22' && props_().getProperty('DAILY_COLLECTION_DATE') !== date;
+  const hour = stamp.slice(11, 16), start = source === 'primary' ? '22:00' : '22:15';
+  const needsDispatch = hour >= start && props_().getProperty('DAILY_COLLECTION_DATE') !== date;
   const needsMonitor = (props_().getProperty('ACTIVE_JOB_ID') || props_().getProperty('STARTUP_RETRY_JOB_ID'))
     && Date.now() >= Number(props_().getProperty('JOB_MONITOR_AFTER') || 0);
   // Do not parse optional catalog state before admitting the daily job.
-  const needsAi = !needsDispatch && pendingAiWork_(optionalAiMonitor_());
+  const needsAi = source === 'primary' && !needsDispatch && pendingAiWork_(optionalAiMonitor_());
   if (!needsDispatch && !needsMonitor && !needsAi) return;
   dailyOwner_();
   if (needsMonitor) {
@@ -1243,7 +1255,7 @@ function scheduledDailyCollection_() {
       console.error(JSON.stringify({event:'daily_monitor_deferred', date}));
     }
   }
-  if (needsDispatch) return admitDailyCollection_(date, 'primary');
+  if (needsDispatch) return admitDailyCollection_(date, source);
   if (needsAi) runAiMonitorTick_();
 }
 
@@ -1327,12 +1339,15 @@ function dailyWarning_(daily) {
       return daily.scheduled_date + ' 자동 수집을 요청한 지 30분이 지났습니다. 저장 완료를 확인해 주세요.';
     if (['completed','issues'].includes(daily.state) && daily.total > 0 && daily.completed < daily.total)
       return daily.scheduled_date + ' 자동 수집 중 일부만 처리됐습니다. 수집 기록을 확인해 주세요.';
+    if (['completed','issues'].includes(daily.state) && !completeDailyResult_(daily))
+      return daily.scheduled_date + ' 자동 수집 결과에 점검이 필요한 항목이 있습니다. 수집 기록을 확인해 주세요.';
     if (['failed','interrupted','stopped'].includes(daily.state))
       return daily.scheduled_date + ' 자동 수집이 완료되지 않았습니다. 수집 기록을 확인해 주세요.';
     return '';
   }
   const reason = check && check.date === due && check.reason;
-  if (!daily && !reason && (!installed || installed > due)) return '';
+  if (!daily && !reason && !installed) return '22시 자동 수집 등록 기록이 없습니다. 소유자 계정에서 자동 실행 설정을 확인해 주세요.';
+  if (!daily && !reason && installed > due) return '';
   const messages = {
     busy:'다른 작업이 진행 중이었습니다.', no_targets:'수집할 활성 업체가 없었습니다.',
     unreadable:'기존 작업 기록을 읽지 못했습니다.', missing_record:'접수 표시와 작업 기록이 일치하지 않습니다.',
@@ -1341,6 +1356,10 @@ function dailyWarning_(daily) {
     dispatch:'실행 요청 단계에서 오류가 발생했습니다.', expired:'요청 중 날짜가 바뀌었습니다.'
   };
   return due + ' 22시 자동 수집 기록이 확인되지 않습니다. ' + (messages[reason] || '자동 실행 설정을 확인해 주세요.');
+}
+
+function completeDailyResult_(job) {
+  return job.state === 'completed' && job.total > 0 && job.completed === job.total && !job.issues;
 }
 
 // Runs on the existing timer, including when the owner's browser and PC are closed.
@@ -1527,7 +1546,8 @@ function worker_(payload, nonce, context) {
   }
   if (payload.action === 'claim') {
     if (TERMINAL.includes(job.state)) return {terminal: true, state: job.state,
-      saved: ['completed', 'issues'].includes(job.state) && current_().job_id === job.id};
+      saved: ['completed', 'issues'].includes(job.state) && current_().job_id === job.id,
+      ...(job.scheduled_date ? {daily_complete: completeDailyResult_(job)} : {})};
     if (props_().getProperty('ACTIVE_JOB_ID') !== job.id) throw bridgeError_('JOB_NOT_ACTIVE', '현재 실행 중인 작업이 아닙니다.');
     if (!/^[0-9]+:[0-9]+$/.test(payload.execution || '')) throw bridgeError_('INVALID_EXECUTION', '수집기 실행번호가 올바르지 않습니다.');
     if (job.execution && job.execution !== payload.execution) throw bridgeError_('ALREADY_CLAIMED', '다른 수집기가 이미 처리 중인 작업입니다.');
@@ -1545,11 +1565,13 @@ function worker_(payload, nonce, context) {
     // Already-open review dialogs can still submit the old combined action.
     const saveReview = job.kind === 'approve-review' || (job.kind === 'apply' && job.payload.review_edit === true);
     const workerPayload = saveReview ? Object.assign({}, job.payload, {collect_after: false}) : job.payload;
-    return {lease: job.lease, job: {kind: job.kind, payload: workerPayload}, bundle: Utilities.base64Encode(bundle), sha256: manifest.sha256,
+    return {lease: job.lease, job: {kind: job.kind, payload: workerPayload,
+      ...(job.scheduled_date ? {scheduled_date: job.scheduled_date} : {})}, bundle: Utilities.base64Encode(bundle), sha256: manifest.sha256,
       catalog_history_as_of: job.kind === 'catalog' && job.payload.all === true ? job.started_at.slice(0, 10) : null};
   }
   if (!same_(job.lease, payload.lease) || job.execution !== payload.execution) throw bridgeError_('INVALID_LEASE', '이 작업을 처리할 실행 권한이 일치하지 않습니다.');
-  if (payload.action === 'commit' && current_().job_id === job.id) return {saved: true};
+  if (payload.action === 'commit' && current_().job_id === job.id) return {saved: true,
+    ...(job.scheduled_date ? {daily_complete: completeDailyResult_(job)} : {})};
   if (TERMINAL.includes(job.state) || props_().getProperty('ACTIVE_JOB_ID') !== job.id) throw bridgeError_('JOB_NOT_ACTIVE', '종료되거나 중단된 작업입니다. 화면에서 새 작업을 시작해 주세요.');
   if (payload.action === 'catalog_history') {
     if (job.kind !== 'catalog' || job.payload.all !== true || !job.worker_started || ![1, 2, 3].includes(payload.week))
@@ -1598,7 +1620,7 @@ function worker_(payload, nonce, context) {
         finishBookingObservation_(monitor,job,manifest.id,published);
     } catch (error) { console.error(JSON.stringify({event:'ai_review_publish_notification_deferred'})); }
   }
-  return {saved: true};
+  return {saved: true, ...(job.scheduled_date ? {daily_complete: completeDailyResult_(job)} : {})};
 }
 
 function weeklyCatalogBundle_(job, week) {

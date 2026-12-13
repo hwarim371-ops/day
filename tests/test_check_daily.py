@@ -41,9 +41,14 @@ class DailyCheckTests(unittest.TestCase):
 
     def test_unrelated_workflow_runs_do_not_satisfy_the_check(self):
         unrelated = run('Camping job different-id', 'completed', 'success')
-        severity, message = assess([unrelated], DAY, 'request')
+        severity, message = assess([unrelated], DAY, 'completion')
         self.assertEqual(severity, 'error')
         self.assertIn('요청 누락', message)
+
+    def test_request_check_warns_while_the_watchdog_can_still_submit(self):
+        severity, message = assess([], DAY, 'request')
+        self.assertEqual(severity, 'warning')
+        self.assertIn('예비 타이머', message)
 
     def test_unknown_run_identity_does_not_prove_a_missing_request(self):
         for title in (None, 'Camping cloud job'):
@@ -81,7 +86,7 @@ class DailyCheckTests(unittest.TestCase):
             with self.subTest(conclusion=conclusion):
                 severity, message = assess([run(PRIMARY, 'completed', conclusion)], DAY, 'completion')
                 self.assertEqual(severity, 'error')
-                self.assertIn('실패 또는 중지', message)
+                self.assertIn('실패, 중지 또는 일부 확인 필요', message)
 
     @patch('cloud.check_daily.urlopen')
     def test_workflow_run_lookup_reads_all_pages_from_the_same_api(self, open_url):
