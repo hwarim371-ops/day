@@ -21,7 +21,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cloud.snapshot import MAX_ZIP, digest, pack, unpack
+from cloud.snapshot import MAX_ZIP, dated_rows, digest, pack, unpack
 from cloud.daily import daily_ids
 
 ID_RE = re.compile(r"^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
@@ -260,6 +260,19 @@ def restore_schedule(job, job_id):
         print("::warning::Google 수집 연결의 이전 버전에서 날짜별 작업 번호를 확인했습니다. 연결 배포 버전을 확인하세요.")
 
 
+def check_dated_rows(bundle, day, progress):
+    """Publish any partial data, but do not turn an incomplete date into a successful run."""
+    counts = dated_rows(bundle, day)
+    progress["daily_rows"] = counts
+    if progress.get("state") not in {"completed", "issues"}:
+        return
+    if (progress.get("date") != day or not counts["targets"] or
+            not (counts["recorded"] == counts["targets"] == progress.get("total"))):
+        progress["state"] = "issues"
+        progress["message"] = (f'{day} 화면과 이력의 날짜 확인 필요 · '
+                               f'기록 {counts["recorded"]}개 / 대상 {counts["targets"]}개. 저장 자료는 유지합니다.')
+
+
 def verify_daily_receipt(result, progress):
     """Only use a 'saved with issues' warning for a complete, reconciled set of rows."""
     total, done, normal, issues = (progress.get(k) for k in ("total", "completed", "normal", "issues"))
@@ -267,6 +280,11 @@ def verify_daily_receipt(result, progress):
              and total == done == normal + issues and normal > 0)
     if result.get("saved") is not True:
         raise BridgeRequestError("Drive 저장 여부를 확인하지 못했습니다.", "DAILY_INCOMPLETE", "commit")
+    rows = progress.get("daily_rows")
+    if rows is not None:
+        if not valid or rows["date"] != progress.get("date") or not (rows["targets"] == rows["recorded"] == total):
+            raise BridgeRequestError("당일 자료는 저장됐지만 처리 건수와 날짜별 이력을 대조해야 합니다.", "DAILY_INCOMPLETE", "commit")
+        print(f'{rows["date"]} · 화면 및 이력에 날짜가 일치하는 항목 {rows["recorded"]}/{total}')
     if valid and progress.get("state") == "issues" and issues:
         print(f"::warning::Drive 저장 완료 · 전체 {total}개 처리 · 정상 {normal}개 · 점검 필요 {issues}개")
         return
@@ -311,6 +329,8 @@ def run(bridge):
             bundle = pack(manager)
             if master_before is not None and master_signature(manager) != master_before:
                 raise RuntimeError("예약 수집 중 객실·단가 원장 변경이 감지되어 결과 저장을 중단했습니다.")
+            if claim["job"].get("scheduled_date"):
+                check_dated_rows(bundle, claim["job"]["scheduled_date"], progress)
             result = bridge.call("commit", bundle=base64.b64encode(bundle).decode(), sha256=digest(bundle), response=response, progress=progress)
             if not result.get("saved"):
                 raise RuntimeError("Drive did not confirm the saved snapshot")

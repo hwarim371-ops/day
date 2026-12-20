@@ -58,6 +58,22 @@ def legacy_viewer_entry(row, parser_version):
     return row
 
 
+def dated_rows(bundle, day):
+    """Count active keys covered in both views of the exact snapshot being published."""
+    with ZipFile(io.BytesIO(bundle)) as archive:
+        state = json.loads(archive.read("state.json"))
+        history = json.loads(archive.read("history.json"))
+    targets = [row for row in state["entries"] if not row.get("archived") and not row.get("held")]
+    confirmed = set()
+    for row in targets:
+        key, result = row["key"], row.get("result") or {}
+        if result.get("date") != day or result.get("superseded"):
+            continue
+        if any(point.get("date") == day for point in history.get(key, [])):
+            confirmed.add(key)
+    return {"date": day, "targets": len(targets), "recorded": len(confirmed)}
+
+
 def compact_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 

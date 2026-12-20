@@ -2,13 +2,14 @@
 from contextlib import redirect_stdout
 from datetime import date, datetime
 from io import BytesIO, StringIO
+from zipfile import ZipFile
 import json
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from cloud import check_daily as check
-from cloud.runner import Bridge, BridgeRequestError, restore_schedule, verify_daily_receipt
+from cloud.runner import Bridge, BridgeRequestError, check_dated_rows, restore_schedule, verify_daily_receipt
 
 DAY = date(2026, 12, 20)
 ENV = {'GITHUB_REPOSITORY':'hwarim371-ops/day', 'GITHUB_EVENT_NAME':'schedule',
@@ -154,3 +155,44 @@ class ScheduledRecoveryTests(unittest.TestCase):
             with self.assertRaises(BridgeRequestError) as exc:
                 verify_daily_receipt({'saved':True},bad)
             self.assertEqual(exc.exception.code,'DAILY_INCOMPLETE')
+
+
+class DatedRecordTests(unittest.TestCase):
+    def snapshot(self, *, missing=False, duplicate=False, old_result=False, old_history=False):
+        now, old = str(DAY), '2026-12-19'
+        rows = [dict(key='a', result={'date':now}),dict(key='b',result={'date':old if old_result else now}),
+                dict(key='held',held=True),dict(key='archived',archived=True)]
+        if duplicate:
+            rows[1]['key']='a'
+        history = {'a':[{'date':now}], 'held':[{'date':now}]}
+        if not missing:
+            history['b']=[{'date':old if old_history else now}]
+        data=BytesIO()
+        with ZipFile(data,'w') as output:
+            output.writestr('state.json',json.dumps({'entries':rows}))
+            output.writestr('history.json',json.dumps(history))
+        return data.getvalue()
+
+    def test_confirmed_dates_exclude_held_and_archived_rows(self):
+        row=dict(state='completed',date=str(DAY),total=2,completed=2,normal=2,issues=0)
+        check_dated_rows(self.snapshot(),str(DAY),row)
+        self.assertEqual(row['daily_rows'],{'date':str(DAY),'targets':2,'recorded':2})
+        with redirect_stdout(StringIO()):
+            verify_daily_receipt({'saved':True},row)
+
+    def test_successful_counts_do_not_mask_missing_or_duplicated_dates(self):
+        for flag in ('missing','duplicate','old_result','old_history'):
+            for state in ('completed','issues'):
+                row=dict(state=state,date=str(DAY),total=2,completed=2,normal=1 if state=='issues' else 2,
+                         issues=int(state=='issues'))
+                check_dated_rows(self.snapshot(**{flag:True}),str(DAY),row)
+                self.assertEqual(row['state'],'issues')
+                self.assertEqual(row['daily_rows']['recorded'],1)
+                with self.assertRaises(BridgeRequestError) as error:
+                    verify_daily_receipt({'saved':True},row)
+                self.assertEqual(error.exception.code,'DAILY_INCOMPLETE')
+
+    def test_a_stopped_job_is_not_reclassified_by_reconciliation(self):
+        row=dict(state='stopped',date=str(DAY),total=2,completed=1,normal=1,issues=0)
+        check_dated_rows(self.snapshot(missing=True),str(DAY),row)
+        self.assertEqual(row['state'],'stopped')
