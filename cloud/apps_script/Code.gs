@@ -172,6 +172,16 @@ function summaryJob_(id, manifest) {
   if (TERMINAL.includes(job.state) && !job.job_record_unavailable) cache.put('job-summary:' + id, JSON.stringify(job), 300);
   return job;
 }
+function recentJobIds_() {
+  try {
+    const ids = JSON.parse(props_().getProperty('RECENT_JOB_IDS') || '[]');
+    if (Array.isArray(ids)) return ids.filter(id => typeof id === 'string' && UUID.test(id)).slice(0, 30);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  console.error(JSON.stringify({event:'recent_job_index_invalid'}));
+  return [];
+}
 function publicJob_(job) {
   if (!job) return {state: 'idle', message: '대기 중', total: 0, completed: 0, logs: []};
   return {id: job.id, kind: job.kind, state: job.state, date: job.payload.date || null,
@@ -778,7 +788,7 @@ function state_(knownManifest, knownJobs) {
       unreadableActive = {id: props_().getProperty('ACTIVE_JOB_ID'), error: error};
     }
     return {job: job, unreadableActive: unreadableActive, manifestId: setting_('CURRENT_MANIFEST_ID'),
-      ids: JSON.parse(props_().getProperty('RECENT_JOB_IDS') || '[]'), order: listOrder_(),
+      ids: recentJobIds_(), order: listOrder_(),
       dailyId: props_().getProperty('LAST_DAILY_COLLECTION_JOB_ID'), dailyDate: props_().getProperty('DAILY_COLLECTION_DATE')};
   });
   const {job, manifestId, ids} = snapshot;
@@ -851,9 +861,11 @@ function dailySetupPage_() {
 <body>
   <main>
     <h1>예약 자동 수집 설정</h1>
-    <p>한국 시간 22시 기본 수집과 22시 15분 이후 예비 점검을 등록합니다.</p>
+    <p>한국 시간 22시부터 5분마다 확인하고, 22시 15분부터는 예비 타이머도 10분마다 확인합니다. 아래 버튼을 누르면 GitHub의 당일 누락 복구도 허용됩니다. 수집기 배포가 최신 버전이어야 복구할 수 있습니다.</p>
     <button type="button" id="install">기본·예비 타이머 등록 확인</button>
     <p id="status" role="status" aria-live="polite"></p>
+    <h2 style="font-size:1rem">최근 자동 수집 점검 · 한국시간</h2>
+    <p style="white-space:pre-line;font-size:.92rem">${dailyDiagnostics_()}</p>
   </main>
   <script>
     const button = document.getElementById('install');
@@ -1038,7 +1050,7 @@ function uiRequest(path, payload, requestId) {
     owner_();
     if (path === '/api/state') return {ok: true, value: state_(payload && payload.manifest, payload && payload.jobs_key)};
     if (path === '/api/jobs') {
-      const ids = JSON.parse(props_().getProperty('RECENT_JOB_IDS') || '[]');
+      const ids = recentJobIds_();
       return {ok: true, value: {jobs: ids.map(id => summaryJob_(id))}};
     }
     if (path.startsWith('/api/desk-history?date=')) {
@@ -1135,7 +1147,8 @@ function dispatch_(kind, payload, requestId, origin) {
   if (active && !TERMINAL.includes(active.state)) throw new Error('다른 작업이 진행 중입니다.');
   if (payload.ai_monitor === true && !origin) installAiMonitorTimer_();
   const manifest = current_();
-  const state = json_(manifest.files['state.json']);
+  // Admission and dispatch share the same script lock and immutable snapshot.
+  const state = origin?.daily_state || json_(manifest.files['state.json']);
   if (payload.create_company === true) {
     const edit = Array.isArray(payload.edits) && payload.edits.length === 1 && payload.edits[0];
     if (kind !== 'apply' || !edit || edit.key || edit.rooms_only || edit.from_proposal || payload.force_manual ||
@@ -1185,6 +1198,7 @@ function dispatch_(kind, payload, requestId, origin) {
     base_manifest: setting_('CURRENT_MANIFEST_ID'), total: 0, completed: 0, nonces: [], stopRequested: false};
   if (origin) {
     job.scheduled_date = origin.scheduled_date;
+    if (origin.source) job.daily_source = origin.source;
     job.retry_count = origin.retry_count || 0;
     job.retry_of = origin.retry_of;
     if (origin.ai_receipt) {
@@ -1208,6 +1222,8 @@ function dispatch_(kind, payload, requestId, origin) {
   }
   if (origin && origin.catalog_booking_source_id && job.catalog_source_job_id !== origin.catalog_booking_source_id)
     throw new Error('요청 날짜 또는 상품 원장이 바뀌어 오늘 예약 조회를 시작하지 않았습니다.');
+  if (origin?.source === 'github' && iso_().slice(11,16) >= '23:35')
+    throw new Error('당일 복구 시작 시간이 지났습니다.');
   if (job.scheduled_date && job.scheduled_date !== iso_().slice(0,10))
     throw new Error('예약 수집 대상 날짜가 지나 실행을 요청하지 않았습니다.');
   props_().deleteProperty('STARTUP_RETRY_JOB_ID');
@@ -1224,8 +1240,11 @@ function dispatch_(kind, payload, requestId, origin) {
   if (job.catalog_source_job_id) saveBookingObservation_(monitor,'running','오늘 개별 사이트 예약 조회 중',{job_id:job.id});
   if (job.scheduled_date) props_().setProperty('LAST_DAILY_COLLECTION_JOB_ID', job.id);
   props_().setProperty('JOB_MONITOR_AFTER', String(Date.now() + 120000));
-  const ids = JSON.parse(props_().getProperty('RECENT_JOB_IDS') || '[]');
-  props_().setProperty('RECENT_JOB_IDS', JSON.stringify([job.id].concat(ids).slice(0, 30)));
+  // The display index is not part of the worker lease. An optional write must
+  // not strand a newly created Drive record before the GitHub request.
+  try {
+    props_().setProperty('RECENT_JOB_IDS', JSON.stringify([job.id].concat(recentJobIds_()).slice(0, 30)));
+  } catch (_) { console.error(JSON.stringify({event:'recent_job_index_write_failed'})); }
   if (job.scheduled_date && job.scheduled_date !== iso_().slice(0,10)) {
     failJob_(job, '예약 수집 대상 날짜가 지나 실행을 요청하지 않았습니다.');
     throw new Error(job.message);
@@ -1256,6 +1275,7 @@ function dispatch_(kind, payload, requestId, origin) {
     if (job.state !== 'failed') {
       job.message = 'GitHub 요청 응답 확인 중. 중복 실행하지 않고 실행 상태를 기다립니다.';
       saveJob_(job);
+      if (job.scheduled_date) return {job_id:job.id, queued:true, uncertain:true};
     } else throw error;
   }
   return {job_id: job.id, queued: true, ...(payload.today_only ? {date:payload.date} : {}),
@@ -1267,13 +1287,23 @@ function installDailyCollection() {
   return locked_(() => {
     const triggers = ScriptApp.getProjectTriggers();
     const handlers = triggers.map(t => t.getHandlerFunction());
-    if (!handlers.includes('scheduledDailyCollection_'))
-      ScriptApp.newTrigger('scheduledDailyCollection_').timeBased().everyMinutes(1).create();
+    const primary = triggers.filter(t => t.getHandlerFunction() === 'scheduledDailyCollection_');
+    const current = props_().getProperty('DAILY_PRIMARY_5M');
+    if (!primary.length || (primary.length === 1 && primary[0].getEventType() === ScriptApp.EventType.CLOCK &&
+        primary[0].getUniqueId() !== current)) {
+      // Migrate the minute timer once. Never remove an existing timer if creating
+      // or recording its replacement failed.
+      const timer = ScriptApp.newTrigger('scheduledDailyCollection_').timeBased().everyMinutes(5).create();
+      try { props_().setProperty('DAILY_PRIMARY_5M', timer.getUniqueId()); }
+      catch (error) { ScriptApp.deleteTrigger(timer); throw error; }
+      if (primary.length) ScriptApp.deleteTrigger(primary[0]);
+    }
     if (!handlers.includes('dailyCollectionWatchdog_'))
       ScriptApp.newTrigger('dailyCollectionWatchdog_').timeBased().everyMinutes(10).create();
     // Keep the old backup until its replacement is installed successfully.
     triggers.filter(t => t.getHandlerFunction() === 'dailyCollectionBackup_').forEach(t => ScriptApp.deleteTrigger(t));
     if (!props_().getProperty('DAILY_INSTALLED_ON')) props_().setProperty('DAILY_INSTALLED_ON', iso_().slice(0,10));
+    if (dailySetupAllowed_()) props_().setProperty('DAILY_GITHUB_RESCUE','enabled');
     return '한국시간 매일 22시 자동 집계와 22시 15분 이후 10분 간격 예비 점검이 등록되어 있습니다.';
   });
 }
@@ -1297,7 +1327,7 @@ function confirmDailyCollectionSetup() {
     if ([...primary, ...backup].some(t => t.getEventType() !== ScriptApp.EventType.CLOCK)) {
       return {status:'attention', message:'기본과 예비 작업의 시간 기반 실행 설정을 확인해 주세요.'};
     }
-    return {status:'ready', message:'등록을 확인했습니다. 기본 타이머 1개, 예비 타이머 1개가 준비됐습니다.'};
+    return {status:'ready', message:'기본 타이머 1개(5분), 예비 타이머 1개(10분)를 확인했습니다. 등록 상태이며 수집 결과는 실행 후 확인할 수 있습니다.'};
   } catch (_) {
     return {status:'unverified', message:'타이머 등록을 확인하지 못했습니다. 잠시 후 다시 눌러 주세요.'};
   }
@@ -1315,13 +1345,18 @@ function dailyCollectionWatchdog_() { return dailyCollectionTick_('backup'); }
 function dailyCollectionTick_(source) {
   const stamp = iso_(), date = stamp.slice(0, 10);
   const hour = stamp.slice(11, 16), start = source === 'primary' ? '22:00' : '22:15';
+  if (hour >= '21:00') recordPulse_(date, source, stamp);
   const needsDispatch = hour >= start && props_().getProperty('DAILY_COLLECTION_DATE') !== date;
   const needsMonitor = (props_().getProperty('ACTIVE_JOB_ID') || props_().getProperty('STARTUP_RETRY_JOB_ID'))
     && Date.now() >= Number(props_().getProperty('JOB_MONITOR_AFTER') || 0);
   // Do not parse optional catalog state before admitting the daily job.
   const needsAi = source === 'primary' && !needsDispatch && pendingAiWork_(optionalAiMonitor_());
   if (!needsDispatch && !needsMonitor && !needsAi) return;
-  dailyOwner_();
+  try { dailyOwner_(); }
+  catch (error) {
+    if (needsDispatch) recordDailyCheck_(date, source, 'owner');
+    throw error;
+  }
   if (needsMonitor) {
     try { monitorActiveJob_(); }
     catch (error) {
@@ -1341,21 +1376,99 @@ function dailyCollectionBackup_() {
   return admitDailyCollection_(stamp.slice(0,10), 'backup');
 }
 
+// Per-source slots keep a late backup from erasing the primary timer's evidence.
+// Only fixed codes, dates and times are retained, never errors or request bodies.
+function dailySlot_(date, source) {
+  return 'DAILY_TRACE_' + source + '_' + (Date.parse(date + 'T00:00:00Z') / 86400000 % 8);
+}
+function readDailyTrace_(date, source) {
+  try {
+    const row = JSON.parse(props_().getProperty(dailySlot_(date,source)) || 'null');
+    if (row && row.date === date) return row;
+  } catch (_) { /* Missing diagnostics cannot affect collection. */ }
+  return {date};
+}
+function recordPulse_(date, source, stamp, reason) {
+  try {
+    const row = readDailyTrace_(date,source);
+    row.last = stamp.slice(11,16);
+    if (row.last >= '22:00' && !row.first) row.first = row.last;
+    if (reason && !(reason === 'existing' && ['submitted','dispatch','uncertain'].includes(row.reason))) {
+      row.reason = reason;
+      row.checked = row.last;
+    }
+    props_().setProperty(dailySlot_(date,source), JSON.stringify(row));
+  } catch (_) { console.error(JSON.stringify({event:'daily_pulse_failed',date})); }
+}
+const DAILY_MESSAGES = {
+  owner:'소유자 실행 권한 확인 필요', busy:'다른 작업 진행 중', no_targets:'수집할 활성 업체 없음',
+  unreadable:'기존 작업 기록 확인 불가', missing_record:'접수 표시와 작업 기록이 일치하지 않습니다.',
+  lock:'다른 요청으로 잠금 대기', job_lookup:'작업 기록 조회 실패', active_check:'진행 중인 작업 확인 실패',
+  inventory:'업체 목록 조회 실패', dispatch:'실행 요청 단계 오류', expired:'당일 실행 시간 경과',
+  existing:'기존 작업 유지', submitted:'수집 요청 전송', uncertain:'GitHub 접수 확인 필요',
+  manual:'22시 이후 당일 전체 수동 수집 결과가 이미 저장되었습니다.'
+};
+function dailyDiagnostics_() {
+  const result = [];
+  const day = Date.parse(iso_().slice(0,10) + 'T00:00:00Z');
+  for (let n = 0; n < 3; n++) {
+    const date = new Date(day - n * 86400000).toISOString().slice(0,10);
+    const lines = [];
+    for (const [source,label] of [['primary','기본'],['backup','예비'],['github','GitHub 복구']]) {
+      const row = readDailyTrace_(date,source);
+      const valid = v => typeof v === 'string' && /^\d\d:\d\d$/.test(v);
+      if (!valid(row.last)) continue;
+      const reason = Object.prototype.hasOwnProperty.call(DAILY_MESSAGES,row.reason) && DAILY_MESSAGES[row.reason];
+      lines.push(label + ' · 마지막 동작 ' + row.last +
+        (reason && valid(row.checked) ? ' / ' + row.checked + ' ' + reason : ''));
+    }
+    const empty = !n && iso_().slice(11,16) < '21:00' ? '21시부터 타이머 점검 기록을 남깁니다.' : '점검 기록 없음';
+    result.push(date + '\n' + (lines.join('\n') || empty));
+  }
+  return result.join('\n\n');
+}
+
 function recordDailyCheck_(date, source, reason) {
   // A diagnostic write must never prevent admission or make a submitted job look unsuccessful.
   const record = {date, source, reason, checked_at:iso_()};
   try { props_().setProperty('DAILY_LAST_CHECK', JSON.stringify(record)); }
   catch (_) { console.error(JSON.stringify({event:'daily_check_write_failed', date})); }
+  recordPulse_(date, source, record.checked_at, reason);
   if (!['submitted','existing'].includes(reason))
     console.error(JSON.stringify({event:'daily_collection_check', ...record}));
 }
 
-function admitDailyCollection_(date, source) {
-  const note = reason => recordDailyCheck_(date, source, reason);
+function rescueEnabled_() {
+  return !!props_().getProperty('DAILY_INSTALLED_ON') && props_().getProperty('DAILY_GITHUB_RESCUE') === 'enabled';
+}
+
+function manualNightlyResult_(manifest, date) {
+  const outcome = manifest.outcome || {};
+  if (outcome.kind !== 'collect' || outcome.date !== date || !['completed','issues'].includes(outcome.state) ||
+      !outcome.total || outcome.completed !== outcome.total || !UUID.test(manifest.job_id || '')) return false;
+  const job = findJob_(manifest.job_id);
+  return job && !job.scheduled_date && job.kind === 'collect' && job.payload.all === true &&
+    job.payload.date === date && !job.payload.review_all && !job.payload.review_batch && !job.payload.ai_review &&
+    typeof job.started_at === 'string' && job.started_at.slice(0,10) === date && job.started_at.slice(11,16) >= '22:00';
+}
+
+function admitDailyCollection_(date, source, nonce) {
+  const note = reason => {
+    recordDailyCheck_(date, source, reason);
+    if (source === 'github') return {date, reason};
+  };
   let stage = 'lock';
   try {
     return locked_(() => {
       if (iso_().slice(0,10) !== date) return note('expired');
+      if (source === 'github') {
+        const now = iso_().slice(11,16);
+        if (now < '22:10' || now >= '23:35') return note('expired');
+        if (!rescueEnabled_()) return {date, reason:'disabled'};
+        const used = JSON.parse(props_().getProperty('DAILY_RESCUE_NONCES') || '[]');
+        if (used.includes(nonce)) throw bridgeError_('REPLAY_REJECTED','이미 처리한 복구 요청입니다.');
+        props_().setProperty('DAILY_RESCUE_NONCES',JSON.stringify(used.concat(nonce).slice(-64)));
+      }
       const marked = props_().getProperty('DAILY_COLLECTION_DATE') === date;
       if (marked && source === 'primary') return;
       stage = 'job_lookup';
@@ -1380,22 +1493,28 @@ function admitDailyCollection_(date, source) {
         return note('existing');
       }
       // A lost record is not proof that the job never started.
-      if (marked) return note('missing_record');
+      const retryId = stableJobId_('startup-retry:' + id);
+      const last = props_().getProperty('LAST_DAILY_COLLECTION_JOB_ID');
+      if (marked || last === id || last === retryId || findJob_(retryId)) return note('missing_record');
       stage = 'active_check';
       const active = active_();
       if (active && !TERMINAL.includes(active.state)) return note('busy');
       stage = 'inventory';
-      const state = json_(current_().files['state.json']);
+      const manifest = current_();
+      if ([id,retryId].includes(manifest.job_id)) return note('missing_record');
+      if (manualNightlyResult_(manifest,date)) return note('manual');
+      const state = json_(manifest.files['state.json']);
       if (!state.entries.some(e => !e.archived && !e.held)) return note('no_targets');
       if (iso_().slice(0,10) !== date) return note('expired');
       stage = 'dispatch';
-      const result = dispatch_('collect', {kind:'collect', date, all:true, revision:state.revision}, id, {scheduled_date:date});
+      const result = dispatch_('collect', {kind:'collect', date, all:true, revision:state.revision}, id,
+        {scheduled_date:date, daily_state:state, source});
       props_().setProperty('DAILY_COLLECTION_DATE', date);
-      note('submitted');
-      return result;
+      const status = note(result.uncertain ? 'uncertain' : 'submitted');
+      return source === 'github' ? status : result;
     });
   } catch (error) {
-    note(stage);
+    if (error.bridgeCode !== 'REPLAY_REJECTED') note(stage);
     throw error;
   }
 }
@@ -1423,14 +1542,10 @@ function dailyWarning_(daily) {
   const reason = check && check.date === due && check.reason;
   if (!daily && !reason && !installed) return '22시 자동 수집 등록 기록이 없습니다. 소유자 계정에서 자동 실행 설정을 확인해 주세요.';
   if (!daily && !reason && installed > due) return '';
-  const messages = {
-    busy:'다른 작업이 진행 중이었습니다.', no_targets:'수집할 활성 업체가 없었습니다.',
-    unreadable:'기존 작업 기록을 읽지 못했습니다.', missing_record:'접수 표시와 작업 기록이 일치하지 않습니다.',
-    lock:'다른 요청으로 작업 잠금을 얻지 못했습니다.', job_lookup:'작업 기록 조회에 실패했습니다.',
-    active_check:'진행 중인 작업 확인에 실패했습니다.', inventory:'업체 목록 조회에 실패했습니다.',
-    dispatch:'실행 요청 단계에서 오류가 발생했습니다.', expired:'요청 중 날짜가 바뀌었습니다.'
-  };
-  return due + ' 22시 자동 수집 기록이 확인되지 않습니다. ' + (messages[reason] || '자동 실행 설정을 확인해 주세요.');
+  const detail = Object.prototype.hasOwnProperty.call(DAILY_MESSAGES,reason) ? DAILY_MESSAGES[reason] :
+    '기본·예비 타이머의 실행 기록을 확인해 주세요.';
+  if (reason === 'manual') return due + ' ' + detail + ' 자동 수집은 건너뛰었습니다.';
+  return due + ' 22시 자동 수집 기록이 확인되지 않습니다. ' + detail;
 }
 
 function completeDailyResult_(job) {
@@ -1528,13 +1643,73 @@ function decode_(body) {
   const payload = JSON.parse(Utilities.newBlob(Utilities.base64Decode(env.payload)).getDataAsString('UTF-8'));
   return {payload: payload, nonce: env.nonce};
 }
+// Verify publication using the immutable manifest, not the last progress heartbeat.
+// A later manual run may already have replaced the active snapshot.
+function dailyReceipt_(date) {
+  const id = stableJobId_('daily-collection:' + date);
+  const retry = stableJobId_('startup-retry:' + id);
+  const current = current_();
+  for (const jobId of [retry,id]) {
+    const job = findJob_(jobId);
+    if (!job || job.scheduled_date !== date || job.kind !== 'collect' || job.payload.all !== true ||
+        job.payload.date !== date || (jobId === retry && job.retry_of !== id)) continue;
+    const manifest = current.job_id === jobId ? current : job.published_manifest && manifest_(job.published_manifest);
+    if (!manifest || manifest.job_id !== jobId || !manifest.files?.['result.xlsx'] || !manifest.files['history.json']) continue;
+    const outcome = manifest.outcome || {};
+    const {total,completed,normal,issues} = outcome;
+    if (outcome.kind !== 'collect' || outcome.date !== date || (outcome.scheduled_date && outcome.scheduled_date !== date) ||
+        ![total,completed,normal,issues].every(n => Number.isSafeInteger(n) && n >= 0) ||
+        normal === 0 || total !== completed || normal + issues !== total ||
+        outcome.state !== (issues ? 'issues' : 'completed')) return {date,reason:'incomplete'};
+    for (const name of ['result.xlsx','history.json']) {
+      const file = DriveApp.getFileById(manifest.files[name]);
+      if (file.isTrashed() || file.getSize() <= 0) return {date,reason:'incomplete'};
+    }
+    return {date,reason:issues ? 'issues' : 'saved',total,normal,issues};
+  }
+  return {date,reason:'unverified'};
+}
+
+// The only mutating operation is today's normal whole-ledger collection.
+// No caller can select a scope, revision, branch or past observation date.
+function signedDailyRequest_(payload, nonce) {
+  const today = iso_().slice(0,10);
+  const date = payload.date;
+  const receipt = payload.action === 'daily_receipt';
+  const probe = payload.action === 'daily_health';
+  const yesterday = new Date(Date.parse(today + 'T00:00:00Z') - 86400000).toISOString().slice(0,10);
+  const id = probe || receipt ? '00000000-0000-0000-0000-000000000000' : stableJobId_('daily-collection:' + today);
+  if (!dailySetupAllowed_() || (props_().getProperty('GH_BRANCH') || 'main') !== 'main' ||
+      (date !== today && !(receipt && date === yesterday)) || payload.job_id !== id ||
+      !/^[1-9]\d*:[1-9]\d*$/.test(payload.execution || '') || payload.lease !== null ||
+      Object.keys(payload).some(k => !['action','date','job_id','execution','lease'].includes(k))) {
+    throw bridgeError_('INVALID_RESCUE','당일 자동 수집 복구 조건을 확인해 주세요.');
+  }
+  dailyOwner_();
+  if (receipt) return dailyReceipt_(date);
+  if (probe) {
+    const timers = ScriptApp.getProjectTriggers();
+    const primary = timers.filter(t => t.getHandlerFunction() === 'scheduledDailyCollection_');
+    const backup = timers.filter(t => t.getHandlerFunction() === 'dailyCollectionWatchdog_');
+    const ready = rescueEnabled_() && primary.length === 1 && backup.length === 1 &&
+      primary[0].getUniqueId() === props_().getProperty('DAILY_PRIMARY_5M') &&
+      [primary[0],backup[0]].every(t => t.getEventType() === ScriptApp.EventType.CLOCK);
+    return {date,reason:ready ? 'ready' : 'attention'};
+  }
+  return admitDailyCollection_(date,'github',nonce);
+}
 function doPost(event) {
   let result, decoded;
   const context = {stage: 'authenticate'};
   try {
     decoded = decode_(event && event.postData && event.postData.contents);
-    context.stage = 'lock';
-    result = {ok: true, value: locked_(() => worker_(decoded.payload, decoded.nonce, context))};
+    if (['daily_rescue','daily_health','daily_receipt'].includes(decoded.payload.action)) {
+      context.stage = decoded.payload.action;
+      result = {ok:true, value:signedDailyRequest_(decoded.payload,decoded.nonce)};
+    } else {
+      context.stage = 'lock';
+      result = {ok: true, value: locked_(() => worker_(decoded.payload, decoded.nonce, context))};
+    }
   } catch (error) {
     let code = 'AUTH_REJECTED', message = '수집기 인증에 실패했습니다. 연결 설정을 확인해 주세요.', retryable = false;
     if (decoded) {

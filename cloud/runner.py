@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import copy
+from datetime import date
 import hashlib
 import hmac
 import json
@@ -21,6 +22,7 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cloud.snapshot import MAX_ZIP, digest, pack, unpack
+from cloud.daily import daily_ids
 
 ID_RE = re.compile(r"^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
 RETRYABLE_CODES = {"BUSY", "SERVICE_TEMPORARY"}
@@ -57,6 +59,8 @@ class Bridge:
         payload = {"action": action, "job_id": self.job_id, "execution": self.execution, "lease": self.lease, **kwargs}
         # Only startup gets a longer recovery window. Never restart collection or DB edits.
         budget, attempts = (480, 12) if action == "claim" else (60, 3) if action == "startup_fail" else (210, 5)
+        if action in {"daily_rescue", "daily_health", "daily_receipt"}:
+            budget, attempts = 90, 3
         if action == "catalog_history":
             budget, attempts = 35, 1
         deadline = time.monotonic() + budget
@@ -243,6 +247,33 @@ def master_signature(manager):
     return digest(manager.store.db.read_bytes()), digest(canonical.encode("utf-8"))
 
 
+def restore_schedule(job, job_id):
+    """Older Google worker deployments omit scheduled_date on signed claims."""
+    payload = job.get("payload") or {}
+    if job.get("scheduled_date") or job.get("kind") != "collect" or payload.get("all") is not True:
+        return
+    day = payload.get("date")
+    if not isinstance(day, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        return
+    if job_id in daily_ids(date.fromisoformat(day)):
+        job["scheduled_date"] = day
+        print("::warning::Google 수집 연결의 이전 버전에서 날짜별 작업 번호를 확인했습니다. 연결 배포 버전을 확인하세요.")
+
+
+def verify_daily_receipt(result, progress):
+    """Only use a 'saved with issues' warning for a complete, reconciled set of rows."""
+    total, done, normal, issues = (progress.get(k) for k in ("total", "completed", "normal", "issues"))
+    valid = (all(type(n) is int and n >= 0 for n in (total, done, normal, issues))
+             and total == done == normal + issues and normal > 0)
+    if result.get("saved") is not True:
+        raise BridgeRequestError("Drive 저장 여부를 확인하지 못했습니다.", "DAILY_INCOMPLETE", "commit")
+    if valid and progress.get("state") == "issues" and issues:
+        print(f"::warning::Drive 저장 완료 · 전체 {total}개 처리 · 정상 {normal}개 · 점검 필요 {issues}개")
+        return
+    if not valid or result.get("daily_complete") is False or progress.get("state") != "completed" or issues:
+        raise BridgeRequestError("당일 자료는 저장됐지만 처리 범위를 확인해야 합니다.", "DAILY_INCOMPLETE", "commit")
+
+
 def run(bridge):
     from booking_manager import Manager
     try:
@@ -263,6 +294,7 @@ def run(bridge):
         raise BridgeRequestError("Job ended without a successful saved snapshot.", "JOB_NOT_COMPLETED", "claim")
     bridge.lease = claim["lease"]
     try:
+        restore_schedule(claim["job"], getattr(bridge, "job_id", None))
         with tempfile.TemporaryDirectory(prefix="camping-job-") as temp:
             published_state = unpack(base64.b64decode(claim["bundle"], validate=True), temp, claim["sha256"])
             manager = Manager(temp)
@@ -291,7 +323,9 @@ def run(bridge):
         except Exception:
             pass
         raise
-    if result.get("daily_complete") is False:
+    if claim["job"].get("scheduled_date"):
+        verify_daily_receipt(result, progress)
+    elif result.get("daily_complete") is False:
         # The saved snapshot is authoritative. Surface the incomplete result without retrying or marking it unsaved.
         raise BridgeRequestError("예약 수집 결과는 저장됐으며 점검이 필요한 항목이 있습니다.", "DAILY_INCOMPLETE", "commit")
 

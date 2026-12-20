@@ -38,7 +38,7 @@ def build(output, refresh=False):
         raise ValueError('Use a new empty output directory; no existing files are removed')
     output.mkdir(parents=True, exist_ok=True)
     files = [*(('app/' + f) for f in APP_FILES), *(('app/web/' + f) for f in WEB_FILES),
-        'cloud/__init__.py', 'cloud/runner.py', 'cloud/snapshot.py', 'cloud/check_daily.py', 'cloud/requirements.txt',
+        'cloud/__init__.py', 'cloud/runner.py', 'cloud/snapshot.py', 'cloud/daily.py', 'cloud/check_daily.py', 'cloud/requirements.txt',
         'cloud/apps_script/Code.gs', 'cloud/apps_script/appsscript.json', 'cloud/apps_script/transport.js',
         'cloud/build.py', 'cloud/DAILY_COLLECTION.md', *(f'cloud/workflows/{name}' for name in WORKFLOWS), '.gitignore',
         *(p.relative_to(ROOT) for p in sorted((ROOT / 'tests').glob('test_*.py'))),

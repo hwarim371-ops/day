@@ -36,6 +36,7 @@ function harness() {
     getSharingAccess() { return this.sharingAccess || 'PRIVATE'; }
     getLastUpdated() { return new Date(this.modified); }
     getSize() { return this.bytes.length; }
+    isTrashed() { return !!this.trashed; }
     getBlob() { reads.push({name: this.name, locked: lockHeld}); return new Blob(this.bytes, '', this.name); }
     setContent(text) {
       if (failJobWrite && this.name.endsWith('.json') && /^[a-f0-9]{8}-/.test(this.name)) throw Error('simulated write failure');
@@ -82,7 +83,12 @@ function harness() {
     ScriptApp: {EventType:{CLOCK:'CLOCK'}, getProjectTriggers: () => triggers, deleteTrigger:t => triggers.splice(triggers.indexOf(t),1), newTrigger: handler => ({timeBased() {return this;},
       atHour(hour) {assert.equal(hour,22); return this;}, nearMinute(minute) {assert.equal(minute,30); return this;},
       everyDays(n) {assert.equal(n,1); return this;}, inTimezone(zone) {assert.equal(zone,'Asia/Seoul'); return this;},
-      everyMinutes(value) {assert.equal(value, handler === 'dailyCollectionWatchdog_' ? 10 : 1); return this;}, create() {triggers.push({getHandlerFunction: () => handler, getEventType: () => 'CLOCK'});}})},
+      everyMinutes(value) {assert.equal(value, handler === 'dailyCollectionWatchdog_' ? 10 : handler === 'scheduledDailyCollection_' ? 5 : 1); return this;},
+      create() {
+        const uid = requestId(), timer = {getHandlerFunction: () => handler, getEventType: () => 'CLOCK', getUniqueId: () => uid};
+        triggers.push(timer);
+        return timer;
+      }})},
     DriveApp: {Permission:{EDIT:'EDIT'}, Access:{PRIVATE:'PRIVATE'}, getFileById: id => {if (!files.has(id)) throw Error('missing file'); return files.get(id);}, getFolderById: id => files.get(id)},
     Utilities: {
       DigestAlgorithm: {SHA_256: 'SHA_256'}, getUuid: requestId,
@@ -261,6 +267,179 @@ test('the setup page only calls the installer on an explicit click and ignores r
   assert.equal(calls,2);
   assert.equal(button.disabled,true);
   assert.equal(status.textContent,'타이머 등록 확인');
+});
+function rescueFixture(when = '2026-12-20T22:25:00+09:00') {
+  const h = harness();
+  h.props.set('GH_REPO','hwarim371-ops/day');
+  h.setClock(when);
+  h.context.installDailyCollection();
+  const date = '2026-12-20';
+  const id = h.context.stableJobId_('daily-collection:' + date);
+  const payload = {action:'daily_rescue',job_id:id,date,execution:'501:1',lease:null};
+  return {h,date,id,payload};
+}
+test('a signed health probe checks both clocks without touching jobs, markers or Drive', () => {
+  const {h,payload,date} = rescueFixture('2026-12-20T21:07:00+09:00');
+  const probe = {...payload, action:'daily_health',job_id:'00000000-0000-0000-0000-000000000000'};
+  const before = [...h.props];
+  h.reads.length=0;
+  assert.deepEqual(h.post(probe),{ok:true,value:{date,reason:'ready'}});
+  assert.deepEqual([...h.props],before);
+  assert.equal(h.reads.length,0);
+  assert.match(h.context.dailyDiagnostics_(),/점검 기록 없음/);
+  h.setClock('2026-12-20T07:00:00+09:00');
+  assert.match(h.context.dailyDiagnostics_(),/21시부터/);
+  assert.equal(h.post({...probe,job_id:payload.job_id}).code,'INVALID_RESCUE');
+  h.context.ScriptApp.deleteTrigger(h.context.ScriptApp.getProjectTriggers()[0]);
+  assert.equal(h.post(probe).value.reason,'attention');
+  h.setClock('2026-12-20T22:12:00+09:00');
+  h.props.delete('DAILY_GITHUB_RESCUE');
+  assert.equal(h.post(payload).value.reason,'disabled');
+  assert.equal(h.dispatchCount(),0);
+});
+test('a manual full collection saved after 22:00 is not silently collected a second time', () => {
+  const {h,date,payload} = rescueFixture();
+  const id = requestId();
+  h.context.uiRequest('/api/start',{kind:'collect',date,all:true,revision:h.state.revision},id);
+  const lease=h.claim(id).value.lease;
+  const result=h.action(id,lease,'commit',{bundle:h.bundle.toString('base64'),sha256:sha(h.bundle),
+    progress:{state:'completed',kind:'collect',date,total:1,completed:1,normal:1,issues:0}});
+  assert.equal(result.value.saved,true);
+  assert.equal(h.post(payload).value.reason,'manual');
+  h.context.scheduledDailyCollection_(); h.context.dailyCollectionWatchdog_();
+  assert.match(h.context.dailyWarning_(),/수동 수집/);
+  assert.equal(h.dispatchCount(),1);
+});
+test('a completion check reads only the matching published result and history, even after a newer job', () => {
+  const {h,date,id} = rescueFixture();
+  const probe={action:'daily_receipt',date,execution:'200:1',lease:null,job_id:'00000000-0000-0000-0000-000000000000'};
+  assert.equal(h.post(probe).value.reason,'unverified');
+  h.context.scheduledDailyCollection_();
+  const lease=h.claim(id).value.lease;
+  const progress={state:'issues',kind:'collect',date,scheduled_date:date,total:34,completed:34,normal:31,issues:3};
+  h.action(id,lease,'progress',{progress});
+  assert.equal(h.post(probe).value.reason,'unverified');
+  assert.equal(h.action(id,lease,'commit',{bundle:h.bundle.toString('base64'),sha256:sha(h.bundle),progress}).value.saved,true);
+  const receipt = {date,reason:'issues',total:34,normal:31,issues:3};
+  const previous = h.context.current_();
+  const snapshot = h.context.findJob_(id);
+  assert.deepEqual(h.post(probe).value,receipt);
+  assert.deepEqual(h.context.findJob_(id),snapshot);
+  const newer = h.context.storeBundle_([...h.bundle],requestId(),{},{}).id;
+  h.props.set('CURRENT_MANIFEST_ID',newer);
+  h.setClock('2026-12-21T03:29:54+09:00');
+  assert.deepEqual(h.post(probe).value,receipt);
+  h.files.get(previous.files['history.json']).trashed=true;
+  assert.equal(h.post(probe).value.reason,'incomplete');
+  assert.equal(h.post({...probe,date:'2026-12-19'}).code,'INVALID_RESCUE');
+  assert.equal(h.dispatchCount(),1);
+});
+test('the 12/20 missing-job path uses one signed, date-bound dispatch through the same lock', () => {
+  const {h,id,date,payload} = rescueFixture();
+  const nonce = requestId();
+  assert.deepEqual(h.post(payload,nonce),{ok:true,value:{date,reason:'submitted'}});
+  assert.equal(h.context.findJob_(id).daily_source,'github');
+  assert.equal(h.context.findJob_(id).payload.all,true);
+  assert.equal(h.context.findJob_(id).scheduled_date,date);
+  assert.equal(h.post(payload,nonce).code,'REPLAY_REJECTED');
+  assert.deepEqual(h.post(payload),{ok:true,value:{date,reason:'existing'}});
+  h.context.scheduledDailyCollection_();
+  h.context.dailyCollectionWatchdog_();
+  assert.equal(h.dispatchCount(),1);
+  assert.match(h.context.dailyDiagnostics_(), /GitHub 복구/);
+  assert.doesNotMatch(h.context.dailyDiagnostics_(), /test-token|owner@|lease|revision/);
+});
+test('signed recovery rejects arbitrary scope, wrong day, wrong id, unsigned traffic and wrong owner', () => {
+  const {h,payload} = rescueFixture();
+  for (const change of [{date:'2026-12-19'},{job_id:requestId()},{execution:'local:1'},{lease:'fake'},
+                         {all:true},{revision:'fake'},{kind:'hold'},{keys:[]}]) {
+    assert.equal(h.post({...payload,...change}).code,'INVALID_RESCUE');
+  }
+  const envelope = h.env(payload);
+  envelope.signature='0'.repeat(64);
+  assert.equal(h.postEnvelope(envelope).code,'AUTH_REJECTED');
+  h.props.set('GH_BRANCH','other'); assert.equal(h.post(payload).code,'INVALID_RESCUE');
+  h.props.delete('GH_BRANCH'); h.props.set('GH_REPO','other/camping');
+  assert.equal(h.post(payload).code,'INVALID_RESCUE');
+  h.props.set('GH_REPO','hwarim371-ops/day'); h.setEmail('other@example.com');
+  assert.equal(h.post(payload).ok,false);
+  h.setEmail('owner@example.com'); h.props.delete('DAILY_INSTALLED_ON');
+  assert.equal(h.post(payload).value.reason,'disabled');
+  assert.equal(h.dispatchCount(),0);
+});
+test('same-day recovery closes before midnight even if GitHub is hours late', () => {
+  for (const [clock,expected] of [['22:09:59','expired'],['22:10:00','submitted'],['23:34:59','submitted'],['23:35:00','expired']]) {
+    const {h,payload} = rescueFixture('2026-12-20T'+clock+'+09:00');
+    assert.equal(h.post(payload).value.reason,expected);
+    assert.equal(h.dispatchCount(),expected==='submitted'?1:0);
+  }
+  const {h,payload} = rescueFixture('2026-12-21T02:51:14+09:00');
+  assert.equal(h.post(payload).code,'INVALID_RESCUE');
+  assert.equal(h.dispatchCount(),0);
+});
+test('recovery never repeats a stopped job, a busy lease or a missing receipt', () => {
+  const {h,payload,id,date} = rescueFixture();
+  h.lockBusy(true); assert.equal(h.post(payload).code,'BUSY'); h.lockBusy(false);
+  h.props.set('DAILY_COLLECTION_DATE',date);
+  assert.equal(h.post(payload).value.reason,'missing_record');
+  h.props.delete('DAILY_COLLECTION_DATE'); h.props.set('LAST_DAILY_COLLECTION_JOB_ID',id);
+  assert.equal(h.post(payload).value.reason,'missing_record');
+  h.props.delete('LAST_DAILY_COLLECTION_JOB_ID');
+  h.start(); assert.equal(h.post(payload).value.reason,'busy');
+  h.context.uiRequest('/api/stop',{});
+  h.context.scheduledDailyCollection_();
+  h.context.uiRequest('/api/stop',{});
+  assert.equal(h.post(payload).value.reason,'existing');
+  storedJobFile(h,id).setContent(''); h.advance(130000);
+  assert.equal(h.post(payload).value.reason,'unreadable');
+  assert.equal(h.dispatchCount(),2);
+});
+test('a published snapshot or orphaned retry is also a duplicate fence', () => {
+  for(const existing of ['snapshot','retry']) {
+    const {h,payload,id} = rescueFixture();
+    const retry = h.context.stableJobId_('startup-retry:'+id);
+    if (existing === 'snapshot') {
+      const m = h.context.current_();
+      const pointer = h.context.saveJson_(h.context.root_(),'manifest.json',{...m,job_id:id});
+      h.props.set('CURRENT_MANIFEST_ID',pointer);
+    } else {
+      h.context.saveJob_({id:retry,kind:'collect',state:'failed',nonces:[],payload:{all:true}});
+    }
+    assert.equal(h.post(payload).value.reason,'missing_record');
+    assert.equal(h.dispatchCount(),0);
+  }
+});
+test('the timer upgrade replaces only the known primary clock and remains idempotent', () => {
+  const h = harness(), timers=h.context.ScriptApp;
+  const old = timers.newTrigger('scheduledDailyCollection_').create();
+  const backup = timers.newTrigger('dailyCollectionWatchdog_').create();
+  const other = timers.newTrigger('anotherTask').create();
+  h.context.installDailyCollection();
+  const next = [...timers.getProjectTriggers()];
+  assert.equal(next.length,3);
+  assert.ok(next.includes(other) && next.includes(backup) && !next.includes(old));
+  h.context.installDailyCollection();
+  assert.deepEqual(timers.getProjectTriggers(),next);
+  assert.equal(h.dispatchCount(),0);
+});
+test('clock evidence survives a later tick, invalid optional history and a failed owner check', () => {
+  const {h,id} = rescueFixture();
+  h.setEmail('someone@example.com');
+  assert.throws(()=>h.context.scheduledDailyCollection_(), /소유자/);
+  assert.match(h.context.dailyDiagnostics_(),/소유자 실행 권한/);
+  h.setEmail('owner@example.com');
+  h.props.set('RECENT_JOB_IDS','corrupt-private-value');
+  h.context.dailyCollectionWatchdog_();
+  h.advance(600000);
+  h.context.dailyCollectionWatchdog_();
+  assert.equal(h.dispatchCount(),1);
+  assert.deepEqual(JSON.parse(h.props.get('RECENT_JOB_IDS')),[id]);
+  const trace = h.context.dailyDiagnostics_();
+  assert.match(trace,/예비 · 마지막 동작 22:35 . 22:25 수집 요청 전송/);
+  assert.match(trace,/기본 · 마지막 동작 22:25/);
+  assert.doesNotMatch(trace,/corrupt-private-value|someone@/);
+  h.setClock('2026-12-28T22:00:00+09:00');
+  assert.doesNotMatch(h.context.dailyDiagnostics_(), /수집 요청 전송/);
 });
 test('watchdog retries admission when the primary timer is absent and the first check is busy', () => {
   const h = harness(); h.setClock('2026-12-12T22:14:59+09:00');

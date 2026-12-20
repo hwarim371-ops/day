@@ -2,7 +2,8 @@ name: Daily collection check
 
 on:
   schedule:
-    - cron: '25 13 * * *' # 22:25 KST
+    # GitHub cron can arrive hours late. The actual KST clock gates recovery.
+    - cron: '25 * * * *'
     - cron: '17 14 * * *' # 23:17 KST
   workflow_dispatch:
     inputs:
@@ -22,15 +23,24 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Check GitHub Actions records
+      - name: Check scheduled collection and recover a missing request
+        if: github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.repository == 'hwarim371-ops/day'
         env:
           GH_TOKEN: ${{ github.token }}
-          CHECK_PHASE: ${{ inputs.phase || (github.event.schedule == '25 13 * * *' && 'request') || 'completion' }}
+          CHECK_CRON: ${{ github.event.schedule }}
+          BRIDGE_URL: ${{ secrets.BRIDGE_URL }}
+          BRIDGE_SECRET: ${{ secrets.BRIDGE_SECRET }}
+        run: python3 -m cloud.check_daily --phase auto
+      - name: Check GitHub Actions records (read only)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_PHASE: ${{ inputs.phase }}
           CHECK_DATE: ${{ inputs.date }}
         run: |
           args=(--phase "$CHECK_PHASE")

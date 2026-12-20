@@ -58,6 +58,10 @@ def legacy_viewer_entry(row, parser_version):
     return row
 
 
+def compact_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def pack(manager):
     from booking_business import history_review_marker, reviewed_histories, workbook_bytes
     manager.store.save_meta()
@@ -91,17 +95,20 @@ def pack(manager):
         history_bytes = original_history.read_bytes()
     else:
         history = reviewed_histories(manager.histories(), observed_entries)
-        history_bytes = json.dumps(history, ensure_ascii=False).encode("utf-8")
+        history_bytes = compact_json(history)
     viewer_state = {**state, "entries": [legacy_viewer_entry(row, state["parser_version"]) for row in state["entries"]]}
     values = {
         "db.xlsx": manager.store.db.read_bytes(),
         "result.xlsx": manager.store.result.read_bytes() if catalog_only else workbook_bytes(manager.store.result, state, history),
         "catalog.json": manager.store.meta_path.read_bytes(),
-        "workspace.json": manager.state_path.read_bytes(),
-        "state.json": json.dumps(viewer_state, ensure_ascii=False).encode("utf-8"),
+        # Keep the local file readable. Transfer the same JSON values without
+        # indentation to conserve Apps Script's uncompressed snapshot budget.
+        "workspace.json": compact_json(json.loads(manager.state_path.read_bytes())),
+        "state.json": compact_json(viewer_state),
         "history.json": history_bytes,
     }
-    if sum(map(len, values.values())) > MAX_EXPANDED:
+    expanded = sum(map(len, values.values()))
+    if expanded > MAX_EXPANDED:
         raise ValueError("Snapshot exceeded Apps Script storage transfer limit")
     output = io.BytesIO()
     with ZipFile(output, "w", ZIP_DEFLATED) as archive:
@@ -110,4 +117,6 @@ def pack(manager):
     data = output.getvalue()
     if len(data) > MAX_ZIP:
         raise ValueError("Snapshot exceeds transfer limit; previous Drive data preserved")
+    if max(expanded / MAX_EXPANDED, len(data) / MAX_ZIP) >= .85:
+        print(f"::warning::전송 용량의 85% 이상 사용 중 · 압축 전 {expanded:,}/{MAX_EXPANDED:,} · 압축 후 {len(data):,}/{MAX_ZIP:,} 바이트")
     return data
