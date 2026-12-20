@@ -18,7 +18,7 @@ def run(title, status, conclusion=None):
 
 
 def response(runs, link=''):
-    body = io.BytesIO(json.dumps({'workflow_runs': runs}).encode())
+    body = io.BytesIO(json.dumps({'workflow_runs': runs, 'total_count': 2}).encode())
     body.headers = {'Link': link}
     return body
 
@@ -40,7 +40,7 @@ class DailyCheckTests(unittest.TestCase):
         self.assertEqual(check_date(at_completion, 'completion'), DAY)
 
     def test_unrelated_workflow_runs_do_not_satisfy_the_check(self):
-        unrelated = run('Camping job different-id', 'completed', 'success')
+        unrelated = run('Camping job 5777c102-0556-4378-a8ae-c7919d1ed35a', 'completed', 'success')
         severity, message = assess([unrelated], DAY, 'completion')
         self.assertEqual(severity, 'error')
         self.assertIn('요청 누락', message)
